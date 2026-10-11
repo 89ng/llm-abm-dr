@@ -1,8 +1,7 @@
 # Synthetic survey_feedback_v0 closed-loop configuration — fully fictional,
-# safe to commit. Combines an archived_trace-style activity/occupancy input
-# (here: synthetic fixture placeholder until M3 adapters land) with the
-# survey-parameterized comfort feedback policy producing online setpoint and
-# DR control decisions.
+# safe to commit. Combines a synthetic constant activity/occupancy input
+# with the survey-parameterized comfort feedback policy producing online
+# setpoint and DR control decisions over a WCC proportional-terminal plant.
 #
 # IMPORTANT: all numeric priors below are declared scenario assumptions /
 # engineering priors for the fictional fixture. They are NOT calibrated
@@ -21,7 +20,7 @@ scenario:
   physics_substep_s: 60
   thermal_model: rc_1r1c
   equipment_mode: wcc_proportional_terminal
-  behavior_source: archived_trace        # M3 adapter slot; fixture below stands in
+  behavior_source: synthetic_fixture     # declared intent; concrete spec in closed_loop.source
   resident_policy: survey_feedback_v0
   seed_spec:
     replicate_id: r000
@@ -75,102 +74,141 @@ scenario:
     solar_gain_W: 40.0
     source: synthetic_constant
   note: >
-    Fictional wiring check for survey_feedback_v0. The 300 s decision grid is
-    the phase-1 development setting, not a calibrated result.
+    Fictional wiring check for survey_feedback_v0 over WCC proportional
+    terminals. The 300 s decision grid is the phase-1 development setting,
+    not a calibrated result.
 
 # --- policy input: raw survey profiles + declared parameters ---------------
-policy:
-  kind: survey_feedback_v0
-  profiles:
-    - kind: raw_survey_profile
-      person_id: p001
-      household_id: h001
-      comfort_winter: "Comfortable"          # evidence only; NOT a temperature
-      comfort_summer: "Very comfortable"
-      heating_system_set_point: "Sometimes"  # daily-adjust frequency category
-      temperature_range_set_point_change: "1-2°C"  # DR tolerance class
-      willingness_change_set_point_morning: "Sometime"
-      willingness_change_set_point_afternoon: "Rarely"
-      willingness_change_set_point_evening: "Mostly"
-      willingness_change_set_point_night: "Sometime"
-      heating_control: "Individual"
-      heating_system_set_point_control: "Complete control"  # delegation, informational
-      heating_habit_flags: ["turn heating off when away", "lower setpoint at night"]
-      heating_system_set_point_change_time: "a few hours"  # retained, unused
-      willingness_DR: "Somewhat likely"
-      T_pref_C: 20.0       # fixture-explicit reference, tagged fixture_explicit
-      comfort_low_C: 19.0
-      comfort_high_C: 22.0
-      comfort_source: synthetic_explicit
-    - kind: predicted_household_profile
-      household_id: h002
-      person_id: p002
-      heating_dr_willingness: {always: 0.10, sometimes: 0.55, rarely_never: 0.35}
-      set_point_willingness:
-        morning:   {mostly: 0.60, sometime: 0.30, rarely: 0.08, never: 0.02}
-        afternoon: {mostly: 0.25, sometime: 0.40, rarely: 0.25, never: 0.10}
-        evening:   {mostly: 0.70, sometime: 0.20, rarely: 0.08, never: 0.02}
-        night:     {mostly: 0.15, sometime: 0.35, rarely: 0.30, never: 0.20}
-      temperature_set_point_change: {"0": 0.20, "1_2": 0.55, "3plus": 0.25}
-      T_pref_C: 21.0
-      comfort_low_C: 20.0
-      comfort_high_C: 23.0
-      comfort_source: synthetic_explicit
-      model_version: fictional-v0
-      id_namespace: synthetic_fixture_v1
-  params:
-    # comfort reference: declared engineering prior, per-person explicit above
-    comfort_reference_source: engineering_prior_declared
-    request_min_C: 15.0
-    request_max_C: 26.0
-    step_K: 0.5
-    max_single_adjust_K: 1.0
-    rate_limit_K_per_h: 2.0
-    reaction_delay_s: 600        # assumption, NOT the unverified survey field
-    cooldown_s: 1800
-    response_model: hazard
-    lambda0_default_per_h: 0.5
-    lambda0_by_activity:
-      at_home: 0.5
-      at_home_leisure: 0.5
-      working_from_home: 0.4
-      sleeping: 0.15
-      away: 0.0
-      unknown: 0.3
-    absent_lambda_multiplier: 0.0
-    sleeping_lambda_multiplier: 0.5
-    g_k_cold_per_K: 0.5
-    g_k_hot_per_K: 0.5
-    g_k_discomfort_per_h: 0.2
-    propensity_lambda_min_factor: 0.2
-    habit_multipliers:
-      turn_heating_off_when_away: 1.1
-      lower_setpoint_at_night: 0.9
-    adjust_frequency_map_name: m4_assumption_v1
-    dr_acceptance_map_name: m4_assumption_v1
-    period_willingness_map_name: m4_assumption_v1
-    dr_combine_rule: product
-    dr_delta_cap_K: 6.0          # declared cap for open-ended ">4C" class
-    dr_reduce_before_withdraw: true
-    dr_reduce_min_discomfort_s: 900
-    dr_reduce_step_K: 0.5
-    dr_withdraw_min_discomfort_s: 3600
-    dr_withdraw_min_excess_K: 2.0
-    dr_recovery: rate_limited
-    dr_reconsider_on_period_change: false
-    comfort_label_scenario: null  # comfort labels are evidence only by default
-    parameter_sources:
-      comfort_reference: engineering_prior
-      request_bounds: engineering
-      step_and_rate: assumption
-      reaction_delay: assumption
-      cooldown: assumption
-      hazard_lambda: assumption
-      category_maps: "assumption:m4_assumption_v1"
-      unknown_priors: prior
-      dr_delta_intervals: "survey+assumption_cap"
-      dr_dynamics: assumption
-      permissions: scenario
-      delegation: survey_informational
+closed_loop:
+  policy:
+    kind: survey_feedback_v0
+    profiles:
+      - kind: raw_survey_profile
+        person_id: p001
+        household_id: h001
+        comfort_winter: "Comfortable"          # evidence only; NOT a temperature
+        comfort_summer: "Very comfortable"
+        heating_system_set_point: "Sometimes"  # daily-adjust frequency category
+        temperature_range_set_point_change: "1-2°C"  # DR tolerance class
+        willingness_change_set_point_morning: "Sometime"
+        willingness_change_set_point_afternoon: "Rarely"
+        willingness_change_set_point_evening: "Mostly"
+        willingness_change_set_point_night: "Sometime"
+        heating_control: "Individual"
+        heating_system_set_point_control: "Complete control"  # delegation, informational
+        heating_habit_flags: ["turn heating off when away", "lower setpoint at night"]
+        heating_system_set_point_change_time: "a few hours"  # retained, unused
+        willingness_DR: "Somewhat likely"
+        T_pref_C: 20.0       # fixture-explicit reference, tagged fixture_explicit
+        comfort_low_C: 19.0
+        comfort_high_C: 22.0
+        comfort_source: synthetic_explicit
+      - kind: predicted_household_profile
+        household_id: h002
+        person_id: p002
+        heating_dr_willingness: {always: 0.10, sometimes: 0.55, rarely_never: 0.35}
+        set_point_willingness:
+          morning:   {mostly: 0.60, sometime: 0.30, rarely: 0.08, never: 0.02}
+          afternoon: {mostly: 0.25, sometime: 0.40, rarely: 0.25, never: 0.10}
+          evening:   {mostly: 0.70, sometime: 0.20, rarely: 0.08, never: 0.02}
+          night:     {mostly: 0.15, sometime: 0.35, rarely: 0.30, never: 0.20}
+        temperature_set_point_change: {"0": 0.20, "1_2": 0.55, "3plus": 0.25}
+        T_pref_C: 21.0
+        comfort_low_C: 20.0
+        comfort_high_C: 23.0
+        comfort_source: synthetic_explicit
+        model_version: fictional-v0
+        id_namespace: synthetic_fixture_v1
+    params:
+      # comfort reference: declared engineering prior, per-person explicit above
+      comfort_reference_source: engineering_prior_declared
+      request_min_C: 15.0
+      request_max_C: 26.0
+      step_K: 0.5
+      max_single_adjust_K: 1.0
+      rate_limit_K_per_h: 2.0
+      reaction_delay_s: 600        # assumption, NOT the unverified survey field
+      cooldown_s: 1800
+      response_model: hazard
+      lambda0_default_per_h: 0.5
+      # keys are canonical activity codes (behavior/adapters/activity_map.py)
+      lambda0_by_activity:
+        leisure_home: 0.5
+        work_home: 0.4
+        personal_care: 0.4
+        cook: 0.4
+        eat_home: 0.4
+        sleep: 0.15
+        work_away: 0.0
+        commute: 0.0
+        shopping: 0.0
+        social: 0.0
+        leisure_out: 0.0
+        exercise_out: 0.0
+        unknown: 0.3
+      absent_lambda_multiplier: 0.0
+      sleeping_lambda_multiplier: 0.5
+      g_k_cold_per_K: 0.5
+      g_k_hot_per_K: 0.5
+      g_k_discomfort_per_h: 0.2
+      propensity_lambda_min_factor: 0.2
+      habit_multipliers:
+        turn_heating_off_when_away: 1.1
+        lower_setpoint_at_night: 0.9
+      adjust_frequency_map_name: m4_assumption_v1
+      dr_acceptance_map_name: m4_assumption_v1
+      period_willingness_map_name: m4_assumption_v1
+      dr_combine_rule: product
+      dr_delta_cap_K: 6.0          # declared cap for open-ended ">4C" class
+      dr_reduce_before_withdraw: true
+      dr_reduce_min_discomfort_s: 900
+      dr_reduce_step_K: 0.5
+      dr_withdraw_min_discomfort_s: 3600
+      dr_withdraw_min_excess_K: 2.0
+      dr_recovery: rate_limited
+      dr_reconsider_on_period_change: false
+      comfort_label_scenario: null  # comfort labels are evidence only by default
+      parameter_sources:
+        comfort_reference: engineering_prior
+        request_bounds: engineering
+        step_and_rate: assumption
+        reaction_delay: assumption
+        cooldown: assumption
+        hazard_lambda: assumption
+        category_maps: "assumption:m4_assumption_v1"
+        unknown_priors: prior
+        dr_delta_intervals: "survey+assumption_cap"
+        dr_dynamics: assumption
+        permissions: scenario
+        delegation: survey_informational
+  source:
+    kind: synthetic_constant
+    occupants_present: 1
+    activity_code: leisure_home
+    non_hvac_electric_power_W: 180.0
+  # WCC proportional-terminal equipment: emitter per household, WCC supply
+  # curve per building (declared fixture values, not measured plant data)
+  household_overrides:
+    h001:
+      emitter: {ua_emitter_W_K: 200.0, max_flow_kg_s: 0.02, fixed_opening: 1.0,
+                provenance: synthetic_fixture}
+      terminal: {proportional_band_K: 2.0, close_offset_K: 0.0,
+                 provenance: synthetic_fixture}
+    h002:
+      emitter: {ua_emitter_W_K: 180.0, max_flow_kg_s: 0.025, fixed_opening: 1.0,
+                provenance: synthetic_fixture}
+      terminal: {proportional_band_K: 2.0, close_offset_K: 0.0,
+                 provenance: synthetic_fixture}
+  buildings:
+    b001:
+      building_id: b001
+      wcc: {t_supply_ref_C: 45.0, t_out_ref_C: 0.0, slope: 1.0,
+            t_supply_min_C: 25.0, t_supply_max_C: 60.0,
+            provenance: synthetic_fixture}
+    b002:
+      building_id: b002
+      wcc: {t_supply_ref_C: 42.0, t_out_ref_C: 0.0, slope: 0.9,
+            t_supply_min_C: 25.0, t_supply_max_C: 55.0,
+            provenance: synthetic_fixture}
 
 outputs_dir: "@root/outputs"

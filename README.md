@@ -11,7 +11,8 @@
 ## 快速自检
 
 ```bash
-.venv/bin/python -m urban_energy preflight --config configs/synthetic.yaml --offline
-.venv/bin/python -m urban_energy run --config configs/synthetic.yaml --mode offline
+.venv/bin/python -m urban_energy preflight --config configs/local_baseline.yaml --offline
+.venv/bin/python -m urban_energy run --config configs/synthetic_closed_loop.yaml --mode offline
+.venv/bin/python -m urban_energy run --config configs/epw_closed_loop.yaml --mode offline
 .venv/bin/python -m pytest tests/ -q
 ```

@@ -63,8 +63,7 @@ closed_loop:
   source:
     kind: synthetic_constant
     occupants_present: 1
-    activity_code: at_home_leisure
+    activity_code: leisure_home
     non_hvac_electric_power_W: 150.0
-  checkpoint_every_ticks: 1
 
 outputs_dir: "@root/outputs"

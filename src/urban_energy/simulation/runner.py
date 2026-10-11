@@ -198,12 +198,17 @@ def _make_llm_policy(spec: dict, scenario: ScenarioConfig,
 def policy_profiles(wiring: dict, scenario: ScenarioConfig) -> list[dict]:
     """Profile records for policy.reset().
 
-    Explicit ``profiles:`` in the wiring win; otherwise derive
+    Explicit ``profiles:`` win — either at ``closed_loop.profiles`` or
+    nested under ``closed_loop.policy.profiles`` (both are honored; the
+    top-level form takes precedence). Otherwise derive
     ``resident_traits`` records from scenario persons (T_pref and comfort
     bands taken from the scenario; missing values left for params defaults).
     """
     if wiring.get("profiles"):
         return list(wiring["profiles"])
+    pol = wiring.get("policy")
+    if isinstance(pol, dict) and pol.get("profiles"):
+        return list(pol["profiles"])
     profs: list[dict] = []
     for p in scenario.persons:
         hh = next(h for h in scenario.households
@@ -372,15 +377,11 @@ async def run_closed_loop(
         if v is not None:
             static_boundaries.add(int(v))
 
-    if scenario.weather.epw_path:
-        raise NotImplementedError(
-            "EPW weather is wired via the M3 adapter; stage-1 runner accepts "
-            "constant scenario.weather only")
-    from ..thermal.backend import WeatherSlice
-    weather_slice = WeatherSlice(
-        outdoor_temperature_C=scenario.weather.outdoor_temperature_C or 0.0,
-        solar_gain_W=scenario.weather.solar_gain_W or 0.0,
-        provenance=scenario.weather.source)
+    # weather: constant (declared) or EPW (time-varying per interval)
+    from .weather import make_weather_provider
+    weather_provider = make_weather_provider(
+        scenario, wiring, config_dir, repo_root,
+        household_overrides=overrides)
 
     # --- resume ------------------------------------------------------------
     comfort_map: dict[str, ComfortState] = {
@@ -520,6 +521,7 @@ async def run_closed_loop(
                 control_expiries.add(int(o.applied_action.valid_until_s))
 
         # 6. physics over the committed interval
+        weather_slice = weather_provider.slice_at(t, dt_eff)
         result: StepResult = backend.step(
             bstate, dt_eff, weather_slice, frame, controls)
         emit("step_results", result)
@@ -648,6 +650,7 @@ async def run_closed_loop(
         "source": "synthetic_constant"
         if wiring.get("source") in (None, "synthetic_constant")
         else (wiring.get("source") or {}).get("kind"),
+        "weather": getattr(weather_provider, "describe", lambda: {})(),
         "artifacts": {
             "trace_dir": str(trace_dir),
             "checkpoint": str(run_dir / "checkpoint.json"),
@@ -657,13 +660,85 @@ async def run_closed_loop(
     return status
 
 
+# top-level keys a run/preflight config may legally declare; everything else
+# is a misplaced key error (a top-level ``policy:`` was previously ignored —
+# codex review finding)
+_TOP_LEVEL_KEYS = {
+    "scenario", "closed_loop", "outputs_dir",
+    "data_root", "inputs", "agents",  # preflight data configs
+}
+
+# keys understood inside closed_loop:
+_WIRING_KEYS = {
+    "policy", "profiles", "source", "dr_events", "events",
+    "household_overrides", "buildings", "seed_spec", "replicate_id",
+    "benchmark", "replay", "weather",
+}
+
+# scenario.behavior_source is a declared-intent field; the wiring source
+# kind must belong to the same family (or be omitted, in which case the
+# declaration drives the default).
+_SOURCE_FAMILY = {
+    "synthetic_fixture": {"synthetic_constant"},
+    "archived_trace": {"archived_trace", "hvac15min"},
+}
+
+
 def load_wiring(path: Path) -> tuple[ScenarioConfig, dict[str, Any]]:
     """Parse a run config: ``scenario:`` is the frozen contract config; the
     remaining top-level ``closed_loop:`` key is M5 wiring (policy, source,
-    DR/events, overrides) which is intentionally outside contract v0.1."""
+    DR/events, overrides) which is intentionally outside contract v0.1.
+
+    Strictness (codex review): unknown top-level keys and unknown
+    closed_loop keys are errors — a misspelled/misplaced field must fail
+    loudly rather than silently fall back to defaults. Scenario-declared
+    ``resident_policy``/``behavior_source`` act as the wiring defaults;
+    an explicit wiring spec must agree with the declaration.
+    """
     import yaml
 
-    raw = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    raw = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+    unknown = set(raw) - _TOP_LEVEL_KEYS
+    if unknown:
+        hints = ", ".join(
+            f"{k!r} (did you mean closed_loop.{k}?)"
+            if k in _WIRING_KEYS else repr(k)
+            for k in sorted(unknown))
+        raise ValueError(
+            f"{Path(path).name}: unknown top-level config keys: {hints}")
     scenario = ScenarioConfig.model_validate(raw.get("scenario", raw))
     wiring = dict(raw.get("closed_loop") or {})
+    bad = set(wiring) - _WIRING_KEYS
+    if bad:
+        raise ValueError(
+            f"{Path(path).name}: unknown closed_loop keys: "
+            f"{sorted(bad)}; supported: {sorted(_WIRING_KEYS)}")
+
+    # declared source/policy take effect when the wiring does not
+    # override them; an explicit wiring spec must not contradict them
+    declared_policy = scenario.resident_policy.value
+    pol = wiring.get("policy")
+    pol_kind = pol.get("kind") if isinstance(pol, dict) else pol
+    if pol is None:
+        wiring["policy"] = declared_policy
+    elif pol_kind is not None and pol_kind != declared_policy:
+        raise ValueError(
+            f"{Path(path).name}: closed_loop.policy {pol_kind!r} conflicts "
+            f"with scenario.resident_policy {declared_policy!r}")
+
+    declared_src = scenario.behavior_source
+    src = wiring.get("source")
+    src_kind = src.get("kind") if isinstance(src, dict) else src
+    if src is None:
+        default_kind = {
+            "synthetic_fixture": "synthetic_constant",
+        }.get(declared_src, declared_src)
+        wiring["source"] = default_kind
+    else:
+        allowed = _SOURCE_FAMILY.get(declared_src, {declared_src})
+        if src_kind is not None and src_kind not in allowed:
+            raise ValueError(
+                f"{Path(path).name}: closed_loop.source.kind {src_kind!r} "
+                f"conflicts with scenario.behavior_source "
+                f"{declared_src!r} (allowed: {sorted(allowed)})")
     return scenario, wiring
