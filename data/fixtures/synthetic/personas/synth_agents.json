@@ -1,0 +1,114 @@
+[
+ {
+  "id": 1,
+  "name": "Synth0",
+  "gender": "Female",
+  "age": 30,
+  "education": "High school"
+ },
+ {
+  "id": 2,
+  "name": "Synth1",
+  "gender": "Male",
+  "age": 31,
+  "education": "High school"
+ },
+ {
+  "id": 3,
+  "name": "Synth2",
+  "gender": "Female",
+  "age": 32,
+  "education": "High school"
+ },
+ {
+  "id": 4,
+  "name": "Synth3",
+  "gender": "Male",
+  "age": 33,
+  "education": "High school"
+ },
+ {
+  "id": 5,
+  "name": "Synth4",
+  "gender": "Female",
+  "age": 34,
+  "education": "High school"
+ },
+ {
+  "id": 6,
+  "name": "Synth5",
+  "gender": "Male",
+  "age": 35,
+  "education": "High school"
+ },
+ {
+  "id": 7,
+  "name": "Synth6",
+  "gender": "Female",
+  "age": 36,
+  "education": "High school"
+ },
+ {
+  "id": 8,
+  "name": "Synth7",
+  "gender": "Male",
+  "age": 37,
+  "education": "High school"
+ },
+ {
+  "id": 9,
+  "name": "Synth8",
+  "gender": "Female",
+  "age": 38,
+  "education": "High school"
+ },
+ {
+  "id": 10,
+  "name": "Synth9",
+  "gender": "Male",
+  "age": 39,
+  "education": "High school"
+ },
+ {
+  "id": 12,
+  "name": "Synth10",
+  "gender": "Female",
+  "age": 40,
+  "education": "High school"
+ },
+ {
+  "id": 14,
+  "name": "Synth11",
+  "gender": "Male",
+  "age": 41,
+  "education": "High school"
+ },
+ {
+  "id": 15,
+  "name": "Synth12",
+  "gender": "Female",
+  "age": 42,
+  "education": "High school"
+ },
+ {
+  "id": 18,
+  "name": "Synth13",
+  "gender": "Male",
+  "age": 43,
+  "education": "High school"
+ },
+ {
+  "id": 21,
+  "name": "Synth14",
+  "gender": "Female",
+  "age": 44,
+  "education": "High school"
+ },
+ {
+  "id": 23,
+  "name": "Synth15",
+  "gender": "Male",
+  "age": 45,
+  "education": "High school"
+ }
+]

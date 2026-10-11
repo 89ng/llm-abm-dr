@@ -1,0 +1,577 @@
+id,day,t,action
+s1,0,28801,Begin focused work on desktop/laptop at workplace
+s1,0,29401,Begin focused work on desktop/laptop at workplace
+s1,0,30001,Begin focused work on desktop/laptop at workplace
+s1,0,30601,Begin focused work on desktop/laptop at workplace
+s1,0,31201,Begin focused work on desktop/laptop at workplace
+s1,0,31801,Begin focused work on desktop/laptop at workplace
+s1,0,32401,Begin focused work on desktop/laptop at workplace
+s1,0,33001,Begin focused work on desktop/laptop at workplace
+s1,0,33601,Begin focused work on desktop/laptop at workplace
+s1,0,34201,Begin focused work on desktop/laptop at workplace
+s1,0,34801,Begin focused work on desktop/laptop at workplace
+s1,0,35401,Begin focused work on desktop/laptop at workplace
+s1,0,36001,Begin focused work on desktop/laptop at workplace
+s1,0,36601,Begin focused work on desktop/laptop at workplace
+s1,0,37201,Begin focused work on desktop/laptop at workplace
+s1,0,37801,Begin focused work on desktop/laptop at workplace
+s1,0,38401,Begin focused work on desktop/laptop at workplace
+s1,0,39001,Begin focused work on desktop/laptop at workplace
+s1,0,39601,Begin focused work on desktop/laptop at workplace
+s1,0,40201,Begin focused work on desktop/laptop at workplace
+s1,0,40801,Begin focused work on desktop/laptop at workplace
+s1,0,41401,Begin focused work on desktop/laptop at workplace
+s1,0,42001,Begin focused work on desktop/laptop at workplace
+s1,0,42601,Begin focused work on desktop/laptop at workplace
+s1,0,43201,Begin focused work on desktop/laptop at workplace
+s1,0,43801,Begin focused work on desktop/laptop at workplace
+s1,0,44401,Begin focused work on desktop/laptop at workplace
+s1,0,45001,Begin focused work on desktop/laptop at workplace
+s1,0,45601,Begin focused work on desktop/laptop at workplace
+s1,0,46201,Begin focused work on desktop/laptop at workplace
+s1,0,46801,Begin focused work on desktop/laptop at workplace
+s1,0,47401,Begin focused work on desktop/laptop at workplace
+s1,0,48001,Begin focused work on desktop/laptop at workplace
+s1,0,48601,Begin focused work on desktop/laptop at workplace
+s1,0,49201,Begin focused work on desktop/laptop at workplace
+s1,0,49801,Begin focused work on desktop/laptop at workplace
+s1,0,50401,Begin focused work on desktop/laptop at workplace
+s1,0,51001,Begin focused work on desktop/laptop at workplace
+s1,0,51601,Begin focused work on desktop/laptop at workplace
+s1,0,52201,Begin focused work on desktop/laptop at workplace
+s1,0,52801,Begin focused work on desktop/laptop at workplace
+s1,0,53401,Begin focused work on desktop/laptop at workplace
+s1,0,54001,Begin focused work on desktop/laptop at workplace
+s1,0,54601,Begin focused work on desktop/laptop at workplace
+s1,0,55201,Begin focused work on desktop/laptop at workplace
+s1,0,55801,Begin focused work on desktop/laptop at workplace
+s1,0,56401,Begin focused work on desktop/laptop at workplace
+s1,0,57001,Begin focused work on desktop/laptop at workplace
+s1,0,57601,Continue sleeping soundly in bed
+s1,0,58201,Continue sleeping soundly in bed
+s1,0,58801,Continue sleeping soundly in bed
+s1,0,59401,Continue sleeping soundly in bed
+s1,0,60001,Continue sleeping soundly in bed
+s1,0,60601,Continue sleeping soundly in bed
+s1,0,61201,Continue sleeping soundly in bed
+s1,0,61801,Continue sleeping soundly in bed
+s1,0,62401,Continue sleeping soundly in bed
+s1,0,63001,Continue sleeping soundly in bed
+s1,0,63601,Continue sleeping soundly in bed
+s1,0,64201,Continue sleeping soundly in bed
+s1,0,64801,Continue sleeping soundly in bed
+s1,0,65401,Continue sleeping soundly in bed
+s1,0,66001,Continue sleeping soundly in bed
+s1,0,66601,Continue sleeping soundly in bed
+s1,0,67201,Continue sleeping soundly in bed
+s1,0,67801,Continue sleeping soundly in bed
+s1,0,68401,Continue sleeping soundly in bed
+s1,0,69001,Continue sleeping soundly in bed
+s1,0,69601,Continue sleeping soundly in bed
+s1,0,70201,Continue sleeping soundly in bed
+s1,0,70801,Continue sleeping soundly in bed
+s1,0,71401,Continue sleeping soundly in bed
+s1,0,72001,Continue sleeping soundly in bed
+s1,0,72601,Continue sleeping soundly in bed
+s1,0,73201,Continue sleeping soundly in bed
+s1,0,73801,Continue sleeping soundly in bed
+s1,0,74401,Continue sleeping soundly in bed
+s1,0,75001,Continue sleeping soundly in bed
+s1,0,75601,Continue sleeping soundly in bed
+s1,0,76201,Continue sleeping soundly in bed
+s1,0,76801,Continue sleeping soundly in bed
+s1,0,77401,Continue sleeping soundly in bed
+s1,0,78001,Continue sleeping soundly in bed
+s1,0,78601,Continue sleeping soundly in bed
+s1,0,79201,Continue sleeping soundly in bed
+s1,0,79801,Continue sleeping soundly in bed
+s1,0,80401,Continue sleeping soundly in bed
+s1,0,81001,Continue sleeping soundly in bed
+s1,0,81601,Continue sleeping soundly in bed
+s1,0,82201,Continue sleeping soundly in bed
+s1,0,82801,Continue sleeping soundly in bed
+s1,0,83401,Continue sleeping soundly in bed
+s1,0,84001,Continue sleeping soundly in bed
+s1,0,84601,Continue sleeping soundly in bed
+s1,0,85201,Continue sleeping soundly in bed
+s1,0,85801,Continue sleeping soundly in bed
+s1,1,1,Continue sleeping soundly in bed
+s1,1,601,Continue sleeping soundly in bed
+s1,1,1201,Continue sleeping soundly in bed
+s1,1,1801,Continue sleeping soundly in bed
+s1,1,2401,Continue sleeping soundly in bed
+s1,1,3001,Continue sleeping soundly in bed
+s1,1,3601,Continue sleeping soundly in bed
+s1,1,4201,Continue sleeping soundly in bed
+s1,1,4801,Continue sleeping soundly in bed
+s1,1,5401,Continue sleeping soundly in bed
+s1,1,6001,Continue sleeping soundly in bed
+s1,1,6601,Continue sleeping soundly in bed
+s1,1,7201,Continue sleeping soundly in bed
+s1,1,7801,Continue sleeping soundly in bed
+s1,1,8401,Continue sleeping soundly in bed
+s1,1,9001,Continue sleeping soundly in bed
+s1,1,9601,Continue sleeping soundly in bed
+s1,1,10201,Continue sleeping soundly in bed
+s1,1,10801,Continue sleeping soundly in bed
+s1,1,11401,Continue sleeping soundly in bed
+s1,1,12001,Continue sleeping soundly in bed
+s1,1,12601,Continue sleeping soundly in bed
+s1,1,13201,Continue sleeping soundly in bed
+s1,1,13801,Continue sleeping soundly in bed
+s1,1,14401,Continue sleeping soundly in bed
+s1,1,15001,Continue sleeping soundly in bed
+s1,1,15601,Continue sleeping soundly in bed
+s1,1,16201,Continue sleeping soundly in bed
+s1,1,16801,Continue sleeping soundly in bed
+s1,1,17401,Continue sleeping soundly in bed
+s1,1,18001,Continue sleeping soundly in bed
+s1,1,18601,Continue sleeping soundly in bed
+s1,1,19201,Continue sleeping soundly in bed
+s1,1,19801,Continue sleeping soundly in bed
+s1,1,20401,Continue sleeping soundly in bed
+s1,1,21001,Continue sleeping soundly in bed
+s1,1,21601,Continue sleeping soundly in bed
+s1,1,22201,Continue sleeping soundly in bed
+s1,1,22801,Continue sleeping soundly in bed
+s1,1,23401,Continue sleeping soundly in bed
+s1,1,24001,Continue sleeping soundly in bed
+s1,1,24601,Continue sleeping soundly in bed
+s1,1,25201,Prepare for work and gather items
+s1,1,25801,Prepare for work and gather items
+s1,1,26401,Prepare for work and gather items
+s1,1,27001,Prepare for work and gather items
+s1,1,27601,Prepare for work and gather items
+s1,1,28201,Prepare for work and gather items
+s1,1,28801,Begin focused work on desktop/laptop at workplace
+s1,1,29401,Begin focused work on desktop/laptop at workplace
+s1,1,30001,Begin focused work on desktop/laptop at workplace
+s1,1,30601,Begin focused work on desktop/laptop at workplace
+s1,1,31201,Begin focused work on desktop/laptop at workplace
+s1,1,31801,Begin focused work on desktop/laptop at workplace
+s1,1,32401,Begin focused work on desktop/laptop at workplace
+s1,1,33001,Begin focused work on desktop/laptop at workplace
+s1,1,33601,Begin focused work on desktop/laptop at workplace
+s1,1,34201,Begin focused work on desktop/laptop at workplace
+s1,1,34801,Begin focused work on desktop/laptop at workplace
+s1,1,35401,Begin focused work on desktop/laptop at workplace
+s1,1,36001,Begin focused work on desktop/laptop at workplace
+s1,1,36601,Begin focused work on desktop/laptop at workplace
+s1,1,37201,Begin focused work on desktop/laptop at workplace
+s1,1,37801,Begin focused work on desktop/laptop at workplace
+s1,1,38401,Begin focused work on desktop/laptop at workplace
+s1,1,39001,Begin focused work on desktop/laptop at workplace
+s1,1,39601,Begin focused work on desktop/laptop at workplace
+s1,1,40201,Begin focused work on desktop/laptop at workplace
+s1,1,40801,Begin focused work on desktop/laptop at workplace
+s1,1,41401,Begin focused work on desktop/laptop at workplace
+s1,1,42001,Begin focused work on desktop/laptop at workplace
+s1,1,42601,Begin focused work on desktop/laptop at workplace
+s1,1,43201,Begin focused work on desktop/laptop at workplace
+s1,1,43801,Begin focused work on desktop/laptop at workplace
+s1,1,44401,Begin focused work on desktop/laptop at workplace
+s1,1,45001,Begin focused work on desktop/laptop at workplace
+s1,1,45601,Begin focused work on desktop/laptop at workplace
+s1,1,46201,Begin focused work on desktop/laptop at workplace
+s1,1,46801,Begin focused work on desktop/laptop at workplace
+s1,1,47401,Begin focused work on desktop/laptop at workplace
+s1,1,48001,Begin focused work on desktop/laptop at workplace
+s1,1,48601,Begin focused work on desktop/laptop at workplace
+s1,1,49201,Begin focused work on desktop/laptop at workplace
+s1,1,49801,Begin focused work on desktop/laptop at workplace
+s1,1,50401,Begin focused work on desktop/laptop at workplace
+s1,1,51001,Begin focused work on desktop/laptop at workplace
+s1,1,51601,Begin focused work on desktop/laptop at workplace
+s1,1,52201,Begin focused work on desktop/laptop at workplace
+s1,1,52801,Begin focused work on desktop/laptop at workplace
+s1,1,53401,Begin focused work on desktop/laptop at workplace
+s1,1,54001,Begin focused work on desktop/laptop at workplace
+s1,1,54601,Begin focused work on desktop/laptop at workplace
+s1,1,55201,Begin focused work on desktop/laptop at workplace
+s1,1,55801,Begin focused work on desktop/laptop at workplace
+s1,1,56401,Begin focused work on desktop/laptop at workplace
+s1,1,57001,Begin focused work on desktop/laptop at workplace
+s1,1,57601,Continue sleeping soundly in bed
+s1,1,58201,Continue sleeping soundly in bed
+s1,1,58801,Continue sleeping soundly in bed
+s1,1,59401,Continue sleeping soundly in bed
+s1,1,60001,Continue sleeping soundly in bed
+s1,1,60601,Continue sleeping soundly in bed
+s1,1,61201,Continue sleeping soundly in bed
+s1,1,61801,Continue sleeping soundly in bed
+s1,1,62401,Continue sleeping soundly in bed
+s1,1,63001,Continue sleeping soundly in bed
+s1,1,63601,Continue sleeping soundly in bed
+s1,1,64201,Continue sleeping soundly in bed
+s1,1,64801,Continue sleeping soundly in bed
+s1,1,65401,Continue sleeping soundly in bed
+s1,1,66001,Continue sleeping soundly in bed
+s1,1,66601,Continue sleeping soundly in bed
+s1,1,67201,Continue sleeping soundly in bed
+s1,1,67801,Continue sleeping soundly in bed
+s1,1,68401,Continue sleeping soundly in bed
+s1,1,69001,Continue sleeping soundly in bed
+s1,1,69601,Continue sleeping soundly in bed
+s1,1,70201,Continue sleeping soundly in bed
+s1,1,70801,Continue sleeping soundly in bed
+s1,1,71401,Continue sleeping soundly in bed
+s1,1,72001,Continue sleeping soundly in bed
+s1,1,72601,Continue sleeping soundly in bed
+s1,1,73201,Continue sleeping soundly in bed
+s1,1,73801,Continue sleeping soundly in bed
+s1,1,74401,Continue sleeping soundly in bed
+s1,1,75001,Continue sleeping soundly in bed
+s1,1,75601,Continue sleeping soundly in bed
+s1,1,76201,Continue sleeping soundly in bed
+s1,1,76801,Continue sleeping soundly in bed
+s1,1,77401,Continue sleeping soundly in bed
+s1,1,78001,Continue sleeping soundly in bed
+s1,1,78601,Continue sleeping soundly in bed
+s1,1,79201,Continue sleeping soundly in bed
+s1,1,79801,Continue sleeping soundly in bed
+s1,1,80401,Continue sleeping soundly in bed
+s1,1,81001,Continue sleeping soundly in bed
+s1,1,81601,Continue sleeping soundly in bed
+s1,1,82201,Continue sleeping soundly in bed
+s1,1,82801,Continue sleeping soundly in bed
+s1,1,83401,Continue sleeping soundly in bed
+s1,1,84001,Continue sleeping soundly in bed
+s1,1,84601,Continue sleeping soundly in bed
+s1,1,85201,Continue sleeping soundly in bed
+s1,1,85801,Continue sleeping soundly in bed
+s1,2,1,Continue sleeping soundly in bed
+s1,2,601,Continue sleeping soundly in bed
+s1,2,1201,Continue sleeping soundly in bed
+s1,2,1801,Continue sleeping soundly in bed
+s1,2,2401,Continue sleeping soundly in bed
+s1,2,3001,Continue sleeping soundly in bed
+s1,2,3601,Continue sleeping soundly in bed
+s1,2,4201,Continue sleeping soundly in bed
+s1,2,4801,Continue sleeping soundly in bed
+s1,2,5401,Continue sleeping soundly in bed
+s1,2,6001,Continue sleeping soundly in bed
+s1,2,6601,Continue sleeping soundly in bed
+s1,2,7201,Continue sleeping soundly in bed
+s1,2,7801,Continue sleeping soundly in bed
+s1,2,8401,Continue sleeping soundly in bed
+s1,2,9001,Continue sleeping soundly in bed
+s1,2,9601,Continue sleeping soundly in bed
+s1,2,10201,Continue sleeping soundly in bed
+s1,2,10801,Continue sleeping soundly in bed
+s1,2,11401,Continue sleeping soundly in bed
+s1,2,12001,Continue sleeping soundly in bed
+s1,2,12601,Continue sleeping soundly in bed
+s1,2,13201,Continue sleeping soundly in bed
+s1,2,13801,Continue sleeping soundly in bed
+s1,2,14401,Continue sleeping soundly in bed
+s1,2,15001,Continue sleeping soundly in bed
+s1,2,15601,Continue sleeping soundly in bed
+s1,2,16201,Continue sleeping soundly in bed
+s1,2,16801,Continue sleeping soundly in bed
+s1,2,17401,Continue sleeping soundly in bed
+s1,2,18001,Continue sleeping soundly in bed
+s1,2,18601,Continue sleeping soundly in bed
+s1,2,19201,Continue sleeping soundly in bed
+s1,2,19801,Continue sleeping soundly in bed
+s1,2,20401,Continue sleeping soundly in bed
+s1,2,21001,Continue sleeping soundly in bed
+s1,2,21601,Continue sleeping soundly in bed
+s1,2,22201,Continue sleeping soundly in bed
+s1,2,22801,Continue sleeping soundly in bed
+s1,2,23401,Continue sleeping soundly in bed
+s1,2,24001,Continue sleeping soundly in bed
+s1,2,24601,Continue sleeping soundly in bed
+s1,2,25201,Prepare for work and gather items
+s1,2,25801,Prepare for work and gather items
+s1,2,26401,Prepare for work and gather items
+s1,2,27001,Prepare for work and gather items
+s1,2,27601,Prepare for work and gather items
+s1,2,28201,Prepare for work and gather items
+s2,0,28801,Commute from workplace to home
+s2,0,29401,Cook the meal
+s2,0,30001,Eat the prepared meal
+s2,0,30601,Clean up after eating
+s2,0,31201,Clean up after eating
+s2,0,31801,Clean up after eating
+s2,0,32401,Clean up after eating
+s2,0,33001,Clean up after eating
+s2,0,33601,Clean up after eating
+s2,0,34201,Clean up after eating
+s2,0,34801,Clean up after eating
+s2,0,35401,Clean up after eating
+s2,0,36001,Clean up after eating
+s2,0,36601,Clean up after eating
+s2,0,37201,Clean up after eating
+s2,0,37801,Clean up after eating
+s2,0,38401,Clean up after eating
+s2,0,39001,Clean up after eating
+s2,0,39601,Clean up after eating
+s2,0,40201,Clean up after eating
+s2,0,40801,Clean up after eating
+s2,0,41401,Clean up after eating
+s2,0,42001,Clean up after eating
+s2,0,42601,Clean up after eating
+s2,0,43201,Clean up after eating
+s2,0,43801,Clean up after eating
+s2,0,44401,Clean up after eating
+s2,0,45001,Clean up after eating
+s2,0,45601,Clean up after eating
+s2,0,46201,Clean up after eating
+s2,0,46801,Clean up after eating
+s2,0,47401,Clean up after eating
+s2,0,48001,Clean up after eating
+s2,0,48601,Clean up after eating
+s2,0,49201,Clean up after eating
+s2,0,49801,Clean up after eating
+s2,0,50401,Clean up after eating
+s2,0,51001,Clean up after eating
+s2,0,51601,Clean up after eating
+s2,0,52201,Clean up after eating
+s2,0,52801,Clean up after eating
+s2,0,53401,Clean up after eating
+s2,0,54001,Clean up after eating
+s2,0,54601,Clean up after eating
+s2,0,55201,Clean up after eating
+s2,0,55801,Clean up after eating
+s2,0,56401,Clean up after eating
+s2,0,57001,Clean up after eating
+s2,0,57601,Clean up after eating
+s2,0,58201,Clean up after eating
+s2,0,58801,Clean up after eating
+s2,0,59401,Clean up after eating
+s2,0,60001,Clean up after eating
+s2,0,60601,Clean up after eating
+s2,0,61201,Clean up after eating
+s2,0,61801,Clean up after eating
+s2,0,62401,Clean up after eating
+s2,0,63001,Clean up after eating
+s2,0,63601,Clean up after eating
+s2,0,64201,Clean up after eating
+s2,0,64801,Clean up after eating
+s2,0,65401,Clean up after eating
+s2,0,66001,Clean up after eating
+s2,0,66601,Clean up after eating
+s2,0,67201,Clean up after eating
+s2,0,67801,Clean up after eating
+s2,0,68401,Clean up after eating
+s2,0,69001,Clean up after eating
+s2,0,69601,Clean up after eating
+s2,0,70201,Clean up after eating
+s2,0,70801,Clean up after eating
+s2,0,71401,Clean up after eating
+s2,0,72001,Clean up after eating
+s2,0,72601,Clean up after eating
+s2,0,73201,Clean up after eating
+s2,0,73801,Clean up after eating
+s2,0,74401,Clean up after eating
+s2,0,75001,Clean up after eating
+s2,0,75601,Clean up after eating
+s2,0,76201,Clean up after eating
+s2,0,76801,Clean up after eating
+s2,0,77401,Clean up after eating
+s2,0,78001,Clean up after eating
+s2,0,78601,Clean up after eating
+s2,0,79201,Clean up after eating
+s2,0,79801,Clean up after eating
+s2,0,80401,Clean up after eating
+s2,0,81001,Clean up after eating
+s2,0,81601,Clean up after eating
+s2,0,82201,Clean up after eating
+s2,0,82801,Clean up after eating
+s2,0,83401,Clean up after eating
+s2,0,84001,Clean up after eating
+s2,0,84601,Clean up after eating
+s2,0,85201,Clean up after eating
+s2,0,85801,Clean up after eating
+s2,1,1,Clean up after eating
+s2,1,601,Clean up after eating
+s2,1,1201,Clean up after eating
+s2,1,1801,Clean up after eating
+s2,1,2401,Clean up after eating
+s2,1,3001,Clean up after eating
+s2,1,3601,Clean up after eating
+s2,1,4201,Clean up after eating
+s2,1,4801,Clean up after eating
+s2,1,5401,Clean up after eating
+s2,1,6001,Clean up after eating
+s2,1,6601,Clean up after eating
+s2,1,7201,Clean up after eating
+s2,1,7801,Clean up after eating
+s2,1,8401,Clean up after eating
+s2,1,9001,Clean up after eating
+s2,1,9601,Clean up after eating
+s2,1,10201,Clean up after eating
+s2,1,10801,Clean up after eating
+s2,1,11401,Clean up after eating
+s2,1,12001,Clean up after eating
+s2,1,12601,Clean up after eating
+s2,1,13201,Clean up after eating
+s2,1,13801,Clean up after eating
+s2,1,14401,Clean up after eating
+s2,1,15001,Clean up after eating
+s2,1,15601,Clean up after eating
+s2,1,16201,Clean up after eating
+s2,1,16801,Clean up after eating
+s2,1,17401,Clean up after eating
+s2,1,18001,Clean up after eating
+s2,1,18601,Clean up after eating
+s2,1,19201,Clean up after eating
+s2,1,19801,Clean up after eating
+s2,1,20401,Clean up after eating
+s2,1,21001,Clean up after eating
+s2,1,21601,Clean up after eating
+s2,1,22201,Clean up after eating
+s2,1,22801,Clean up after eating
+s2,1,23401,Clean up after eating
+s2,1,24001,Clean up after eating
+s2,1,24601,Clean up after eating
+s2,1,25201,Clean up after eating
+s2,1,25801,Clean up after eating
+s2,1,26401,Clean up after eating
+s2,1,27001,Clean up after eating
+s2,1,27601,Clean up after eating
+s2,1,28201,Clean up after eating
+s2,1,28801,Commute from workplace to home
+s2,1,29401,Cook the meal
+s2,1,30001,Eat the prepared meal
+s2,1,30601,Clean up after eating
+s2,1,31201,Clean up after eating
+s2,1,31801,Clean up after eating
+s2,1,32401,Clean up after eating
+s2,1,33001,Clean up after eating
+s2,1,33601,Clean up after eating
+s2,1,34201,Clean up after eating
+s2,1,34801,Clean up after eating
+s2,1,35401,Clean up after eating
+s2,1,36001,Clean up after eating
+s2,1,36601,Clean up after eating
+s2,1,37201,Clean up after eating
+s2,1,37801,Clean up after eating
+s2,1,38401,Clean up after eating
+s2,1,39001,Clean up after eating
+s2,1,39601,Clean up after eating
+s2,1,40201,Clean up after eating
+s2,1,40801,Clean up after eating
+s2,1,41401,Clean up after eating
+s2,1,42001,Clean up after eating
+s2,1,42601,Clean up after eating
+s2,1,43201,Clean up after eating
+s2,1,43801,Clean up after eating
+s2,1,44401,Clean up after eating
+s2,1,45001,Clean up after eating
+s2,1,45601,Clean up after eating
+s2,1,46201,Clean up after eating
+s2,1,46801,Clean up after eating
+s2,1,47401,Clean up after eating
+s2,1,48001,Clean up after eating
+s2,1,48601,Clean up after eating
+s2,1,49201,Clean up after eating
+s2,1,49801,Clean up after eating
+s2,1,50401,Clean up after eating
+s2,1,51001,Clean up after eating
+s2,1,51601,Clean up after eating
+s2,1,52201,Clean up after eating
+s2,1,52801,Clean up after eating
+s2,1,53401,Clean up after eating
+s2,1,54001,Clean up after eating
+s2,1,54601,Clean up after eating
+s2,1,55201,Clean up after eating
+s2,1,55801,Clean up after eating
+s2,1,56401,Clean up after eating
+s2,1,57001,Clean up after eating
+s2,1,57601,Clean up after eating
+s2,1,58201,Clean up after eating
+s2,1,58801,Clean up after eating
+s2,1,59401,Clean up after eating
+s2,1,60001,Clean up after eating
+s2,1,60601,Clean up after eating
+s2,1,61201,Clean up after eating
+s2,1,61801,Clean up after eating
+s2,1,62401,Clean up after eating
+s2,1,63001,Clean up after eating
+s2,1,63601,Clean up after eating
+s2,1,64201,Clean up after eating
+s2,1,64801,Clean up after eating
+s2,1,65401,Clean up after eating
+s2,1,66001,Clean up after eating
+s2,1,66601,Clean up after eating
+s2,1,67201,Clean up after eating
+s2,1,67801,Clean up after eating
+s2,1,68401,Clean up after eating
+s2,1,69001,Clean up after eating
+s2,1,69601,Clean up after eating
+s2,1,70201,Clean up after eating
+s2,1,70801,Clean up after eating
+s2,1,71401,Clean up after eating
+s2,1,72001,Clean up after eating
+s2,1,72601,Clean up after eating
+s2,1,73201,Clean up after eating
+s2,1,73801,Clean up after eating
+s2,1,74401,Clean up after eating
+s2,1,75001,Clean up after eating
+s2,1,75601,Clean up after eating
+s2,1,76201,Clean up after eating
+s2,1,76801,Clean up after eating
+s2,1,77401,Clean up after eating
+s2,1,78001,Clean up after eating
+s2,1,78601,Clean up after eating
+s2,1,79201,Clean up after eating
+s2,1,79801,Clean up after eating
+s2,1,80401,Clean up after eating
+s2,1,81001,Clean up after eating
+s2,1,81601,Clean up after eating
+s2,1,82201,Clean up after eating
+s2,1,82801,Clean up after eating
+s2,1,83401,Clean up after eating
+s2,1,84001,Clean up after eating
+s2,1,84601,Clean up after eating
+s2,1,85201,Clean up after eating
+s2,1,85801,Clean up after eating
+s2,2,1,Clean up after eating
+s2,2,601,Clean up after eating
+s2,2,1201,Clean up after eating
+s2,2,1801,Clean up after eating
+s2,2,2401,Clean up after eating
+s2,2,3001,Clean up after eating
+s2,2,3601,Clean up after eating
+s2,2,4201,Clean up after eating
+s2,2,4801,Clean up after eating
+s2,2,5401,Clean up after eating
+s2,2,6001,Clean up after eating
+s2,2,6601,Clean up after eating
+s2,2,7201,Clean up after eating
+s2,2,7801,Clean up after eating
+s2,2,8401,Clean up after eating
+s2,2,9001,Clean up after eating
+s2,2,9601,Clean up after eating
+s2,2,10201,Clean up after eating
+s2,2,10801,Clean up after eating
+s2,2,11401,Clean up after eating
+s2,2,12001,Clean up after eating
+s2,2,12601,Clean up after eating
+s2,2,13201,Clean up after eating
+s2,2,13801,Clean up after eating
+s2,2,14401,Clean up after eating
+s2,2,15001,Clean up after eating
+s2,2,15601,Clean up after eating
+s2,2,16201,Clean up after eating
+s2,2,16801,Clean up after eating
+s2,2,17401,Clean up after eating
+s2,2,18001,Clean up after eating
+s2,2,18601,Clean up after eating
+s2,2,19201,Clean up after eating
+s2,2,19801,Clean up after eating
+s2,2,20401,Clean up after eating
+s2,2,21001,Clean up after eating
+s2,2,21601,Clean up after eating
+s2,2,22201,Clean up after eating
+s2,2,22801,Clean up after eating
+s2,2,23401,Clean up after eating
+s2,2,24001,Clean up after eating
+s2,2,24601,Clean up after eating
+s2,2,25201,Clean up after eating
+s2,2,25801,Clean up after eating
+s2,2,26401,Clean up after eating
+s2,2,27001,Clean up after eating
+s2,2,27601,Clean up after eating
+s2,2,28201,Clean up after eating

@@ -1,0 +1,16 @@
+{
+  "fixture_layer": "synthetic",
+  "id_namespace": "synthetic_fixture_v1",
+  "generator": "data/fixtures/synthetic/generate.py",
+  "contents": {
+    "traces/synth_trace_48h.csv": "2 agents x 288 snapshots on the legacy day/t grid (day reset + cross-midnight)",
+    "traces/synth_trace_24h.csv": "distinct second run, same grid, different actions (multi-run separation)",
+    "traces/synth_trace_result48.csv": "result-style columns with embedded status/profile JSON",
+    "households/synth_hvac15min.csv": "3 hh x 96 rows; hh2 has 8 missing total_kw cells; total_kw never equals appliance sum",
+    "households/synth_household_dataset.csv": "16 households incl. missing_thermal/zero_area/missing_floor_area/no_heat_source/type_sentinel/composite_source/shared_egid exemplars",
+    "households/synth_survey.csv": "16 rows, sparse ids (id-1 arithmetic fails from row 10)",
+    "personas/synth_agents.json": "16 personas, file order = survey",
+    "weather/synth_tmy.epw": "Dec30-Jan2, hour 1..24, stitched years 1998/1999"
+  },
+  "note": "fully fictional; contains no source data"
+}

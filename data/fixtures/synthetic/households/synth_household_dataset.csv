@@ -1,0 +1,17 @@
+household_id,gender,age,Total_number_members,postal_code,floor_area_m2,rooms,house_type,housing_type,energy_source_space_heating,space_heating_system,energy_source_hot_water,Heating_control,qb_egid,qb_area_era_m2,qb_source_heating,qb_system_heating,qb_thermal_specific_capacity_Wh_m2_K,qb_thermal_transmittance_signature_kW_m2_K,qb_power_heating_signature_kW
+0,Woman,30,1,1000,50,3.0,Apartment,Apartment,Gas,Boiler,Gas,Individual,EG1,80.0,Gas,Boiler for single building,110.0,0.0015,8.0
+1,Man,31,2,1000,51,3.0,Apartment,Apartment,Gas,Boiler,Gas,Individual,EG1,80.0,Gas,Boiler for single building,110.0,0.0015,8.0
+2,Woman,32,3,1000,52,3.0,Apartment,Apartment,Gas,Boiler,Gas,Individual,EG1,80.0,Gas,Boiler for single building,110.0,0.0015,8.0
+3,Man,33,4,1000,53,3.0,Apartment,Apartment,Gas,Boiler,Gas,Individual,EG1,80.0,Gas,Boiler for single building,,,
+4,Woman,34,1,1000,54,3.0,Apartment,Apartment,Gas,Boiler,Gas,Individual,EG1,80.0,Gas,Boiler for single building,110.0,0.0015,8.0
+5,Man,35,2,1000,55,3.0,Apartment,Apartment,Gas,Boiler,Gas,Individual,EG1,0.0,Gas,Boiler for single building,110.0,0.0015,8.0
+6,Woman,36,3,1000,56,3.0,Apartment,Apartment,Gas,Boiler,Gas,Individual,EG1,80.0,Gas,Boiler for single building,110.0,0.0015,8.0
+7,Man,37,4,1000,,3.0,Apartment,Apartment,Gas,Boiler,Gas,Individual,EG1,80.0,Gas,Boiler for single building,110.0,0.0015,8.0
+8,Woman,38,1,1000,58,3.0,Apartment,Apartment,Gas,Boiler,Gas,Individual,EG1,80.0,Gas,Boiler for single building,110.0,0.0015,8.0
+9,Man,39,2,1000,59,3.0,Apartment,Apartment,Gas,Boiler,Gas,Individual,EG1,80.0,,No heat generator,110.0,0.0015,8.0
+10,Woman,40,3,1000,60,3.0,Apartment,Apartment,Gas,Boiler,Gas,Individual,EG1,80.0,Gas,Boiler for single building,110.0,0.0015,8.0
+11,Man,41,4,1000,61,3.0,Apartment,0.0,Gas,Boiler,Gas,Individual,EG1,80.0,Gas,Boiler for single building,110.0,0.0015,8.0
+12,Woman,42,1,1000,62,3.0,Apartment,Apartment,Gas,Boiler,Gas,Individual,EG1,80.0,Gas/Oil,Boiler for single building,110.0,0.0015,8.0
+13,Man,43,2,1000,63,3.0,Apartment,Apartment,Gas,Boiler,Gas,Individual,EG_SH,80.0,Gas,Boiler for single building,110.0,0.0015,8.0
+14,Woman,44,3,1000,64,3.0,Apartment,Apartment,Gas,Boiler,Gas,Individual,EG_SH,80.0,Gas,Boiler for single building,110.0,0.0015,8.0
+15,Man,45,4,1000,65,3.0,Apartment,Apartment,Gas,Boiler,Gas,Individual,EG1,80.0,Gas,Boiler for single building,110.0,0.0015,8.0
