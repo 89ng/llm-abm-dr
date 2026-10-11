@@ -199,6 +199,13 @@ class ComfortPolicyConfig:
     # only this short retry backoff (sim seconds) suppresses an immediate
     # re-call at the next checkpoint. Audit finding A-2.
     retry_backoff_s: int = 60
+    # R2-03: cap on attempts per pending comfort "offer" (one-shot event,
+    # DR offer, trigger). Attempt n+1 is allowed when
+    # elapsed_s >= last_attempt + retry_backoff_s; once ``attempts``
+    # reaches this cap the offer is declared exhausted and reported to
+    # the coordinator. Read by AS1ResidentPolicy; the LLM policy's own
+    # retry semantics are unchanged.
+    max_attempts: int = 3
     # D10/D15: persona wiring. None disables the channel; otherwise
     # PersonaConfig(path= or texts=, variant="original" (verbatim; the
     # "revised" slot is a no-rewrite placeholder pending a dedicated
@@ -220,6 +227,15 @@ class _PersonState:
     # earliest elapsed_s at which a failed call may be retried; triggers
     # stay pending in the meantime (one-shots are NOT consumed on failure)
     retry_not_before_elapsed_s: int | None = None
+    # R2-03 (AS1): the pending comfort "offer" being worked on — a dict
+    # {offer_id, reason, event_ids, request_id, attempts, failed_at_s,
+    # retry_after_s, last_error, exhausted} or None. Created at the first
+    # due checkpoint for a due-reason source; survives failed attempts so
+    # the SAME logical request_id is reused on every retry.
+    pending_offer: dict[str, Any] | None = None
+    # R2-03 (AS1): monotonically increasing offer counter — gives each
+    # offer a unique, stable identity (and request_id) across retries.
+    offer_seq: int = 0
 
 
 def _person_due_reasons(

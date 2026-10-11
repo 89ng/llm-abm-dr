@@ -352,3 +352,370 @@ def test_as1_missing_persona_fails_loudly(tmp_path):
             {},
         )
     policy.close()
+
+
+# --------------------------------------------------------------------------
+# R2 fixes: per-tick activity, as1_frame, durable retries, memory/lifecycle
+# --------------------------------------------------------------------------
+
+from urban_energy.contracts import (  # noqa: E402
+    CONTRACT_VERSION,
+    ActionOutcome,
+    ActionType,
+    ComfortReference,
+    ComfortState,
+    ObservationBatch,
+    OutcomeStatus,
+    PersonObservation,
+    SimEvent,
+)
+from urban_energy.behavior.adapters.activity_map import (  # noqa: E402
+    PRESENCE as CANONICAL_ACTIVITY,
+)
+
+
+def _policy(tmp_path):
+    scenario = _scenario()
+    wiring = _wiring()
+    policy = make_policy(wiring["policy"], scenario, tmp_path, REPO)
+    policy.reset(
+        {"persons": [{"person_id": "1"}, {"person_id": "2"}]}, {}
+    )
+    return policy
+
+
+def _obs(elapsed, tick, events=(), prev_outcome=None, indoor=20.0):
+    """Comfortable-in-band observation for both residents; optional
+    one-shot events and a resolver outcome for person '1'."""
+    def person(pid, hid, outcome):
+        return PersonObservation(
+            person_id=pid, household_id=hid, presence=True,
+            indoor_temperature_C=indoor,
+            comfort_reference=ComfortReference(
+                low_C=10.0, high_C=30.0, source="test"),
+            comfort_state=ComfortState(),
+            requested_setpoint_C=20.0,
+            control_permissions=[
+                ActionType.REQUEST_LOCAL_SETPOINT, ActionType.HOLD],
+            previous_action_outcome=outcome,
+        )
+    return ObservationBatch(
+        schema_version=CONTRACT_VERSION, run_id="it-as1", tick_id=tick,
+        elapsed_s=elapsed, snapshot_id=f"it-as1:{tick}",
+        observation_delta_s=0 if tick == 0 else 300,
+        calendar_time="2025-01-31T08:00:00+01:00",
+        events=list(events),
+        persons=[person("1", "h001", prev_outcome),
+                 person("2", "h002", None)],
+    )
+
+
+async def _drive_tick(pol, o):
+    """advance + runner-style decide over the due subset only."""
+    sched = pol.advance(o)
+    due = [p for p in o.persons if p.person_id in sched.due_person_ids]
+    if not due:
+        return []
+    batch = await pol.decide(o.model_copy(update={"persons": due}))
+    return list(batch.decisions)
+
+
+def _comfort_requests(pol):
+    return [
+        r for r in pol.llm.requests
+        if any(pol.llm.COMFORT_MARKER in str(m["content"])
+               for m in r["dialog"])
+    ]
+
+
+def test_as1_agents_advance_every_tick_without_triggers(tmp_path):
+    """R2-01: step_count advances every sim tick with NO comfort/DR
+    triggers; real plans are generated; no comfort LLM call fires."""
+    policy = _policy(tmp_path)
+    try:
+        for tick in range(3):
+            policy.advance(_obs(elapsed=tick * 300, tick=tick))
+        for pid, agent in policy._agents.items():
+            # vendor step_count starts at -1; three forwards -> 2
+            assert agent.step_count == 2, (
+                f"agent {pid} must forward every tick regardless of "
+                "comfort state")
+            plan = agent.memory.status._data.get("current_plan") or {}
+            assert plan.get("steps"), (
+                f"agent {pid}: normal forward must produce a plan")
+        assert not _comfort_requests(policy), (
+            "no comfort dialog may fire without a due reason")
+    finally:
+        policy.close()
+
+
+def test_as1_frame_contract_and_canonical_codes(tmp_path):
+    """R2-01: as1_frame() emits a valid BehaviorFrame — one row per
+    household, canonical activity codes only, declared load model."""
+    policy = _policy(tmp_path)
+    try:
+        for tick in range(2):
+            policy.advance(_obs(elapsed=tick * 300, tick=tick))
+        frame = asyncio.run(policy.as1_frame(0, 300))
+        assert frame.tick_id == 0  # elapsed_s // dt_s convention
+        assert frame.source_kind.value == "generated_realtime"
+        assert {h.household_id for h in frame.households} == {
+            "h001", "h002"}, "exactly one row per household"
+        for h in frame.households:
+            assert set(h.person_activity.values()) <= set(
+                CANONICAL_ACTIVITY), "canonical activity_map codes only"
+            assert "as1_activity" in h.quality_flags
+            assert "as1_declared_load_model" in h.quality_flags
+            assert h.occupancy_semantics.value == "count"
+            # one present resident: baseline + one activity load
+            assert h.non_hvac_electric_power_W >= policy.config.base_load_W
+    finally:
+        policy.close()
+
+
+def test_as1_frame_leave_and_return_changes_presence(tmp_path):
+    """R2-01: position truth drives presence — a person whose position
+    leaves the home AOI is absent in the NEXT frame and present again
+    after returning; no lookahead (pre-forward view)."""
+    policy = _policy(tmp_path)
+    try:
+        policy.advance(_obs(elapsed=0, tick=0))
+        frame0 = asyncio.run(policy.as1_frame(0, 300))
+        row0 = next(h for h in frame0.households
+                    if h.household_id == "h001")
+        assert row0.occupants_present == 1
+
+        agent = policy._agents["1"]
+        status = agent.memory.status._data
+        home = status["home"]
+        away_pos = {"aoi_position": {"aoi_id": 4242}}
+        assert away_pos["aoi_position"] != home.get("aoi_position")
+        status["position"] = away_pos
+        policy.advance(_obs(elapsed=300, tick=1))
+        frame1 = asyncio.run(policy.as1_frame(300, 300))
+        row1 = next(h for h in frame1.households
+                    if h.household_id == "h001")
+        assert row1.occupants_present == 0, (
+            "away position must never be counted present")
+        assert CANONICAL_ACTIVITY[row1.person_activity["1"]] == "away"
+
+        status["position"] = {"aoi_position": home["aoi_position"]}
+        policy.advance(_obs(elapsed=600, tick=2))
+        frame2 = asyncio.run(policy.as1_frame(600, 300))
+        row2 = next(h for h in frame2.households
+                    if h.household_id == "h001")
+        assert row2.occupants_present == 1
+    finally:
+        policy.close()
+
+
+def test_as1_failed_event_retries_same_request_id(tmp_path):
+    """R2-03: a one-shot event whose comfort call times out is retried
+    after retry_backoff_s with the SAME request_id; the success is the
+    only READY decision and no coordinator failure is recorded."""
+    policy = _policy(tmp_path)
+    calls = {"n": 0}
+
+    def fail_once(text, opts):
+        if policy.llm.COMFORT_MARKER in text:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise TimeoutError("simulated timeout")
+        return policy.llm._default_response(text)
+
+    policy.llm.handler = fail_once
+    try:
+        ev = SimEvent(event_id="e-retry", event_type="comfort_breach",
+                      effective_sim_s=0, person_id="1")
+        d0 = asyncio.run(_drive_tick(policy, _obs(0, 0, events=[ev])))
+        assert calls["n"] == 1
+        assert d0 and all(d.decision_status.value == "deferred"
+                          for d in d0), "failed attempt -> deferred, not ready"
+
+        # before retry_after_s the hook is suppressed (flags still set,
+        # no new LLM call); with dt=300 the next tick is past backoff (60s)
+        # anyway — assert no extra call happened mid-backoff by driving a
+        # manual sub-backoff tick.
+        policy.advance(_obs(elapsed=30, tick=0))
+        assert calls["n"] == 1, "no retry before retry_after_s"
+
+        d1 = asyncio.run(_drive_tick(policy, _obs(elapsed=300, tick=1)))
+        ready = [d for d in d1 if d.decision_status.value == "ready"]
+        assert len(ready) == 1 and calls["n"] == 2
+        assert ready[0].request_id == d0[0].request_id, (
+            "retry must reuse the offer's stable request_id so resolver "
+            "dedup keeps application idempotent")
+        assert policy._persons["1"].pending_offer is None
+        assert policy.coordinator_failures == []
+    finally:
+        policy.close()
+
+
+def test_as1_exhausted_offer_reports_coordinator_failure(tmp_path):
+    """R2-03: persistent failure exhausts max_attempts (default 3), is
+    reported in coordinator_failures, consumes the trigger and stops."""
+    policy = _policy(tmp_path)
+
+    def always_fail(text, opts):
+        if policy.llm.COMFORT_MARKER in text:
+            raise TimeoutError("persistent failure")
+        return policy.llm._default_response(text)
+
+    policy.llm.handler = always_fail
+    try:
+        ev = SimEvent(event_id="e-doomed", event_type="comfort_breach",
+                      effective_sim_s=0, person_id="1")
+        for tick, elapsed in enumerate((0, 300, 600, 900)):
+            asyncio.run(_drive_tick(
+                policy,
+                _obs(elapsed, tick, events=[ev] if tick == 0 else [])))
+        assert len(_comfort_requests(policy)) == 3, (
+            "exactly max_attempts comfort calls, then stop")
+        fails = policy.coordinator_failures
+        assert len(fails) == 1
+        assert fails[0]["person_id"] == "1"
+        assert fails[0]["event_id"] == "e-doomed"
+        assert fails[0]["attempts"] == 3
+        assert fails[0]["reason_code"].startswith("as1_offer_exhausted")
+        assert "e-doomed" in policy._persons["1"].seen_events
+    finally:
+        policy.close()
+
+
+def test_as1_rejected_outcome_appears_in_next_prompt(tmp_path):
+    """R2-03 feedback: the resolver's verdict on the last action plus the
+    currently applied control are injected into the next comfort prompt."""
+    policy = _policy(tmp_path)
+    try:
+        ev1 = SimEvent(event_id="e1", event_type="comfort_breach",
+                       effective_sim_s=0, person_id="1")
+        d0 = asyncio.run(_drive_tick(policy, _obs(0, 0, events=[ev1])))
+        ready = [d for d in d0 if d.decision_status.value == "ready"]
+        assert ready
+
+        rejected = ActionOutcome(
+            request_id=ready[0].request_id,
+            status=OutcomeStatus.REJECTED,
+            reason_code="capacity_limited",
+            requested_action=ready[0],
+        )
+        ev2 = SimEvent(event_id="e2", event_type="comfort_breach",
+                       effective_sim_s=300, person_id="1")
+        asyncio.run(_drive_tick(
+            policy, _obs(300, 1, events=[ev2], prev_outcome=rejected)))
+        dialog = "\n".join(
+            str(m["content"])
+            for m in _comfort_requests(policy)[-1]["dialog"])
+        assert "rejected" in dialog
+        assert "capacity_limited" in dialog
+        assert "Currently applied control" in dialog
+    finally:
+        policy.close()
+
+
+def test_as1_blank_biography_fails_at_reset(tmp_path):
+    """Support: an existing persona record with a blank biography is
+    rejected at reset() — never a silent default story."""
+    scenario = _scenario()
+    wiring = _wiring()
+    wiring["policy"]["persona"] = {
+        "texts": {"1": "A resident who likes a warm home.",
+                  "2": "   \n\t  "},
+        "on_missing": "error",
+    }
+    policy = make_policy(wiring["policy"], scenario, tmp_path, REPO)
+    try:
+        with pytest.raises(Exception, match="(?i)(empty|blank)"):
+            policy.reset(
+                {"persons": [{"person_id": "1"}, {"person_id": "2"}]}, {})
+    finally:
+        policy.close()
+
+
+def test_as1_memory_search_after_snapshot_restore(tmp_path):
+    """Support: restore rebuilds the vector index — a stream memory added
+    before snapshot is searchable afterwards (qdrant-client compat)."""
+    policy = _policy(tmp_path)
+    try:
+        agent = policy._agents["1"]
+        # one forward so position/home status keys exist (vendor
+        # stream.add reads status["position"] for the node location)
+        policy.advance(_obs(elapsed=0, tick=0))
+        sentinel = "AUDIT_SENTINEL memory restore token"
+        policy._loop.run(
+            agent.memory.stream.add("cognition", sentinel))
+        found = policy._loop.run(
+            agent.memory.stream.search("AUDIT_SENTINEL"))
+        assert sentinel in found
+
+        snap = policy.snapshot()
+        policy2 = _policy(tmp_path)
+        try:
+            policy2.restore(snap)
+            a2 = policy2._agents["1"]
+            found2 = policy2._loop.run(
+                a2.memory.stream.search("AUDIT_SENTINEL"))
+            assert sentinel in found2, (
+                "restored stream nodes must be re-indexed and searchable")
+        finally:
+            policy2.close()
+    finally:
+        policy.close()
+
+
+def test_as1_pending_offer_survives_snapshot_restore(tmp_path):
+    """R2-03: a pending (unexhausted) offer is snapshotted with its
+    attempt counter; a restored policy retries with the same request_id."""
+    policy = _policy(tmp_path)
+    calls = {"n": 0}
+
+    def fail_once(text, opts):
+        if policy.llm.COMFORT_MARKER in text:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise TimeoutError("timeout before snapshot")
+        return policy.llm._default_response(text)
+
+    policy.llm.handler = fail_once
+    try:
+        ev = SimEvent(event_id="e-snap", event_type="comfort_breach",
+                      effective_sim_s=0, person_id="1")
+        d0 = asyncio.run(_drive_tick(policy, _obs(0, 0, events=[ev])))
+        st = policy._persons["1"]
+        assert st.pending_offer and st.pending_offer["attempts"] == 1
+        snap = policy.snapshot()
+
+        policy2 = _policy(tmp_path)
+        try:
+            policy2.restore(snap)
+            st2 = policy2._persons["1"]
+            assert st2.pending_offer["attempts"] == 1
+            assert (st2.pending_offer["request_id"]
+                    == d0[0].request_id)
+            d1 = asyncio.run(_drive_tick(policy2, _obs(300, 1)))
+            ready = [d for d in d1 if d.decision_status.value == "ready"]
+            assert ready and ready[0].request_id == d0[0].request_id
+        finally:
+            policy2.close()
+    finally:
+        policy.close()
+
+
+def test_as1_close_leaves_no_private_thread(tmp_path):
+    """Support: close() joins the private agent loop — idempotent, safe
+    before reset, and per-policy so sequential policies never leak."""
+    from urban_energy.behavior.llm.as1_runtime import AS1ResidentPolicy
+
+    p1 = AS1ResidentPolicy()
+    assert p1._loop._thread.is_alive()
+    p1.close()          # safe before reset()
+    p1.close()          # idempotent
+    assert not p1._loop._thread.is_alive()
+
+    p2 = _policy(tmp_path)
+    p2.close()
+    asyncio.run(p2.aclose())
+    assert not p2._loop._thread.is_alive()
+    import threading
+    assert not any(t.name == "as1-agent-loop" and t.is_alive()
+                   for t in threading.enumerate())
