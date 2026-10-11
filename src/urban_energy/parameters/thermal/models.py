@@ -286,6 +286,12 @@ class ThermalParameterSet(ContractModel):
     """Complete parameter bundle for ThermalBackend.reset()."""
 
     run_id: str = "run"
+    # D12: declared run context. Winter and summer parameter materials are
+    # stored separately upstream; this field records which one was loaded.
+    # Heating and cooling responses may be asymmetric — the cooling channel
+    # has its own capability fields (cooling_enabled/capacity/cop) and its own
+    # setpoint (state.cooling_target_C), distinct from the heating channel.
+    season: Literal["winter", "summer"] = "winter"
     thermal_model: ThermalModel = ThermalModel.RC_1R1C
     physics_substep_s: int = Field(default=60, gt=0)
     gains: GainsConfig = Field(default_factory=GainsConfig)
@@ -306,13 +312,22 @@ class ThermalParameterSet(ContractModel):
         return None
 
     def capabilities(self) -> ActionPermissionSpec:
-        """Which action types have a physical effect (for the resolver)."""
+        """Which action types have a physical effect (for the resolver).
+
+        D13: only setpoint / terminal / wcc are ever granted; comfort or
+        energy effects from fan, shading, window, clothing, etc. are never
+        exposed because the backend has no such physics path. Terminal
+        opening is granted only where a WCC terminal exists to receive it.
+        """
         hh: dict[str, list[ActionType]] = {}
         for hid, h in self.households.items():
             acts = [ActionType.HOLD]
             if h.local_setpoint_effective:
                 acts.append(ActionType.REQUEST_LOCAL_SETPOINT)
-            if h.terminal.manual_terminal_override:
+            if (
+                h.terminal.manual_terminal_override
+                and h.equipment_mode != EquipmentMode.IDEAL_ROOM_TRACKING
+            ):
                 acts.append(ActionType.REQUEST_TERMINAL_OPENING)
             hh[hid] = acts
         bd: dict[str, list[ActionType]] = {}

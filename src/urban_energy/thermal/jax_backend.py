@@ -475,6 +475,7 @@ class JaxThermalBackend(ThermalBackend):
         target_changed: dict[str, bool],
         params: ThermalParameterSet,
         dt_s: float,
+        flags: dict[str, list[str]] | None = None,
     ) -> dict[str, np.ndarray]:
         """Per-replicate input arrays, host-computed with shared CPU code."""
         n = len(self._hp.ids)
@@ -499,6 +500,7 @@ class JaxThermalBackend(ThermalBackend):
                 d = self._ideal_demand(
                     params, hp, hs, gains[hid].total_gain_W,
                     w.outdoor_temperature_C, dt_s,
+                    flags=(flags or {}).get(hid),
                 )
                 out["q_heat_const"][j] = d.heat_W
                 out["q_cool_const"][j] = d.cool_W
@@ -610,7 +612,9 @@ class JaxThermalBackend(ThermalBackend):
                 for hid in params.households
             })
             per_rep.append(
-                self._host_prepare(st, weathers[r], gains, tch, params, float(dt_s))
+                self._host_prepare(
+                    st, weathers[r], gains, tch, params, float(dt_s), flags=fl
+                )
             )
 
         const = self._stack_const(per_rep, ds)
@@ -797,7 +801,9 @@ def _prepare_for_jit(
             )
             for hid, hp in params.households.items()
         }
-        per_rep.append(be._host_prepare(st, w, gains, tch, params, float(dt_s)))
+        per_rep.append(
+            be._host_prepare(st, w, gains, tch, params, float(dt_s), flags=fl)
+        )
     const = be._stack_const(per_rep, ds)
     const["t_out"] = np.asarray([[w.outdoor_temperature_C]] * len(states))
     const_jax = {
