@@ -7,4 +7,5 @@
 | D03 | 2026-10-11 | M0 mock 闭环只实现 analytic 1R1C + ideal_room_tracking 占位物理，并在 manifest/trace 明确标记 placeholder | 满足 M0“小型 mock 仿真正常退出”验收，不与 M2 的真实后端混淆；M5 集成时替换。 |
 | D04 | 2026-10-11 | 单一共享 .venv 承载 urban_energy + AS1 两包；依赖升级集中由协调者处理 | M1 需要 AS1 与 urban_energy 同环境联调；pydantic 由 2.9.2 升至 >=2.10.4 以满足 agentsociety 依赖，contracts 兼容 pydantic 2.x 全系列。 |
 | D05 | 2026-10-11 | `run --mode offline` 暂路由到 mock_loop；replay/resume/benchmark 保留参数但返回未实现 | 参数名按 M5 目标 CLI 先冻结，避免后续接口漂移。 |
-| D06 | 2026-10-11 | 阶段一各实现工作流共享同一工作树 + 独立分支，按目录所有权隔离，Git 操作由协调者统一执行 | 平台为共享工作树；目录所有权（M1 behavior/llm+telemetry、M2 thermal+controls+comfort+parameters/thermal、M3 adapters+replay、M4 survey_feedback+parameters/behavior、M5 simulation）互不重叠，冲突窗口小。 |
+| D06 | 2026-10-11 | 阶段一各实现工作流共享同一工作树 + 独立分支，按目录所有权隔离，Git 操作由协调者统一执行 | 平台为共享工作树；目录所有权（M1 behavior/llm+telemetry、M2 thermal+controls+comfort+parameters/thermal、M3 adapters+replay、M4 survey_feedback+parameters/behavior、M5 simulation）互不重叠，冲突窗口小。补充：实际采用 git worktree（llm_abm-m1..m4，分支 m1-wt..m4-wt），共享 venv/vendor/data 以 symlink 接线，工作者用 PYTHONPATH=<wt>/src 运行。 |
+| D07 | 2026-10-11 | 数据审计修正若干交接事实（见 data/local/derived/data_audit_2026-10-11.md）：result48h 仅约 40h；survey/agents ID 稀疏 1–1027；weekday_occupied_blocks2 垃圾值；hh44/554 实际不缺热参数；15min 无 day/t 列 | 影响 M3 适配器与 D03/D06 验收解释；M3 据此构建 crosswalk 并以程序复核补齐统计。 |
