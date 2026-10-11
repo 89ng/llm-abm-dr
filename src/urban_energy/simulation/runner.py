@@ -759,6 +759,13 @@ _SOURCE_FAMILY = {
     "archived_trace": {"archived_trace", "hvac15min"},
 }
 
+# scenario.resident_policy is a contract PolicyKind enum; the wiring kind
+# may be a concrete member of the declared family (as1 = the real
+# AgentSociety EnergyAgent path for LLM residents).
+_POLICY_FAMILY = {
+    "llm": {"llm", "as1"},
+}
+
 
 def load_wiring(path: Path) -> tuple[ScenarioConfig, dict[str, Any]]:
     """Parse a run config: ``scenario:`` is the frozen contract config; the
@@ -797,10 +804,12 @@ def load_wiring(path: Path) -> tuple[ScenarioConfig, dict[str, Any]]:
     pol_kind = pol.get("kind") if isinstance(pol, dict) else pol
     if pol is None:
         wiring["policy"] = declared_policy
-    elif pol_kind is not None and pol_kind != declared_policy:
+    elif pol_kind is not None and pol_kind not in _POLICY_FAMILY.get(
+            declared_policy, {declared_policy}):
         raise ValueError(
             f"{Path(path).name}: closed_loop.policy {pol_kind!r} conflicts "
-            f"with scenario.resident_policy {declared_policy!r}")
+            f"with scenario.resident_policy {declared_policy!r} (allowed: "
+            f"{sorted(_POLICY_FAMILY.get(declared_policy, {declared_policy}))})")
 
     declared_src = scenario.behavior_source
     src = wiring.get("source")

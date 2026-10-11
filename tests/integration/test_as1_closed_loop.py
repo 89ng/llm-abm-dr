@@ -94,7 +94,7 @@ def _wiring(**llm_overrides) -> dict:
             },
         },
         "source": {"kind": "synthetic_constant", "occupants_present": 1,
-                   "activity_code": "at_home_leisure"},
+                   "activity_code": "leisure_home"},
         # explicit per-person trigger event at t=0 so the comfort/DR
         # checkpoint is exercised deterministically on the first tick.
         "events": [
