@@ -150,3 +150,140 @@ def test_epw_closed_loop_consumes_varying_weather(tmp_path):
     ]
     hours = {p.split("std:")[1].split("+")[0] for p in provs}
     assert len(hours) >= 2, "weather provenance must advance through EPW cells"
+
+
+def test_missing_data_sentinel_raises_not_physics(epw, tmp_path):
+    """Round-2: EPW missing-data sentinels (99.9 dry-bulb, 9999 GHI) must
+    never enter physics — a missing required cell raises EpwCoverageError."""
+    import copy
+    import dataclasses
+    epw2 = copy.copy(epw)
+    pt = epw.at(2, 12, 0)
+    epw2.cells = dict(epw.cells)
+    epw2.cells[(2, 12, 0)] = dataclasses.replace(pt, dry_bulb_C=None)
+    p = _provider(epw2, start="2025-02-12T00:00:00+01:00")
+    with pytest.raises(EpwCoverageError):
+        p.slice_at(0, 3600)
+    # sentinel in the RAW parse maps to None rather than flowing through
+    import re
+    lines = (tmp_path / "sent.epw")
+    raw = Path(epw.path).read_text().splitlines()
+    for i, ln in enumerate(raw):
+        if ln.startswith("2000,2,12,1,") or re.match(r"^\d+,2,12,1,", ln):
+            parts = ln.split(",")
+            parts[6] = "99.9"   # dry-bulb sentinel
+            parts[13] = "9999"  # GHI sentinel
+            raw[i] = ",".join(parts)
+            break
+    lines.write_text("\n".join(raw))
+    epw3 = parse_epw(lines)
+    cell = epw3.at(2, 12, 0)
+    assert cell.dry_bulb_C is None and cell.ghi_W_m2 is None
+    with pytest.raises(EpwCoverageError):
+        _provider(epw3, start="2025-02-12T00:00:00+01:00").slice_at(0, 3600)
+
+
+def test_solar_aperture_validation(epw):
+    """0 aperture is a valid declaration; missing and negative are not."""
+    from urban_energy.contracts import ScenarioConfig
+    raw = {
+        "schema_version": "0.1", "run_id": "t", "horizon_s": 600,
+        "decision_check_s": 300, "physics_substep_s": 60,
+        "equipment_mode": "ideal_room_tracking",
+        "behavior_source": "synthetic_fixture",
+        "resident_policy": "survey_feedback_v0",
+        "households": [{"household_id": "h1", "C_J_K": 1e7, "UA_W_K": 100.0,
+                        "initial_temperature_C": 18.0,
+                        "heating_capacity_W": 3000.0}],
+        "persons": [{"person_id": "p1", "household_id": "h1"}],
+        "weather": {"epw_path": str(EPW_PATH)},
+    }
+    sc = ScenarioConfig.model_validate(raw)
+    from urban_energy.parameters.thermal import params_from_scenario
+    params = params_from_scenario(sc, household_overrides={})
+    # missing -> error
+    with pytest.raises(ValueError, match="solar_aperture_factor"):
+        make_weather_provider(sc, {"weather": {}}, None, None,
+                              thermal_params=params)
+    # negative -> error
+    with pytest.raises(ValueError, match="finite and >= 0"):
+        make_weather_provider(sc, {"weather": {}}, None, None,
+                              household_overrides={
+                                  "h1": {"solar_aperture_factor": -4.0}},
+                              thermal_params=params)
+    # explicit zero -> valid (declared no-aperture; provider still serves GHI,
+    # the thermal gain layer multiplies by 0)
+    prov = make_weather_provider(
+        sc, {"weather": {}}, None, None,
+        household_overrides={"h1": {"solar_aperture_factor": 0.0}},
+        thermal_params=params)
+    assert prov.slice_at(0, 300).solar_gain_W >= 0.0
+
+
+def test_weather_identity_bound_to_checkpoint(epw, tmp_path):
+    """R2-06: changing the EPW between partial run and resume is refused;
+    an unchanged file resumes to identical final state."""
+    from urban_energy.simulation.runner import run_closed_loop
+    from urban_energy.contracts import ScenarioConfig
+    import asyncio, json, re
+
+    epw_copy = tmp_path / "review.epw"
+    raw = Path(epw.path).read_text()
+    epw_copy.write_text(raw)
+
+    def scenario_dict():
+        return {
+            "schema_version": "0.1", "run_id": "w-resume", "horizon_s": 7200,
+            "decision_check_s": 300, "physics_substep_s": 60,
+            "calendar_start": "2025-02-12T00:00:00+01:00",
+            "equipment_mode": "ideal_room_tracking",
+            "behavior_source": "synthetic_fixture",
+            "resident_policy": "survey_feedback_v0",
+            "households": [{"household_id": "h1", "C_J_K": 1e7,
+                            "UA_W_K": 100.0, "initial_temperature_C": 18.0,
+                            "initial_target_C": 18.0,
+                            "heating_capacity_W": 3000.0}],
+            "persons": [{"person_id": "p1", "household_id": "h1"}],
+            "weather": {"epw_path": str(epw_copy)},
+        }
+
+    wiring = {"policy": "survey_feedback_v0",
+              "source": "synthetic_constant",
+              "weather": {"solar": "off"}}
+    sc = ScenarioConfig.model_validate(scenario_dict())
+    run_dir = tmp_path / "part"
+    status = asyncio.run(run_closed_loop(
+        scenario=sc, wiring=wiring, run_dir=run_dir,
+        config_dir=tmp_path, repo_root=tmp_path, max_ticks=12))
+    assert status["status"] == "partial"
+    ckpt = json.loads((run_dir / "checkpoint.json").read_text())
+    assert ckpt["weather"]["sha256"]
+
+    # mutate only hours AFTER the checkpoint (t > 3600 s -> hour >= 1)
+    lines = raw.splitlines()
+    for i, ln in enumerate(lines):
+        if re.match(r"^\d+,2,12,[2-9],", ln):
+            parts = ln.split(",")
+            parts[6] = "30.0"   # was ~10 degC range; obvious change
+            lines[i] = ",".join(parts)
+    epw_copy.write_text("\n".join(lines))
+    with pytest.raises(ValueError, match="weather input changed"):
+        asyncio.run(run_closed_loop(
+            scenario=sc, wiring=wiring, run_dir=run_dir,
+            config_dir=tmp_path, repo_root=tmp_path, resume_state=ckpt))
+
+    # unchanged file resumes cleanly and matches a straight-through run
+    epw_copy.write_text(raw)
+    status = asyncio.run(run_closed_loop(
+        scenario=sc, wiring=wiring, run_dir=run_dir,
+        config_dir=tmp_path, repo_root=tmp_path, resume_state=ckpt))
+    assert status["status"] == "completed"
+    full_dir = tmp_path / "full"
+    asyncio.run(run_closed_loop(
+        scenario=sc, wiring=wiring, run_dir=full_dir,
+        config_dir=tmp_path, repo_root=tmp_path))
+    def last_T(d):
+        steps = [json.loads(l) for l in
+                 (d / "trace" / "step_results.jsonl").read_text().splitlines()]
+        return steps[-1]["next_state"]["households"]["h1"]["T_air_C"]
+    assert last_T(run_dir) == pytest.approx(last_T(full_dir))

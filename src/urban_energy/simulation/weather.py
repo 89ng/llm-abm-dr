@@ -87,6 +87,9 @@ class EpwWeatherProvider:
         self._std_tz = timezone(timedelta(hours=offset))
         self._start = self._parse_start(calendar_start_iso)
         self._provenance = provenance or f"epw:{Path(epw.path).name}"
+        # loaded-input identity, frozen at load: describe() must report what
+        # was actually parsed, not re-read a file that may change mid-run
+        self._sha256 = hashlib.sha256(Path(epw.path).read_bytes()).hexdigest()
 
     def _parse_start(self, iso: str | None) -> datetime:
         if not iso:
@@ -115,10 +118,16 @@ class EpwWeatherProvider:
                     f"{cursor.hour} (sim standard time; TMY stitched year, "
                     "Feb 29 or partial-file gaps are not substituted)"
                 ) from e
+            if pt.dry_bulb_C is None or (self._emit_ghi and pt.ghi_W_m2 is None):
+                raise EpwCoverageError(
+                    f"{self._provenance}: EPW cell {pt.month:02d}-{pt.day:02d} "
+                    f"hour_index={pt.hour_index} holds a missing-data sentinel "
+                    f"(dry_bulb={pt.dry_bulb_C}, ghi={pt.ghi_W_m2}) — "
+                    "missing weather is not substituted")
             spans.append(_CellSpan(
                 weight_s=(seg_end - cursor).total_seconds(),
                 dry_bulb_C=pt.dry_bulb_C,
-                ghi_W_m2=pt.ghi_W_m2))
+                ghi_W_m2=pt.ghi_W_m2 if self._emit_ghi else 0.0))
             cursor = seg_end
         return spans
 
@@ -150,8 +159,7 @@ class EpwWeatherProvider:
                 "std_utc_offset_h": self._std_tz.utcoffset(
                     None).total_seconds() / 3600.0,
                 "emit_ghi": self._emit_ghi,
-                "sha256": hashlib.sha256(
-                    Path(self._epw.path).read_bytes()).hexdigest()}
+                "sha256": self._sha256}
 
 
 def make_weather_provider(
@@ -160,6 +168,7 @@ def make_weather_provider(
     config_dir,
     repo_root,
     household_overrides: dict | None = None,
+    thermal_params: Any | None = None,
 ) -> Any:
     """Build the run's WeatherProvider.
 
@@ -182,12 +191,28 @@ def make_weather_provider(
                 f"scenario.weather.epw_path does not exist: {path}")
         solar = wspec.get("solar", "ghi_times_aperture")
         if solar == "ghi_times_aperture":
-            missing = [
-                h.household_id for h in scenario.households
-                if not ((household_overrides or {})
-                        .get(h.household_id, {})
-                        .get("solar_aperture_factor"))
-            ]
+            import math
+            # aperture is validated on the MERGED params (scenario-mapped or
+            # wiring overrides), not only the raw overrides dict
+            hhparams = getattr(thermal_params, "households", None) or {}
+            missing: list[str] = []
+            invalid: list[str] = []
+            for h in scenario.households:
+                ov = dict(
+                    (household_overrides or {}).get(h.household_id, {}))
+                if "solar_aperture_factor" not in ov:
+                    hp = hhparams.get(h.household_id)
+                    if hp is not None:
+                        ov["solar_aperture_factor"] = hp.solar_aperture_factor
+                v = ov.get("solar_aperture_factor")
+                if v is None:
+                    missing.append(h.household_id)
+                elif not (math.isfinite(v) and v >= 0):
+                    invalid.append(f"{h.household_id}={v}")
+            if invalid:
+                raise ValueError(
+                    "solar_aperture_factor must be finite and >= 0 "
+                    "(0 = declared no-aperture is valid): " + ", ".join(invalid))
             if missing:
                 raise ValueError(
                     "EPW weather emits GHI (W/m2) as solar_gain_W; these "

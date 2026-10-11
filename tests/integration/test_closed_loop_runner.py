@@ -273,3 +273,96 @@ def test_equipment_modes_same_policy(tmp_path, mode):
         assert t_end["room_target_C"] > 18.4, (
             f"{mode}: resident request must move the terminal target")
         assert heat_kwh > 0.0, f"{mode}: WCC supply must deliver heat"
+
+
+def test_observation_delta_is_completed_interval(tmp_path):
+    """R2-02: observation_delta_s reports the last COMPLETED interval,
+    including event/horizon splits and the short final interval."""
+    scenario = _scenario_dict() | {"horizon_s": 1300}
+    wiring = _wiring()
+    wiring["events"] = [{"event_id": "split-700",
+                         "event_type": "review_split",
+                         "effective_sim_s": 700, "person_id": "p001"}]
+    _run(tmp_path, wiring, name="split", scenario_dict=scenario)
+    obs = _trace(tmp_path / "split", "observations")
+    elapsed = [o["elapsed_s"] for o in obs]
+    # the 700s event must split the interval: 600->700->1000
+    assert elapsed == [0, 300, 600, 700, 1000]
+    for i, o in enumerate(obs):
+        expected = 0 if i == 0 else o["elapsed_s"] - elapsed[i - 1]
+        assert o["observation_delta_s"] == expected, (
+            f"tick {i}: declared {o['observation_delta_s']} "
+            f"!= completed {expected}")
+
+
+def test_observation_delta_survives_resume(tmp_path):
+    """R2-02: the completed-interval delta is checkpointed and restored."""
+    scenario = _scenario_dict() | {"horizon_s": 1300}
+    wiring = _wiring()
+    wiring["events"] = [{"event_id": "split-700",
+                         "event_type": "review_split",
+                         "effective_sim_s": 700, "person_id": "p001"}]
+    _run(tmp_path, wiring, max_ticks=3, name="part", scenario_dict=scenario)
+    ckpt = json.loads((tmp_path / "part" / "checkpoint.json").read_text())
+    assert ckpt["last_completed_delta_s"] == 100  # tick 600->700 was 100 s
+    _run(tmp_path, wiring, resume_state=ckpt, name="part",
+         scenario_dict=scenario)
+    obs = _trace(tmp_path / "part", "observations")
+    # the resumed run re-emits the obs at 700: the LAST one must still
+    # report the 100 s interval that preceded it
+    at700 = [o for o in obs if o["elapsed_s"] == 700]
+    assert at700[-1]["observation_delta_s"] == 100
+
+
+def test_calendar_time_tracks_elapsed(tmp_path):
+    """R2-02: calendar_time = calendar_start + elapsed in the declared tz."""
+    from datetime import datetime
+    _run(tmp_path, _wiring(), name="cal")
+    obs = _trace(tmp_path / "cal", "observations")
+    start = datetime.fromisoformat(obs[0]["calendar_time"])
+    assert start.utcoffset().total_seconds() == 3600
+    for o in obs[1:]:
+        got = datetime.fromisoformat(o["calendar_time"])
+        assert (got - start).total_seconds() == o["elapsed_s"], (
+            f"elapsed_s={o['elapsed_s']} but calendar advanced "
+            f"{(got - start).total_seconds()}")
+
+
+def test_calendar_time_dst_transition(tmp_path):
+    """Absolute elapsed seconds crossing the CET->CEST jump renders +02:00
+    wall time (the skipped local hour is not fabricated)."""
+    from datetime import datetime, timezone
+    scenario = _scenario_dict() | {
+        "horizon_s": 16 * 3600,
+        "calendar_start": "2025-03-29T12:00:00+01:00"}  # DST jumps 03-30 02:00
+    _run(tmp_path, _wiring(), name="dst", scenario_dict=scenario)
+    obs = _trace(tmp_path / "dst", "observations")
+    start_utc = datetime.fromisoformat(obs[0]["calendar_time"]).astimezone(
+        timezone.utc)
+    for o in obs:
+        got = datetime.fromisoformat(o["calendar_time"])
+        assert (got.astimezone(timezone.utc)
+                - start_utc).total_seconds() == o["elapsed_s"]
+    last = datetime.fromisoformat(obs[-1]["calendar_time"])
+    assert last.utcoffset().total_seconds() == 7200  # CEST after the jump
+    # last obs is emitted at the final tick start (57300 s): 11:00 UTC +
+    # 15.9 h = 02:55 UTC = 04:55 CEST — an hour that wall-clock arithmetic
+    # would have rendered as 03:55 +02:00
+    assert (last.hour, last.minute) == (4, 55)
+
+
+def test_seed_spec_replicate_id_passes_through(tmp_path):
+    """R2-05: scenario.seed_spec.replicate_id reaches the policy when the
+    wiring does not override it."""
+    scenario = _scenario_dict()
+    scenario["seed_spec"] = {"replicate_id": "review-r777", "base_seed": 41}
+    wiring = _wiring()
+    wiring.pop("seed_spec")
+    _run(tmp_path, wiring, name="seed", scenario_dict=scenario)
+    ckpt = json.loads((tmp_path / "seed" / "checkpoint.json").read_text())
+    assert ckpt["resident_policy"]["replicate_id"] == "review-r777"
+    # a different declared replicate produces an independent RNG stream
+    scenario["seed_spec"] = {"replicate_id": "review-r778", "base_seed": 41}
+    _run(tmp_path, wiring, name="seed2", scenario_dict=scenario)
+    ckpt2 = json.loads((tmp_path / "seed2" / "checkpoint.json").read_text())
+    assert ckpt2["resident_policy"]["replicate_id"] == "review-r778"

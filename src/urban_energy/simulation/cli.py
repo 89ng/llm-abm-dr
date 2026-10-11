@@ -9,6 +9,7 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 from ..config import resolve_repo_root
 from ..contracts import CONTRACT_VERSION
@@ -40,6 +41,14 @@ def _write_manifest(run_dir: Path, config_path: Path,
                          _repo_root(Path(config_path)))
         if Path(p).exists():
             input_hashes[str(src["path"])] = hashlib.sha256(
+                Path(p).read_bytes()).hexdigest()
+    epw_path = getattr(getattr(scenario, "weather", None), "epw_path", None)
+    if epw_path:
+        from ..config import resolve_path
+        p = resolve_path(epw_path, Path(config_path).parent,
+                         _repo_root(Path(config_path)))
+        if Path(p).exists():
+            input_hashes[str(epw_path)] = hashlib.sha256(
                 Path(p).read_bytes()).hexdigest()
     manifest = {
         "schema_version": CONTRACT_VERSION,
@@ -201,14 +210,38 @@ def benchmark_offline(config_path: str) -> int:
     out_base = resolve_path(raw.get("outputs_dir", "@root/outputs"),
                             cfg.parent, root)
 
+    # D11/R2-05: normalize the shared profile records ONCE before building
+    # arms — the identical mapped household/person records feed every arm;
+    # an arm that only names a policy kind must not silently fall back to
+    # scenario defaults. Algorithm params stay per-arm (explicit override).
+    from .runner import policy_profiles
+    shared_profiles = policy_profiles(wiring, scenario)
+
     runs: list[dict] = []
     for i, pspec in enumerate(policies):
-        arm = wiring | {"policy": pspec}
+        # pin profiles into the arm's policy spec unless the arm explicitly
+        # declares its own (named ablation)
+        if isinstance(pspec, str):
+            arm_policy: Any = ({"kind": pspec, "profiles": shared_profiles}
+                               if shared_profiles else pspec)
+        else:
+            arm_policy = dict(pspec)
+            if shared_profiles and not arm_policy.get("profiles"):
+                arm_policy["profiles"] = shared_profiles
+        arm = wiring | {"policy": arm_policy}
         arm_name = (pspec if isinstance(pspec, str)
                     else str(pspec.get("kind", f"arm{i}")))
         run_dir = out_base / f"{scenario.run_id}-bench-{i}-{arm_name}"
         run_dir.mkdir(parents=True, exist_ok=True)
-        _write_manifest(run_dir, cfg, scenario, arm)
+        # freeze the arm's EFFECTIVE config for resume + audit (R2-04):
+        # manifest points at this file, not the base benchmark config
+        arm_cfg = {"scenario": raw.get("scenario"),
+                   "closed_loop": arm,
+                   "outputs_dir": raw.get("outputs_dir")}
+        eff_path = run_dir / "effective_config.yaml"
+        eff_path.write_text(yaml.safe_dump(
+            arm_cfg, sort_keys=False), encoding="utf-8")
+        _write_manifest(run_dir, eff_path, scenario, arm)
         try:
             status = asyncio.run(run_closed_loop(
                 scenario=scenario, wiring=arm, run_dir=run_dir,
@@ -313,10 +346,25 @@ def resume_offline(run_dir_str: str) -> int:
         return 2
 
     root = _repo_root(cfg)
-    scenario, wiring = load_wiring(cfg)
+    try:
+        scenario, wiring = load_wiring(cfg)
+    except Exception as e:
+        print(f"resume refused: config invalid: {e}", file=sys.stderr)
+        return 2
     if scenario.run_id != manifest["run_id"]:
         print("resume refused: scenario run_id changed in config",
               file=sys.stderr)
+        return 2
+    # policy identity bound at manifest time (R2-04): resuming a benchmark
+    # arm must replay THAT arm's frozen config, not silently switch policy
+    def _policy_kind(spec) -> str:
+        return spec if isinstance(spec, str) else str(
+            (spec or {}).get("kind", "survey_feedback_v0"))
+    man_kind = _policy_kind(manifest.get("policy"))
+    loaded_kind = _policy_kind(wiring.get("policy"))
+    if man_kind != loaded_kind:
+        print(f"resume refused: manifest policy {man_kind!r} != "
+              f"config policy {loaded_kind!r}", file=sys.stderr)
         return 2
     logging.basicConfig(
         level=logging.INFO,

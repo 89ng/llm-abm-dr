@@ -98,6 +98,47 @@ class ConstantBehaviorSource:
         self._run_id = state.get("run_id", self._run_id)
 
 
+class As1ActivitySource:
+    """BehaviorSource driven by the AS1 policy's live agent plans (R2-01).
+
+    The coordinator binds the policy after construction; each frame asks the
+    policy for the agents' current activity state (read at interval start —
+    the frozen input for ``[t, t+dt)``). Fixed-activity replay sources stay
+    the declared control mode; this kind is only valid with an AS1-family
+    policy.
+    """
+
+    source_id = "as1_activity"
+
+    def __init__(self, spec: dict[str, Any] | None = None) -> None:
+        self._spec = spec or {}
+        self._policy: Any | None = None
+        self._run_id = "uninitialized"
+
+    def bind(self, policy: Any) -> None:
+        if not hasattr(policy, "as1_frame"):
+            raise TypeError(
+                "source kind 'as1' requires a policy exposing "
+                "as1_frame(elapsed_s, dt_s) (AS1-family only)")
+        self._policy = policy
+
+    def reset(self, run_config: Any, entity_map: Any = None) -> None:
+        self._run_id = getattr(run_config, "run_id", None) or (
+            run_config.get("run_id") if isinstance(run_config, dict) else "run")
+
+    async def frame(self, elapsed_s: int, dt_s: int) -> BehaviorFrame:
+        if self._policy is None:
+            raise RuntimeError(
+                "As1ActivitySource.frame before policy bind")
+        return await self._policy.as1_frame(elapsed_s, dt_s)
+
+    def snapshot(self) -> dict:
+        return {"run_id": self._run_id, "source": "as1_activity"}
+
+    def restore(self, state: dict) -> None:
+        self._run_id = state.get("run_id", self._run_id)
+
+
 def make_behavior_source(
     spec: Any,
     scenario: ScenarioConfig,
@@ -122,6 +163,8 @@ def make_behavior_source(
         kind = spec.get("kind", "synthetic_constant")
         if kind == "synthetic_constant":
             return ConstantBehaviorSource.from_scenario(scenario, spec)
+        if kind == "as1":
+            return As1ActivitySource(spec)
         if kind == "archived_trace":
             from ..behavior.adapters.trace import (
                 ArchivedTraceSource,

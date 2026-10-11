@@ -17,11 +17,15 @@ resolution, or the contract cadence.
 """
 from __future__ import annotations
 
+import asyncio
+import inspect
 import json
 import logging
 import os
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from ..contracts import (
     CONTRACT_VERSION,
@@ -405,13 +409,19 @@ async def run_closed_loop(
         wiring.get("source"), scenario, config_dir, repo_root)
     source.reset(scenario)
 
-    if policy is None:
+    owns_policy = policy is None
+    if owns_policy:
         policy = make_policy(wiring.get("policy", "survey_feedback_v0"),
                              scenario, config_dir, repo_root)
-    seed_spec = wiring.get("seed_spec") or {
-        "replicate_id": wiring.get("replicate_id", "r000"),
-        "base_seed": scenario.seed_spec.base_seed,
-    }
+    # full SeedSpec passes through: wiring.seed_spec wins, else the
+    # scenario's declared spec (incl. replicate_id and channels — R2-05).
+    # wiring.replicate_id remains a deprecated shorthand override.
+    if wiring.get("seed_spec"):
+        seed_spec = dict(wiring["seed_spec"])
+    else:
+        seed_spec = scenario.seed_spec.model_dump()
+        if wiring.get("replicate_id"):
+            seed_spec["replicate_id"] = wiring["replicate_id"]
     # D11: the same profile records feed every policy kind. The LLM policy
     # only needs ids + namespace for the persona consistency check (D15);
     # the survey policy consumes the full trait records.
@@ -422,6 +432,10 @@ async def run_closed_loop(
                       "id_namespace": scenario.id_namespace}, seed_spec)
     else:
         policy.reset(profs, seed_spec)
+
+    # source kind "as1": frames come from the policy's live agent state
+    if hasattr(source, "bind"):
+        source.bind(policy)
 
     caps = params.capabilities()
     person_caps: dict[str, list[ActionType]] = {}
@@ -457,7 +471,17 @@ async def run_closed_loop(
     from .weather import make_weather_provider
     weather_provider = make_weather_provider(
         scenario, wiring, config_dir, repo_root,
-        household_overrides=overrides)
+        household_overrides=overrides, thermal_params=params)
+
+    # authoritative calendar: absolute elapsed seconds re-rendered in the
+    # declared scenario timezone (DST-safe; R2-02)
+    cal_start = datetime.fromisoformat(scenario.calendar_start)
+    cal_tz = ZoneInfo(scenario.calendar_timezone)
+
+    def _calendar_at(elapsed_s: int) -> str:
+        anchor = cal_start if cal_start.tzinfo else cal_start.replace(tzinfo=cal_tz)
+        return (anchor.astimezone(timezone.utc) + timedelta(seconds=elapsed_s)
+                ).astimezone(cal_tz).isoformat()
 
     # --- resume ------------------------------------------------------------
     comfort_map: dict[str, ComfortState] = {
@@ -491,225 +515,279 @@ async def run_closed_loop(
         prev_snapshot = f"{run_id}:{start_tick - 1}" if start_tick else None
         control_expiries = set(
             int(v) for v in resume_state.get("control_expiries_s", []))
+        last_completed_delta = int(resume_state.get("last_completed_delta_s", dt))
+        # weather identity bound at each checkpoint: resume must see the
+        # same loaded input (R2-06). describe() reports load-time identity.
+        weather_now = weather_provider.describe()
+        weather_cp = resume_state.get("weather")
+        if weather_cp is None:
+            raise ValueError(
+                "resume refused: checkpoint predates weather-identity "
+                "binding; cannot verify unchanged input")
+        diffs = {k: (weather_cp.get(k), weather_now.get(k))
+                 for k in set(weather_cp) | set(weather_now)
+                 if weather_cp.get(k) != weather_now.get(k)}
+        if diffs:
+            raise ValueError(
+                f"resume refused: weather input changed since checkpoint "
+                f"{diffs}")
         emit("checkpoints", {"resumed_from_tick": int(resume_state["tick"]),
                              "elapsed_s": elapsed0})
         log.info("resumed at tick %d (elapsed_s=%d)", start_tick, elapsed0)
+    else:
+        last_completed_delta = 0
 
     step_count = 0
     energy_violations = 0
     tick = start_tick
     t = elapsed0
-    while t < horizon:
-        # variable dt: split the interval at the nearest upcoming boundary
-        # (DR/event arrivals, control expiries) or the horizon (D11).
-        future = [b for b in static_boundaries | control_expiries if b > t]
-        dt_eff = int(min(dt, horizon - t, min(future) - t if future else dt))
-        snapshot_id = f"{run_id}:{tick}"
+    try:
+        while t < horizon:
+            # variable dt: split the interval at the nearest upcoming boundary
+            # (DR/event arrivals, control expiries) or the horizon (D11).
+            future = [b for b in static_boundaries | control_expiries if b > t]
+            dt_eff = int(min(dt, horizon - t, min(future) - t if future else dt))
+            snapshot_id = f"{run_id}:{tick}"
 
-        # 1. behavior frame (frozen input for this interval)
-        frame = await source.frame(t, dt_eff)
-        emit("behavior_frames", frame)
-        beh = {h.household_id: h for h in frame.households}
-        bstate = backend.state
+            # 1. behavior frame (frozen input for this interval)
+            frame = await source.frame(t, dt_eff)
+            emit("behavior_frames", frame)
+            beh = {h.household_id: h for h in frame.households}
+            bstate = backend.state
 
-        # 2. observations (frozen: physics/comfort/permissions/DR/events)
-        dr_now = _active_dr(wiring, t)
-        persons_obs: list[PersonObservation] = []
-        for p in scenario.persons:
-            hid = p.household_id
-            b = beh.get(hid)
-            st = bstate.households[hid]
-            bid = hh_of[hid].building_id
-            bst = getattr(bstate, "buildings", {}).get(bid) if bid else None
-            perms = list(scenario.permissions.get(p.person_id, []))
-            if ActionType.HOLD not in perms:
-                perms.append(ActionType.HOLD)
-            persons_obs.append(PersonObservation(
-                person_id=p.person_id, household_id=hid,
-                building_id=bid,
-                current_activity=(
-                    (b.person_activity or {}).get(p.person_id)
-                    if b else None) or (b.activity_code if b else None),
-                # per-person presence: same derivation the comfort segments
-                # use (review A D10), None when the row is missing entirely
-                presence=(_person_segment_presence(b, p.person_id)
-                          if b is not None else None),
-                indoor_temperature_C=st.t_air_C,
-                comfort_reference=ComfortReference(
-                    low_C=(p.comfort_low_C if p.comfort_low_C is not None
-                           else 19.0),
-                    high_C=(p.comfort_high_C if p.comfort_high_C is not None
-                            else 24.0),
-                    source="scenario.person"),
-                comfort_state=comfort_map.get(
-                    p.person_id, ComfortState()).model_copy(),
-                requested_setpoint_C=st.room_target_C,
-                current_applied_control=AppliedControl(
-                    room_target_C=st.room_target_C,
-                    terminal_opening=st.manual_opening,
-                    wcc_offset_K=(getattr(bst, "wcc_offset_K", None)
-                                  if bst is not None else None)),
-                previous_action_outcome=last_outcomes.get(p.person_id),
-                control_capabilities=list(person_caps.get(p.person_id, [])),
-                control_permissions=perms,
-                dr_event=dr_now.get(p.person_id),
-            ))
-        obs = ObservationBatch(
-            schema_version=CONTRACT_VERSION, run_id=run_id,
-            tick_id=tick, elapsed_s=t, snapshot_id=snapshot_id,
-            previous_snapshot_id=prev_snapshot,
-            observation_delta_s=0 if tick == 0 else dt_eff,
-            calendar_time=scenario.calendar_start,
-            events=_due_events(wiring, t, dt_eff),
-            persons=persons_obs)
-        emit("observations", obs)
-
-        # 3-4. schedule then decide. The schedule's due set drives which
-        # persons are invoked (contract step 3); persons whose household
-        # had no frame row this tick are never asked to decide — they
-        # cannot act on missing input (review A D12).
-        schedule = policy.advance(obs)
-        due_person_ids = [
-            p.person_id for p in persons_obs
-            if p.person_id in schedule.due_person_ids
-            and p.household_id in beh]
-        if due_person_ids:
-            due_obs = obs.model_copy(update={
-                "persons": [p for p in persons_obs
-                            if p.person_id in due_person_ids]})
-            decisions: DecisionBatch = await policy.decide(due_obs)
-        else:
-            decisions = DecisionBatch(
+            # 2. observations (frozen: physics/comfort/permissions/DR/events)
+            dr_now = _active_dr(wiring, t)
+            persons_obs: list[PersonObservation] = []
+            for p in scenario.persons:
+                hid = p.household_id
+                b = beh.get(hid)
+                st = bstate.households[hid]
+                bid = hh_of[hid].building_id
+                bst = getattr(bstate, "buildings", {}).get(bid) if bid else None
+                perms = list(scenario.permissions.get(p.person_id, []))
+                if ActionType.HOLD not in perms:
+                    perms.append(ActionType.HOLD)
+                persons_obs.append(PersonObservation(
+                    person_id=p.person_id, household_id=hid,
+                    building_id=bid,
+                    current_activity=(
+                        (b.person_activity or {}).get(p.person_id)
+                        if b else None) or (b.activity_code if b else None),
+                    # per-person presence: same derivation the comfort segments
+                    # use (review A D10), None when the row is missing entirely
+                    presence=(_person_segment_presence(b, p.person_id)
+                              if b is not None else None),
+                    indoor_temperature_C=st.t_air_C,
+                    comfort_reference=ComfortReference(
+                        low_C=(p.comfort_low_C if p.comfort_low_C is not None
+                               else 19.0),
+                        high_C=(p.comfort_high_C if p.comfort_high_C is not None
+                                else 24.0),
+                        source="scenario.person"),
+                    comfort_state=comfort_map.get(
+                        p.person_id, ComfortState()).model_copy(),
+                    requested_setpoint_C=st.room_target_C,
+                    current_applied_control=AppliedControl(
+                        room_target_C=st.room_target_C,
+                        terminal_opening=st.manual_opening,
+                        wcc_offset_K=(getattr(bst, "wcc_offset_K", None)
+                                      if bst is not None else None)),
+                    previous_action_outcome=last_outcomes.get(p.person_id),
+                    control_capabilities=list(person_caps.get(p.person_id, [])),
+                    control_permissions=perms,
+                    dr_event=dr_now.get(p.person_id),
+                ))
+            obs = ObservationBatch(
                 schema_version=CONTRACT_VERSION, run_id=run_id,
                 tick_id=tick, elapsed_s=t, snapshot_id=snapshot_id,
-                decisions=[])
-        emit("decision_batches", decisions)
-        if decisions.decisions:
-            for d in decisions.decisions:
-                emit("actions", d)
+                previous_snapshot_id=prev_snapshot,
+                # the last COMPLETED interval, not the one about to run (R2-02)
+                observation_delta_s=last_completed_delta,
+                calendar_time=_calendar_at(t),
+                events=_due_events(wiring, t, dt_eff),
+                persons=persons_obs)
+            emit("observations", obs)
 
-        # 5. deterministic resolve
-        controls, outcomes = resolver.resolve(decisions, obs, caps, [])
-        emit("validated_controls", controls)
-        for o in outcomes:
-            if o.applied_action is not None and \
-                    o.applied_action.valid_until_s is not None:
-                control_expiries.add(int(o.applied_action.valid_until_s))
+            # 3-4. schedule then decide. The schedule's due set drives which
+            # persons are invoked (contract step 3); persons whose household
+            # had no frame row this tick are never asked to decide — they
+            # cannot act on missing input (review A D12).
+            schedule = policy.advance(obs)
+            due_person_ids = [
+                p.person_id for p in persons_obs
+                if p.person_id in schedule.due_person_ids
+                and p.household_id in beh]
+            if due_person_ids:
+                due_obs = obs.model_copy(update={
+                    "persons": [p for p in persons_obs
+                                if p.person_id in due_person_ids]})
+                decisions: DecisionBatch = await policy.decide(due_obs)
+            else:
+                decisions = DecisionBatch(
+                    schema_version=CONTRACT_VERSION, run_id=run_id,
+                    tick_id=tick, elapsed_s=t, snapshot_id=snapshot_id,
+                    decisions=[])
+            emit("decision_batches", decisions)
+            if decisions.decisions:
+                for d in decisions.decisions:
+                    emit("actions", d)
 
-        # 6. physics over the committed interval
-        weather_slice = weather_provider.slice_at(t, dt_eff)
-        result: StepResult = backend.step(
-            bstate, dt_eff, weather_slice, frame, controls)
-        emit("step_results", result)
+            # coordinator-visible policy failures (e.g. AS1 attempts exhausted
+            # after retries): never report a clean completed run over them
+            pol_failures = getattr(policy, "coordinator_failures", None)
+            if pol_failures:
+                on_fail = (wiring.get("on_policy_failure") or "degraded")
+                if first_failure is None:
+                    first_failure = (
+                        f"policy failures: "
+                        + "; ".join(
+                            f"{f.get('person_id')}:{f.get('reason_code')}"
+                            f"x{f.get('attempts', '?')}" for f in pol_failures))
+                if on_fail == "halt":
+                    raise RuntimeError(first_failure)
+                if on_fail != "degraded":
+                    raise ValueError(
+                        f"closed_loop.on_policy_failure {on_fail!r} unknown; "
+                        "supported: degraded, halt")
 
-        # 7. comfort over completed segments only
-        nxt = result.next_state.households
-        segments: list[ComfortSegment] = []
-        for h in scenario.households:
-            hid = h.household_id
-            hb = beh.get(hid)
-            ppl: dict[str, bool] = {}
-            if hb is not None:
-                for p in scenario.persons:
-                    if p.household_id != hid:
-                        continue
-                    pres = _person_segment_presence(hb, p.person_id)
-                    if pres is not None:
-                        ppl[p.person_id] = pres
-            segments.append(ComfortSegment(
-                household_id=hid, dt_s=dt_eff,
-                t_start_C=bstate.households[hid].t_air_C,
-                t_end_C=nxt[hid].T_air_C,
-                persons_present=ppl,
-                household_occupied=(
-                    hb.household_occupied if hb is not None else None),
-            ))
-        comfort_map = comfort.advance(comfort_map, segments)
+            # 5. deterministic resolve
+            controls, outcomes = resolver.resolve(decisions, obs, caps, [])
+            emit("validated_controls", controls)
+            for o in outcomes:
+                if o.applied_action is not None and \
+                        o.applied_action.valid_until_s is not None:
+                    control_expiries.add(int(o.applied_action.valid_until_s))
 
-        # 8. feedback after the committed interval
-        dr_after = _active_dr(wiring, t + dt_eff)
-        fb = FeedbackBatch(
-            schema_version=CONTRACT_VERSION, run_id=run_id,
-            tick_id=tick + 1, elapsed_s=t + dt_eff,
-            snapshot_id=f"{run_id}:{tick + 1}",
-            action_outcomes=outcomes,
-            persons=[FeedbackPerson(
-                person_id=p.person_id, household_id=p.household_id,
-                indoor_temperature_C=nxt[p.household_id].T_air_C,
-                comfort_reference=ComfortReference(
-                    low_C=(p.comfort_low_C if p.comfort_low_C is not None
-                           else 19.0),
-                    high_C=(p.comfort_high_C if p.comfort_high_C is not None
-                            else 24.0),
-                    source="scenario.person"),
-                comfort_state=comfort_map.get(p.person_id),
-                current_applied_control=AppliedControl(
-                    room_target_C=nxt[p.household_id].room_target_C),
-                dr_event=dr_after.get(p.person_id),
-            ) for p in scenario.persons])
-        emit("feedback", fb)
-        policy.ingest_feedback(fb)
-        for o in outcomes:
-            if o.requested_action is not None:
-                last_outcomes[o.requested_action.person_id] = o
+            # 6. physics over the committed interval
+            weather_slice = weather_provider.slice_at(t, dt_eff)
+            result: StepResult = backend.step(
+                bstate, dt_eff, weather_slice, frame, controls)
+            emit("step_results", result)
 
-        for hh in result.households:
-            if hh.hvac_final_energy_kWh.total_kWh() < 0:
-                first_failure = first_failure or (
-                    f"negative energy at tick {tick} {hh.household_id}")
-            resid = hh.energy_balance_residual_J
-            if resid is not None:
-                scale = max(abs(hh.storage_change_J or 0.0),
-                            abs(hh.thermal_delivered_kWh) * 3.6e6, 1.0)
-                if abs(resid) > 1e-6 * scale:
-                    energy_violations += 1
-                    log.warning("energy residual %.3g J at tick %d %s",
-                                resid, tick, hh.household_id)
+            # 7. comfort over completed segments only
+            nxt = result.next_state.households
+            segments: list[ComfortSegment] = []
+            for h in scenario.households:
+                hid = h.household_id
+                hb = beh.get(hid)
+                ppl: dict[str, bool] = {}
+                if hb is not None:
+                    for p in scenario.persons:
+                        if p.household_id != hid:
+                            continue
+                        pres = _person_segment_presence(hb, p.person_id)
+                        if pres is not None:
+                            ppl[p.person_id] = pres
+                segments.append(ComfortSegment(
+                    household_id=hid, dt_s=dt_eff,
+                    t_start_C=bstate.households[hid].t_air_C,
+                    t_end_C=nxt[hid].T_air_C,
+                    persons_present=ppl,
+                    household_occupied=(
+                        hb.household_occupied if hb is not None else None),
+                ))
+            comfort_map = comfort.advance(comfort_map, segments)
 
-        # 9. atomic checkpoint of the completed interval
-        cp = {
-            "schema_version": CONTRACT_VERSION,
-            "run_id": run_id, "tick": tick, "elapsed_s": t + dt_eff,
-            "completed_s": t + dt_eff,
-            "policy_clock_s": t + dt_eff,
-            "snapshot_id": f"{run_id}:{tick + 1}",
-            "thermal_backend": backend.snapshot(),
-            "comfort_evaluator": comfort.snapshot(),
-            "comfort_map": {pid: cs.model_dump(mode="json")
-                            for pid, cs in comfort_map.items()},
-            "resident_policy": policy.snapshot(),
-            "behavior_source": source.snapshot(),
-            "action_resolver": resolver.snapshot(),
-            "control_expiries_s": sorted(control_expiries),
-            "first_failure": first_failure,
-            "last_outcomes": {
-                pid: o.model_dump(mode="json")
-                for pid, o in last_outcomes.items()},
-        }
-        _write_checkpoint(run_dir, cp)
-        emit("checkpoints", {
-            "tick": tick + 1, "elapsed_s": t + dt_eff, "path": "checkpoint.json",
-            "snapshot_id": cp["snapshot_id"],
-            "components": ["thermal_backend", "comfort_evaluator",
-                           "resident_policy", "behavior_source",
-                           "action_resolver"],
-        })
+            # 8. feedback after the committed interval
+            dr_after = _active_dr(wiring, t + dt_eff)
+            fb = FeedbackBatch(
+                schema_version=CONTRACT_VERSION, run_id=run_id,
+                tick_id=tick + 1, elapsed_s=t + dt_eff,
+                snapshot_id=f"{run_id}:{tick + 1}",
+                action_outcomes=outcomes,
+                persons=[FeedbackPerson(
+                    person_id=p.person_id, household_id=p.household_id,
+                    indoor_temperature_C=nxt[p.household_id].T_air_C,
+                    comfort_reference=ComfortReference(
+                        low_C=(p.comfort_low_C if p.comfort_low_C is not None
+                               else 19.0),
+                        high_C=(p.comfort_high_C if p.comfort_high_C is not None
+                                else 24.0),
+                        source="scenario.person"),
+                    comfort_state=comfort_map.get(p.person_id),
+                    current_applied_control=AppliedControl(
+                        room_target_C=nxt[p.household_id].room_target_C),
+                    dr_event=dr_after.get(p.person_id),
+                ) for p in scenario.persons])
+            emit("feedback", fb)
+            policy.ingest_feedback(fb)
+            for o in outcomes:
+                if o.requested_action is not None:
+                    last_outcomes[o.requested_action.person_id] = o
 
-        prev_snapshot = snapshot_id
-        step_count += 1
-        tick += 1
-        t += dt_eff
-        if max_ticks is not None and step_count >= max_ticks:
-            log.info("stopping early at tick %d (max_ticks)", tick)
-            break
-        if tick % 48 == 0:
-            log.info("tick=%d elapsed_s=%d", tick, t)
+            for hh in result.households:
+                if hh.hvac_final_energy_kWh.total_kWh() < 0:
+                    first_failure = first_failure or (
+                        f"negative energy at tick {tick} {hh.household_id}")
+                resid = hh.energy_balance_residual_J
+                if resid is not None:
+                    scale = max(abs(hh.storage_change_J or 0.0),
+                                abs(hh.thermal_delivered_kWh) * 3.6e6, 1.0)
+                    if abs(resid) > 1e-6 * scale:
+                        energy_violations += 1
+                        log.warning("energy residual %.3g J at tick %d %s",
+                                    resid, tick, hh.household_id)
 
-    for fh in streams.values():
-        fh.close()
-    client = getattr(policy, "client", None)
-    if client is not None and hasattr(client, "aclose"):
-        await client.aclose()
+            # 9. atomic checkpoint of the completed interval
+            cp = {
+                "schema_version": CONTRACT_VERSION,
+                "run_id": run_id, "tick": tick, "elapsed_s": t + dt_eff,
+                "completed_s": t + dt_eff,
+                "policy_clock_s": t + dt_eff,
+                "snapshot_id": f"{run_id}:{tick + 1}",
+                "thermal_backend": backend.snapshot(),
+                "comfort_evaluator": comfort.snapshot(),
+                "comfort_map": {pid: cs.model_dump(mode="json")
+                                for pid, cs in comfort_map.items()},
+                "resident_policy": policy.snapshot(),
+                "behavior_source": source.snapshot(),
+                "action_resolver": resolver.snapshot(),
+                "control_expiries_s": sorted(control_expiries),
+                "last_completed_delta_s": dt_eff,
+                "weather": weather_provider.describe(),
+                "first_failure": first_failure,
+                "last_outcomes": {
+                    pid: o.model_dump(mode="json")
+                    for pid, o in last_outcomes.items()},
+            }
+            _write_checkpoint(run_dir, cp)
+            emit("checkpoints", {
+                "tick": tick + 1, "elapsed_s": t + dt_eff, "path": "checkpoint.json",
+                "snapshot_id": cp["snapshot_id"],
+                "components": ["thermal_backend", "comfort_evaluator",
+                               "resident_policy", "behavior_source",
+                               "action_resolver"],
+            })
+
+            last_completed_delta = dt_eff
+            prev_snapshot = snapshot_id
+            step_count += 1
+            tick += 1
+            t += dt_eff
+            if max_ticks is not None and step_count >= max_ticks:
+                log.info("stopping early at tick %d (max_ticks)", tick)
+                break
+            if tick % 48 == 0:
+                log.info("tick=%d elapsed_s=%d", tick, t)
+
+    finally:
+        for fh in streams.values():
+            fh.close()
+        # resource ownership: the caller keeps ownership of an injected
+        # policy (its private loop/thread may outlive a run for inspection
+        # and follow-up calls — as1 tests do exactly that); the runner only
+        # closes what it created itself
+        if owns_policy:
+            closer = getattr(policy, "aclose", None)
+            if closer is None:
+                closer = getattr(policy, "close", None)
+            if closer is not None:
+                maybe = closer()
+                if inspect.iscoroutine(maybe):
+                    await maybe
+            client = getattr(policy, "client", None)
+            if client is not None and hasattr(client, "aclose"):
+                await client.aclose()
 
     status = {
         "run_id": run_id,
@@ -748,15 +826,17 @@ _TOP_LEVEL_KEYS = {
 _WIRING_KEYS = {
     "policy", "profiles", "source", "dr_events", "events",
     "household_overrides", "buildings", "seed_spec", "replicate_id",
-    "benchmark", "replay", "weather",
+    "benchmark", "replay", "weather", "on_policy_failure",
 }
 
 # scenario.behavior_source is a declared-intent field; the wiring source
 # kind must belong to the same family (or be omitted, in which case the
-# declaration drives the default).
+# declaration drives the default). generated_realtime declares the live
+# agent-driven activity mode (R2-01): frames come from AS1 agent plans.
 _SOURCE_FAMILY = {
     "synthetic_fixture": {"synthetic_constant"},
     "archived_trace": {"archived_trace", "hvac15min"},
+    "generated_realtime": {"as1"},
 }
 
 # scenario.resident_policy is a contract PolicyKind enum; the wiring kind

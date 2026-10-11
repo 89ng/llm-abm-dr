@@ -34,23 +34,34 @@ COL_DHI = 15
 COL_WIND_DIR = 20
 COL_WIND_SPEED = 21
 EPW_MISSING_FLOAT = 99.9  # EPW uses 99/999/9999 sentinels per column
+# per-column missing-data sentinels (EPW/IDD spec): a sentinel maps to None,
+# never flows into physics as a normal value (round-2 review)
+_COL_SENTINELS = {
+    COL_DRY_BULB: 99.9, COL_DEW_POINT: 99.9, COL_RH: 999.0,
+    COL_PRESSURE: 999999.0, COL_GHI: 9999.0, COL_DNI: 9999.0,
+    COL_DHI: 9999.0, COL_WIND_DIR: 999.0, COL_WIND_SPEED: 999.0,
+}
 
 
 @dataclass(frozen=True)
 class EpwWeatherPoint:
-    """Interval-mean weather over one source hour (local standard time)."""
+    """Interval-mean weather over one source hour (local standard time).
+
+    Fields may be None when the source cell holds an EPW missing-data
+    sentinel; consumers (``EpwWeatherProvider``) fail loudly on required
+    fields rather than feeding sentinels into physics."""
     source_year: int
     month: int
     day: int
     hour: int             # raw EPW hour 1..24
     hour_index: int       # 0..23 = hour-1; interval [hour_index, hour_index+1)
-    dry_bulb_C: float
+    dry_bulb_C: float | None
     dew_point_C: float | None
     relative_humidity_pct: float | None
     pressure_Pa: float | None
-    ghi_W_m2: float       # Wh/m2 over the hour == mean W/m2
-    dni_W_m2: float
-    dhi_W_m2: float
+    ghi_W_m2: float | None  # Wh/m2 over the hour == mean W/m2
+    dni_W_m2: float | None
+    dhi_W_m2: float | None
     wind_speed_m_s: float | None
     wind_direction_deg: float | None
     unit_note: str = "radiation=interval-mean W/m2;local standard time;no DST"
@@ -80,6 +91,8 @@ def _f(p: list[str], i: int) -> float | None:
         v = float(p[i])
     except (IndexError, ValueError):
         return None
+    if _COL_SENTINELS.get(i) is not None and v >= _COL_SENTINELS[i]:
+        return None  # EPW missing-data sentinel, not a physical value
     return v
 
 
@@ -128,13 +141,13 @@ def parse_epw(path: str | Path) -> EpwFile:
             pt = EpwWeatherPoint(
                 source_year=year, month=month, day=day, hour=hour,
                 hour_index=hour - 1,
-                dry_bulb_C=float(p[COL_DRY_BULB]),
+                dry_bulb_C=_f(p, COL_DRY_BULB),
                 dew_point_C=_f(p, COL_DEW_POINT),
                 relative_humidity_pct=_f(p, COL_RH),
                 pressure_Pa=_f(p, COL_PRESSURE),
-                ghi_W_m2=float(p[COL_GHI]),
-                dni_W_m2=float(p[COL_DNI]),
-                dhi_W_m2=float(p[COL_DHI]),
+                ghi_W_m2=_f(p, COL_GHI),
+                dni_W_m2=_f(p, COL_DNI),
+                dhi_W_m2=_f(p, COL_DHI),
                 wind_speed_m_s=_f(p, COL_WIND_SPEED),
                 wind_direction_deg=_f(p, COL_WIND_DIR),
             )
