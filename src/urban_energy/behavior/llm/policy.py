@@ -1,0 +1,534 @@
+"""LLM resident comfort policy (contract v0.1, M1 ownership).
+
+Implements the :class:`ResidentPolicy` protocol over the shared contract
+types:
+
+- ``advance()`` is the cheap per-checkpoint update: it consumes the frozen
+  :class:`ObservationBatch`, updates per-person trigger state and returns a
+  :class:`DecisionSchedule` — it never calls the LLM. Comfort/DR checks run
+  here, i.e. *before* the "activity still running -> skip" path, so a long
+  activity (sleep, work) can still respond to a mid-interval event at the
+  next checkpoint.
+- ``decide()`` calls the configured LLM once per due person through a forced
+  ``tool_call`` (OpenAI-compatible function calling). The tool schema only
+  exposes the actions listed in that person's ``control_permissions`` plus
+  the always-available ``hold``, so the model structurally cannot emit an
+  unpermitted action. Output is mapped onto contract :class:`Decision`
+  objects — the policy never writes room temperature, thermal power, COP or
+  comfort bands directly.
+- Prompt rendering is strict: any missing required observation field raises
+  :class:`PromptRenderError` instead of silently rendering a "Don't know".
+- ``ingest_feedback()`` stores action outcomes so rejected/clipped requests
+  feed the next decision instead of being assumed applied.
+
+Per-person state (cooldowns, responded DR events, seen triggers) is JSON
+serializable via ``snapshot()``/``restore()``.
+"""
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from typing import Any, Iterable
+
+from ...contracts import (
+    CONTRACT_VERSION,
+    ActionType,
+    Decision,
+    DecisionBatch,
+    DecisionSchedule,
+    DecisionStatus,
+    FeedbackBatch,
+    ObservationBatch,
+    OutcomeStatus,
+    PersonObservation,
+    PolicyKind,
+)
+from .client import LLMClient
+
+POLICY_VERSION = "llm-comfort-v0.1"
+
+# Event types that force a decision checkpoint for the addressed person.
+DEFAULT_TRIGGER_EVENTS = frozenset(
+    {
+        "schedule_end",
+        "arrived_home",
+        "dr_arrived",
+        "dr_start",
+        "dr_end",
+        "comfort_breach",
+        "control_ineffective",
+    }
+)
+
+# Actions that require a numeric requested_value and their unit.
+_VALUE_UNITS = {
+    ActionType.REQUEST_LOCAL_SETPOINT: "degC",
+    ActionType.REQUEST_WCC_OFFSET: "K",
+    ActionType.REQUEST_TERMINAL_OPENING: "fraction",
+}
+
+COMFORT_DECISION_PROMPT = """You are deciding heating control actions for a simulated resident.
+
+Current situation for resident {person_id} (household {household_id}):
+- Current activity: {current_activity}
+- Present at home: {presence}
+- Indoor temperature: {indoor_temperature_C} degC
+- Personal comfort band: {comfort_low_C} .. {comfort_high_C} degC (source: {comfort_source})
+- Deviation: cold excess {cold_excess_K} K / hot excess {hot_excess_K} K
+- Continuous out-of-band duration: {discomfort_s} s
+- Occupied degree-hours so far: {occupied_degree_hours}
+- Currently requested setpoint: {requested_setpoint_C} degC
+- Currently applied control: {applied_control}
+- Result of your last action request: {last_outcome}
+- Demand response event: {dr_event}
+- Trigger(s) for this decision: {reasons}
+
+You may ONLY choose one of the permitted actions:
+{permitted_actions}
+
+Rules:
+- Pick "hold" to keep the current control unchanged.
+- "request_local_setpoint" requires a new target temperature in degC.
+- Respond to a published DR event with "accept_dr", "decline_dr" or
+  "withdraw_dr" as appropriate.
+- Do not request actions that are not in the permitted list.
+- Give a short reason for your choice.
+"""
+
+
+class PromptRenderError(RuntimeError):
+    """A required observation field is missing; never render a guess."""
+
+
+@dataclass
+class ComfortPolicyConfig:
+    """Versioned behavior parameters for the LLM comfort policy."""
+
+    policy_version: str = POLICY_VERSION
+    discomfort_trigger_s: int = 1800
+    decision_cooldown_s: int = 900
+    decision_validity_s: int = 1800
+    trigger_event_types: frozenset[str] = field(
+        default_factory=lambda: frozenset(DEFAULT_TRIGGER_EVENTS)
+    )
+    prompt_template: str = COMFORT_DECISION_PROMPT
+    temperature: float = 0.7
+    max_tokens: int | None = 256
+    deadline_s: float | None = None
+
+
+@dataclass
+class _PersonState:
+    last_decision_elapsed_s: int | None = None
+    responded_dr: dict[str, str] = field(default_factory=dict)  # event_id -> action
+    seen_events: set[str] = field(default_factory=set)
+    responded_outcomes: set[str] = field(default_factory=set)  # request_ids
+    last_outcome_status: str | None = None
+
+
+def _person_due_reasons(
+    p: PersonObservation, st: _PersonState, cfg: ComfortPolicyConfig,
+    elapsed_s: int, person_events: list[str],
+) -> list[str]:
+    """Cheap (no-LLM) trigger evaluation for one person."""
+    reasons: list[str] = []
+    cooldown_ok = (
+        st.last_decision_elapsed_s is None
+        or (elapsed_s - st.last_decision_elapsed_s) >= cfg.decision_cooldown_s
+    )
+
+    # 1) published DR events needing a response or review
+    dr = p.dr_event
+    if dr is not None:
+        status = (dr.status or "").lower()
+        if status == "offered" and st.responded_dr.get(dr.event_id) not in (
+            "accept_dr",
+            "decline_dr",
+        ):
+            reasons.append("dr_offered")
+        elif status in ("accepted", "active") and cooldown_ok:
+            disc = p.comfort_state.continuous_discomfort_s
+            if disc >= cfg.discomfort_trigger_s:
+                reasons.append("discomfort_during_dr")
+
+    # 2) sustained comfort breach while present (unknown presence -> treat as
+    #    present only when the evaluator says the person is home; absence
+    #    suppresses comfort triggers but not DR ones)
+    if (p.presence is not False) and cooldown_ok:
+        if p.comfort_state.continuous_discomfort_s >= cfg.discomfort_trigger_s:
+            reasons.append("discomfort")
+
+    # 3) rejected last action: the resident learns it did not take effect
+    outcome = p.previous_action_outcome
+    if (
+        outcome is not None
+        and outcome.status == OutcomeStatus.REJECTED
+        and outcome.request_id not in st.responded_outcomes
+        and cooldown_ok
+    ):
+        reasons.append("action_rejected")
+
+    # 4) explicit sim events addressed to this person
+    reasons.extend(person_events)
+    return reasons
+
+
+def _allowed_actions(p: PersonObservation) -> list[str]:
+    """Tool-visible actions: permitted ones plus the always-available hold."""
+    allowed = {a.value for a in p.control_permissions}
+    allowed.add(ActionType.HOLD.value)
+    return sorted(allowed)
+
+
+def _tool_schema(allowed: list[str]) -> dict:
+    return {
+        "type": "function",
+        "function": {
+            "name": "report_resident_control",
+            "description": (
+                "Report the resident's chosen control action for this "
+                "checkpoint. action_type must be one of the permitted values; "
+                "setpoint_C is required for request_local_setpoint."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action_type": {"type": "string", "enum": allowed},
+                    "setpoint_C": {
+                        "type": "number",
+                        "description": "new room target in degC",
+                    },
+                    "wcc_offset_K": {"type": "number"},
+                    "terminal_opening": {"type": "number"},
+                    "reason": {"type": "string"},
+                },
+                "required": ["action_type", "reason"],
+            },
+        },
+    }
+
+
+def _require(cond: bool, what: str, person_id: str) -> None:
+    if not cond:
+        raise PromptRenderError(
+            f"missing required field {what!r} for person {person_id!r}; "
+            "refusing to render a comfort decision prompt without it"
+        )
+
+
+def build_decision_prompt(
+    p: PersonObservation, reasons: list[str], template: str
+) -> list[dict]:
+    """Render the comfort decision prompt; fails loudly on missing fields."""
+    _require(p.presence is not None, "presence", p.person_id)
+    _require(
+        p.indoor_temperature_C is not None or p.sensation is not None,
+        "indoor_temperature_C/sensation",
+        p.person_id,
+    )
+    _require(
+        p.comfort_reference is not None
+        and p.comfort_reference.low_C is not None
+        and p.comfort_reference.high_C is not None,
+        "comfort_reference",
+        p.person_id,
+    )
+    _require(p.comfort_state is not None, "comfort_state", p.person_id)
+    if any(r.startswith("dr_") for r in reasons):
+        _require(p.dr_event is not None, "dr_event", p.person_id)
+    _require(p.control_permissions is not None, "control_permissions", p.person_id)
+
+    temp = (
+        f"{p.indoor_temperature_C}"
+        if p.indoor_temperature_C is not None
+        else f"sensation: {p.sensation}"
+    )
+    outcome = p.previous_action_outcome
+    outcome_str = (
+        f"{outcome.status.value} ({outcome.reason_code or 'no reason'})"
+        if outcome is not None
+        else "none yet"
+    )
+    dr_str = (
+        json.dumps(p.dr_event.model_dump(), ensure_ascii=False, default=str)
+        if p.dr_event is not None
+        else "none"
+    )
+    allowed = _allowed_actions(p)
+    body = template.format(
+        person_id=p.person_id,
+        household_id=p.household_id,
+        current_activity=p.current_activity or "unknown",
+        presence=p.presence,
+        indoor_temperature_C=temp,
+        comfort_low_C=p.comfort_reference.low_C,
+        comfort_high_C=p.comfort_reference.high_C,
+        comfort_source=p.comfort_reference.source or "unspecified",
+        cold_excess_K=p.comfort_state.cold_excess_K,
+        hot_excess_K=p.comfort_state.hot_excess_K,
+        discomfort_s=p.comfort_state.continuous_discomfort_s,
+        occupied_degree_hours=p.comfort_state.occupied_degree_hours,
+        requested_setpoint_C=p.requested_setpoint_C,
+        applied_control=(
+            p.current_applied_control.model_dump()
+            if p.current_applied_control is not None
+            else "none"
+        ),
+        last_outcome=outcome_str,
+        dr_event=dr_str,
+        reasons=", ".join(reasons),
+        permitted_actions=", ".join(allowed),
+    )
+    return [{"role": "user", "content": body}]
+
+
+def _parse_tool_decision(
+    tool_calls: Iterable | None, allowed: list[str]
+) -> dict:
+    """Extract and validate the forced tool call arguments."""
+    if not tool_calls:
+        raise ValueError("LLM response contains no tool_calls")
+    call = list(tool_calls)[0]
+    args_raw = call.function.arguments
+    args = json.loads(args_raw) if isinstance(args_raw, str) else dict(args_raw)
+    action = args.get("action_type")
+    if action not in allowed:
+        raise ValueError(
+            f"action_type {action!r} not in permitted set {allowed}"
+        )
+    return args
+
+
+def _value_for(action: ActionType, args: dict) -> tuple[float | None, str | None]:
+    unit = _VALUE_UNITS.get(action)
+    if unit is None:
+        return None, None
+    key = {
+        "degC": "setpoint_C",
+        "K": "wcc_offset_K",
+        "fraction": "terminal_opening",
+    }[unit]
+    raw = args.get(key)
+    if raw is None:
+        return None, unit
+    return float(raw), unit
+
+
+class LLMResidentPolicy:
+    """ResidentPolicy protocol implementation backed by an LLMClient."""
+
+    def __init__(
+        self,
+        client: LLMClient,
+        config: ComfortPolicyConfig | None = None,
+        *,
+        run_id: str = "run",
+        policy_kind: PolicyKind = PolicyKind.LLM,
+    ) -> None:
+        self.client = client
+        self.config = config or ComfortPolicyConfig()
+        self.run_id = run_id
+        self.policy_kind = policy_kind
+        self._persons: dict[str, _PersonState] = {}
+
+    # ---- protocol -------------------------------------------------------
+    def reset(self, profiles: Any, seed_spec: Any) -> None:
+        self._persons = {}
+
+    def _state(self, person_id: str) -> _PersonState:
+        return self._persons.setdefault(person_id, _PersonState())
+
+    def advance(self, observations: ObservationBatch) -> DecisionSchedule:
+        """Cheap per-checkpoint update; never calls the LLM."""
+        cfg = self.config
+        due: list[str] = []
+        reasons_by: dict[str, list[str]] = {}
+        next_due: int | None = None
+
+        # index trigger events by (person, event_id) so the same event is
+        # reported until decide() consumes it, but not twice afterwards
+        events_by_person: dict[str, list[SimEvent]] = {}
+        for ev in observations.events:
+            if (
+                ev.event_type in cfg.trigger_event_types
+                and ev.person_id is not None
+            ):
+                events_by_person.setdefault(ev.person_id, []).append(ev)
+
+        for p in observations.persons:
+            st = self._state(p.person_id)
+            person_events = [
+                f"event:{ev.event_type}"
+                for ev in events_by_person.get(p.person_id, [])
+                if ev.event_id not in st.seen_events
+            ]
+            reasons = _person_due_reasons(
+                p, st, cfg, observations.elapsed_s, person_events
+            )
+            if reasons:
+                due.append(p.person_id)
+                reasons_by[p.person_id] = reasons
+            elif st.last_decision_elapsed_s is not None:
+                remaining = cfg.decision_cooldown_s - (
+                    observations.elapsed_s - st.last_decision_elapsed_s
+                )
+                if remaining > 0:
+                    cand = observations.elapsed_s + remaining
+                    next_due = cand if next_due is None else min(next_due, cand)
+        return DecisionSchedule(
+            due_person_ids=due,
+            next_due_s=next_due,
+            reason_codes=reasons_by,
+        )
+
+    async def decide(self, observations: ObservationBatch) -> DecisionBatch:
+        """Call the LLM once per due person; emit contract Decisions."""
+        cfg = self.config
+        schedule = self.advance(observations)
+        due_ids = set(schedule.due_person_ids)
+        decisions: list[Decision] = []
+        for p in observations.persons:
+            if p.person_id not in due_ids:
+                continue
+            st = self._state(p.person_id)
+            reasons = schedule.reason_codes.get(p.person_id, [])
+            request_id = f"{observations.run_id}:{p.person_id}:{observations.snapshot_id}"
+            st.last_decision_elapsed_s = observations.elapsed_s
+            try:
+                messages = build_decision_prompt(
+                    p, reasons, cfg.prompt_template
+                )
+                allowed = _allowed_actions(p)
+                result = await self.client.complete(
+                    messages,
+                    tools=[_tool_schema(allowed)],
+                    tool_choice={
+                        "type": "function",
+                        "function": {"name": "report_resident_control"},
+                    },
+                    temperature=cfg.temperature,
+                    max_tokens=cfg.max_tokens,
+                    deadline_s=cfg.deadline_s,
+                    request_id=request_id,
+                )
+                args = _parse_tool_decision(result.tool_calls, allowed)
+                action = ActionType(args["action_type"])
+                value, unit = _value_for(action, args)
+                if unit is not None and value is None:
+                    decisions.append(
+                        self._deferred(
+                            p, observations, request_id, action,
+                            f"missing_value:{unit}",
+                        )
+                    )
+                    continue
+                decisions.append(
+                    Decision(
+                        request_id=request_id,
+                        person_id=p.person_id,
+                        household_id=p.household_id,
+                        action_type=action,
+                        requested_value=value,
+                        unit=unit,
+                        effective_from_s=observations.elapsed_s,
+                        valid_until_s=observations.elapsed_s
+                        + cfg.decision_validity_s,
+                        reason_code=reasons[0] if reasons else "checkpoint",
+                        note=str(args.get("reason", ""))[:240] or None,
+                        policy_kind=self.policy_kind,
+                        decision_status=DecisionStatus.READY,
+                    )
+                )
+                if action in (
+                    ActionType.ACCEPT_DR,
+                    ActionType.DECLINE_DR,
+                    ActionType.WITHDRAW_DR,
+                ) and p.dr_event is not None:
+                    st.responded_dr[p.dr_event.event_id] = action.value
+                if (
+                    p.previous_action_outcome is not None
+                    and p.previous_action_outcome.status
+                    == OutcomeStatus.REJECTED
+                ):
+                    st.responded_outcomes.add(
+                        p.previous_action_outcome.request_id
+                    )
+            except PromptRenderError:
+                raise
+            except Exception as e:  # noqa: BLE001 - surfaced as deferred
+                decisions.append(
+                    self._deferred(
+                        p,
+                        observations,
+                        request_id,
+                        ActionType.HOLD,
+                        f"llm_error:{type(e).__name__}",
+                    )
+                )
+            # this checkpoint's trigger events are consumed by the decision
+            for ev in observations.events:
+                if (
+                    ev.person_id == p.person_id
+                    and ev.event_type in cfg.trigger_event_types
+                ):
+                    st.seen_events.add(ev.event_id)
+        return DecisionBatch(
+            schema_version=CONTRACT_VERSION,
+            run_id=observations.run_id,
+            tick_id=observations.tick_id,
+            elapsed_s=observations.elapsed_s,
+            snapshot_id=observations.snapshot_id,
+            decisions=decisions,
+        )
+
+    def _deferred(
+        self,
+        p: PersonObservation,
+        obs: ObservationBatch,
+        request_id: str,
+        action: ActionType,
+        reason_code: str,
+    ) -> Decision:
+        return Decision(
+            request_id=request_id,
+            person_id=p.person_id,
+            household_id=p.household_id,
+            action_type=action,
+            effective_from_s=obs.elapsed_s,
+            reason_code=reason_code,
+            policy_kind=self.policy_kind,
+            decision_status=DecisionStatus.DEFERRED,
+        )
+
+    def ingest_feedback(self, feedback: FeedbackBatch) -> None:
+        """Store action outcomes; rejected results inform the next decision."""
+        for outcome in feedback.action_outcomes:
+            st = self._state(outcome.requested_action.person_id)
+            st.last_outcome_status = outcome.status.value
+
+    def snapshot(self) -> dict:
+        return {
+            "policy_version": self.config.policy_version,
+            "persons": {
+                pid: {
+                    "last_decision_elapsed_s": st.last_decision_elapsed_s,
+                    "responded_dr": dict(st.responded_dr),
+                    "seen_events": sorted(st.seen_events),
+                    "responded_outcomes": sorted(st.responded_outcomes),
+                    "last_outcome_status": st.last_outcome_status,
+                }
+                for pid, st in self._persons.items()
+            },
+        }
+
+    def restore(self, state: dict) -> None:
+        persons = state.get("persons", {})
+        self._persons = {}
+        for pid, raw in persons.items():
+            self._persons[pid] = _PersonState(
+                last_decision_elapsed_s=raw.get("last_decision_elapsed_s"),
+                responded_dr=dict(raw.get("responded_dr", {})),
+                seen_events=set(raw.get("seen_events", [])),
+                responded_outcomes=set(raw.get("responded_outcomes", [])),
+                last_outcome_status=raw.get("last_outcome_status"),
+            )
