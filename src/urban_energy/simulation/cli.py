@@ -104,6 +104,78 @@ def run_offline(config_path: str) -> int:
     return 0 if status["status"] == "completed" else 1
 
 
+def replay_offline(config_path: str, mode: str = "fast",
+                   sim_rate: float | None = None) -> int:
+    """Timed replay of a BehaviorSource through the transport into the
+    FrameCollector (M3 Replayer). Writes committed frames + manifest."""
+    import yaml
+    from ..config import resolve_path
+    from ..contracts import to_json
+    from ..replay.replayer import Replayer, ReplayConfig
+    from ..replay.transport import FaultSpec
+    from .sources import make_behavior_source
+
+    cfg = Path(config_path).resolve()
+    root = _repo_root(cfg)
+    try:
+        scenario, wiring = load_wiring(cfg)
+    except Exception as e:
+        print(f"config error: {e}", file=sys.stderr)
+        return 2
+
+    source = make_behavior_source(
+        wiring.get("source"), scenario, cfg.parent, root)
+    source.reset(scenario)
+
+    rspec = dict(wiring.get("replay") or {})
+    fault = None
+    if mode == "fault":
+        fault = FaultSpec(**(rspec.get("fault") or {}))
+    src_spec = wiring.get("source")
+    final_hold = int(src_spec.get("final_hold_s", 600)) \
+        if isinstance(src_spec, dict) else 600
+    rcfg = ReplayConfig(
+        run_id=scenario.run_id,
+        dt_s=int(rspec.get("dt_s", scenario.decision_check_s)),
+        horizon_s=int(rspec.get("horizon_s", scenario.horizon_s)),
+        transport=mode,
+        sim_seconds_per_wall_second=sim_rate,
+        fault=fault,
+        final_hold_s=final_hold,
+        id_namespace=scenario.id_namespace,
+    )
+
+    raw = yaml.safe_load(cfg.read_text(encoding="utf-8")) or {}
+    out_base = resolve_path(raw.get("outputs_dir", "@root/outputs"),
+                            cfg.parent, root)
+    run_dir = out_base / f"{scenario.run_id}-replay-{mode}"
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    rep = Replayer(source, rcfg)
+    result = asyncio.run(rep.run())
+
+    with open(run_dir / "behavior_frames.jsonl", "w", encoding="utf-8") as fh:
+        for c in result.collector.commits:
+            fh.write(to_json(c.frame) + "\n")
+    manifest = dict(result.manifest)
+    manifest["config_sha256"] = hashlib.sha256(
+        cfg.read_bytes()).hexdigest()
+    (run_dir / "manifest.json").write_text(
+        json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8")
+    status = {
+        "run_id": scenario.run_id, "mode": mode,
+        "status": "completed" if not result.truncated else "truncated",
+        "ticks_committed": len(result.collector.commits),
+        "lines_emitted": result.lines_emitted,
+        "duplicates": result.collector.duplicates,
+        "rejected": len(result.collector.rejected),
+        "artifacts": {"run_dir": str(run_dir)},
+    }
+    (run_dir / "status.json").write_text(json.dumps(status, indent=2))
+    print(json.dumps(status, indent=2))
+    return 0 if status["status"] == "completed" else 1
+
+
 def resume_offline(run_dir_str: str) -> int:
     run_dir = Path(run_dir_str).resolve()
     ckpt_path = run_dir / "checkpoint.json"

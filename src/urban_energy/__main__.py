@@ -60,8 +60,14 @@ def main(argv: list[str] | None = None) -> int:
         from .simulation.cli import resume_offline
         return resume_offline(args.run_dir)
 
-    if args.command in ("replay", "benchmark"):
-        print(f"'{args.command}' is implemented by M3/M5 workstreams; "
+    if args.command == "replay":
+        from .simulation.cli import replay_offline
+        return replay_offline(
+            args.config, mode=args.mode,
+            sim_rate=args.sim_seconds_per_wall_second)
+
+    if args.command == "benchmark":
+        print("'benchmark' (paired LLM vs survey comparison) is pending; "
               "not available yet", file=sys.stderr)
         return 2
 
