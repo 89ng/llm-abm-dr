@@ -25,3 +25,10 @@ Zone.Identifier
 *:Zone.Identifier
 .DS_Store
 *.swp
+
+# worktree-local symlinks to shared assets
+.venv
+data/local
+vendor/agentsociety_v1
+references/agentsociety2
+outputs
