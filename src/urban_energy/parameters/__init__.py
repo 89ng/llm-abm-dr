@@ -1,1 +1,1 @@
-"""Shared and behavior parameter sets."""
+"""Parameter models and mapping (thermal, behavior)."""
