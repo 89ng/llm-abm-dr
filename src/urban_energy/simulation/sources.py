@@ -137,5 +137,22 @@ def make_behavior_source(
                 agent_to_building=spec.get("agent_to_building"),
             )
             return ArchivedTraceSource(cfg)
+        if kind == "hvac15min":
+            from ..behavior.adapters.hvac15min import (
+                Hvac15MinConfig,
+                Hvac15MinSource,
+            )
+            path = resolve_path(spec["path"], config_dir, repo_root)
+            cfg = Hvac15MinConfig(
+                path=path,
+                source_run_id=spec.get(
+                    "source_run_id", "hvac-15min-single-day-pattern"),
+                household_ids=spec.get("household_ids"),
+                day_offset_s=int(spec.get("day_offset_s", 0)),
+                tile_days=int(spec.get("tile_days", 1)),
+                expand_to_members=bool(spec.get("expand_to_members", False)),
+                day_origin_s=int(spec.get("day_origin_s", 0)),
+            )
+            return Hvac15MinSource(cfg)
         raise ValueError(f"unknown behavior source kind: {kind!r}")
     raise TypeError(f"unsupported source spec: {spec!r}")
