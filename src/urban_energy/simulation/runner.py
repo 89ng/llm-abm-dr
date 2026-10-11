@@ -58,8 +58,35 @@ def _write_checkpoint(run_dir: Path, ckpt: dict) -> Path:
 
 log = logging.getLogger("urban_energy.simulation.runner")
 
-# activities meaning "not at home" for count-semantics person presence
-_AWAY_ACTIVITIES = {"away", "out", "work", "school", "travel", "not_home"}
+# Per-person presence derivation uses the adapter's canonical
+# activity_code -> declared presence prior as the single vocabulary
+# source (review B defect #3: an ad-hoc word list cannot stay in sync
+# with the mapper's canonical codes).
+from ..behavior.adapters.activity_map import PRESENCE as _ACTIVITY_PRESENCE
+
+
+def _person_segment_presence(hb, person_id: str) -> bool | None:
+    """Presence of one person over a segment, or None for unknown.
+
+    Unknown means "let the evaluator's unknown-presence policy decide";
+    we only claim True/False on evidence: explicit per-person activity
+    (canonical code -> declared prior) or a household-level occupancy
+    signal. A count of N>0 with no per-person map marks every resident
+    present (declared upper-bound approximation, review B #4).
+    """
+    act = (hb.person_activity or {}).get(person_id)
+    if act is not None:
+        prior = _ACTIVITY_PRESENCE.get(act, "unknown")
+        if prior == "away":
+            return False
+        if prior == "home":
+            return True
+        # unknown-coded activity: fall through to household signal
+    if hb.household_occupied is not None:
+        return bool(hb.household_occupied)
+    if hb.occupants_present is not None:
+        return hb.occupants_present > 0
+    return None
 
 
 # ------------------------------------------------------------------ policies
@@ -317,13 +344,33 @@ async def run_closed_loop(
 
     caps = params.capabilities()
     person_caps: dict[str, list[ActionType]] = {}
+    hh_of = {h.household_id: h for h in scenario.households}
     for p in scenario.persons:
-        raw = caps.household_actions.get(p.household_id, [])
-        person_caps[p.person_id] = [a for a in raw]
+        # A person's effective capabilities = household-level actions +
+        # building-level actions on their building (WCC offset lives in
+        # building_actions — review A D5).
+        acts = list(caps.household_actions.get(p.household_id, []))
+        bid = hh_of[p.household_id].building_id
+        acts += caps.building_actions.get(bid, [])
+        # HOLD is the no-op: implicitly available to every resident even
+        # when not listed in scenario permissions.
+        if ActionType.HOLD not in acts:
+            acts.append(ActionType.HOLD)
+        person_caps[p.person_id] = sorted(set(acts), key=lambda a: a.value)
     wiring = dict(wiring)
     wiring["_person_ids"] = [p.person_id for p in scenario.persons]
 
-    hh_of = {h.household_id: h for h in scenario.households}
+    # Interval boundaries (spec: DR arrivals, event times and control
+    # expiries must split the integration interval — review A D11).
+    static_boundaries: set[int] = set()
+    for d in wiring.get("dr_events", []):
+        for k in ("start_s", "end_s"):
+            if d.get(k) is not None:
+                static_boundaries.add(int(d[k]))
+    for e in wiring.get("events", []):
+        v = e.get("effective_sim_s")
+        if v is not None:
+            static_boundaries.add(int(v))
 
     if scenario.weather.epw_path:
         raise NotImplementedError(
@@ -341,6 +388,10 @@ async def run_closed_loop(
     }
     last_outcomes: dict[str, ActionOutcome] = {}
     start_tick = 0
+    elapsed0 = 0
+    first_failure: str | None = None
+    prev_snapshot: str | None = None
+    control_expiries: set[int] = set()
     if resume_state:
         backend.restore(resume_state["thermal_backend"])
         if resume_state.get("comfort_map"):
@@ -351,23 +402,35 @@ async def run_closed_loop(
         comfort.restore(resume_state.get("comfort_evaluator", {}))
         policy.restore(resume_state["resident_policy"])
         source.restore(resume_state.get("behavior_source", {}))
+        if resume_state.get("action_resolver"):
+            resolver.restore(resume_state["action_resolver"])
         last_outcomes = {
             pid: ActionOutcome.model_validate(o)
             for pid, o in resume_state.get("last_outcomes", {}).items()
         }
         start_tick = int(resume_state["tick"]) + 1
-        log.info("resumed at tick %d (elapsed_s=%d)", start_tick, start_tick * dt)
+        elapsed0 = int(resume_state.get("elapsed_s", start_tick * dt))
+        first_failure = resume_state.get("first_failure")
+        prev_snapshot = f"{run_id}:{start_tick - 1}" if start_tick else None
+        control_expiries = set(
+            int(v) for v in resume_state.get("control_expiries_s", []))
+        emit("checkpoints", {"resumed_from_tick": int(resume_state["tick"]),
+                             "elapsed_s": elapsed0})
+        log.info("resumed at tick %d (elapsed_s=%d)", start_tick, elapsed0)
 
     step_count = 0
-    first_failure: str | None = None
-    prev_snapshot: str | None = None
+    energy_violations = 0
     tick = start_tick
-    while tick * dt < horizon:
-        t = tick * dt
+    t = elapsed0
+    while t < horizon:
+        # variable dt: split the interval at the nearest upcoming boundary
+        # (DR/event arrivals, control expiries) or the horizon (D11).
+        future = [b for b in static_boundaries | control_expiries if b > t]
+        dt_eff = int(min(dt, horizon - t, min(future) - t if future else dt))
         snapshot_id = f"{run_id}:{tick}"
 
         # 1. behavior frame (frozen input for this interval)
-        frame = await source.frame(t, dt)
+        frame = await source.frame(t, dt_eff)
         emit("behavior_frames", frame)
         beh = {h.household_id: h for h in frame.households}
         bstate = backend.state
@@ -379,16 +442,21 @@ async def run_closed_loop(
             hid = p.household_id
             b = beh.get(hid)
             st = bstate.households[hid]
+            bid = hh_of[hid].building_id
+            bst = getattr(bstate, "buildings", {}).get(bid) if bid else None
             perms = list(scenario.permissions.get(p.person_id, []))
+            if ActionType.HOLD not in perms:
+                perms.append(ActionType.HOLD)
             persons_obs.append(PersonObservation(
                 person_id=p.person_id, household_id=hid,
-                building_id=hh_of[hid].building_id,
+                building_id=bid,
                 current_activity=(
                     (b.person_activity or {}).get(p.person_id)
                     if b else None) or (b.activity_code if b else None),
-                presence=(b.household_occupied
-                          if b and b.household_occupied is not None
-                          else ((b.occupants_present or 0) > 0 if b else None)),
+                # per-person presence: same derivation the comfort segments
+                # use (review A D10), None when the row is missing entirely
+                presence=(_person_segment_presence(b, p.person_id)
+                          if b is not None else None),
                 indoor_temperature_C=st.t_air_C,
                 comfort_reference=ComfortReference(
                     low_C=(p.comfort_low_C if p.comfort_low_C is not None
@@ -396,12 +464,14 @@ async def run_closed_loop(
                     high_C=(p.comfort_high_C if p.comfort_high_C is not None
                             else 24.0),
                     source="scenario.person"),
-                comfort_state=comfort_map.get(p.person_id, ComfortState()),
+                comfort_state=comfort_map.get(
+                    p.person_id, ComfortState()).model_copy(),
                 requested_setpoint_C=st.room_target_C,
                 current_applied_control=AppliedControl(
                     room_target_C=st.room_target_C,
                     terminal_opening=st.manual_opening,
-                    wcc_offset_K=None),
+                    wcc_offset_K=(getattr(bst, "wcc_offset_K", None)
+                                  if bst is not None else None)),
                 previous_action_outcome=last_outcomes.get(p.person_id),
                 control_capabilities=list(person_caps.get(p.person_id, [])),
                 control_permissions=perms,
@@ -411,15 +481,31 @@ async def run_closed_loop(
             schema_version=CONTRACT_VERSION, run_id=run_id,
             tick_id=tick, elapsed_s=t, snapshot_id=snapshot_id,
             previous_snapshot_id=prev_snapshot,
-            observation_delta_s=0 if tick == 0 else dt,
+            observation_delta_s=0 if tick == 0 else dt_eff,
             calendar_time=scenario.calendar_start,
-            events=_due_events(wiring, t, dt),
+            events=_due_events(wiring, t, dt_eff),
             persons=persons_obs)
         emit("observations", obs)
 
-        # 3-4. schedule then decide (due persons only, filtered by policy)
+        # 3-4. schedule then decide. The schedule's due set drives which
+        # persons are invoked (contract step 3); persons whose household
+        # had no frame row this tick are never asked to decide — they
+        # cannot act on missing input (review A D12).
         schedule = policy.advance(obs)
-        decisions: DecisionBatch = await policy.decide(obs)
+        due_person_ids = [
+            p.person_id for p in persons_obs
+            if p.person_id in schedule.due_person_ids
+            and p.household_id in beh]
+        if due_person_ids:
+            due_obs = obs.model_copy(update={
+                "persons": [p for p in persons_obs
+                            if p.person_id in due_person_ids]})
+            decisions: DecisionBatch = await policy.decide(due_obs)
+        else:
+            decisions = DecisionBatch(
+                schema_version=CONTRACT_VERSION, run_id=run_id,
+                tick_id=tick, elapsed_s=t, snapshot_id=snapshot_id,
+                decisions=[])
         emit("decision_batches", decisions)
         if decisions.decisions:
             for d in decisions.decisions:
@@ -428,10 +514,14 @@ async def run_closed_loop(
         # 5. deterministic resolve
         controls, outcomes = resolver.resolve(decisions, obs, caps, [])
         emit("validated_controls", controls)
+        for o in outcomes:
+            if o.applied_action is not None and \
+                    o.applied_action.valid_until_s is not None:
+                control_expiries.add(int(o.applied_action.valid_until_s))
 
         # 6. physics over the committed interval
         result: StepResult = backend.step(
-            bstate, dt, weather_slice, frame, controls)
+            bstate, dt_eff, weather_slice, frame, controls)
         emit("step_results", result)
 
         # 7. comfort over completed segments only
@@ -445,21 +535,11 @@ async def run_closed_loop(
                 for p in scenario.persons:
                     if p.household_id != hid:
                         continue
-                    act = (hb.person_activity or {}).get(p.person_id)
-                    if hb.occupancy_semantics.value == "count":
-                        if hb.occupants_present is None:
-                            continue  # unknown: evaluator default applies
-                        ppl[p.person_id] = (
-                            hb.occupants_present > 0
-                            and act not in _AWAY_ACTIVITIES
-                            and act is not None) or (
-                            hb.occupants_present > 0 and act is None)
-                    elif hb.household_occupied is None:
-                        continue
-                    else:
-                        ppl[p.person_id] = bool(hb.household_occupied)
+                    pres = _person_segment_presence(hb, p.person_id)
+                    if pres is not None:
+                        ppl[p.person_id] = pres
             segments.append(ComfortSegment(
-                household_id=hid, dt_s=dt,
+                household_id=hid, dt_s=dt_eff,
                 t_start_C=bstate.households[hid].t_air_C,
                 t_end_C=nxt[hid].T_air_C,
                 persons_present=ppl,
@@ -469,10 +549,10 @@ async def run_closed_loop(
         comfort_map = comfort.advance(comfort_map, segments)
 
         # 8. feedback after the committed interval
-        dr_after = _active_dr(wiring, t + dt)
+        dr_after = _active_dr(wiring, t + dt_eff)
         fb = FeedbackBatch(
             schema_version=CONTRACT_VERSION, run_id=run_id,
-            tick_id=tick + 1, elapsed_s=t + dt,
+            tick_id=tick + 1, elapsed_s=t + dt_eff,
             snapshot_id=f"{run_id}:{tick + 1}",
             action_outcomes=outcomes,
             persons=[FeedbackPerson(
@@ -499,13 +579,21 @@ async def run_closed_loop(
             if hh.hvac_final_energy_kWh.total_kWh() < 0:
                 first_failure = first_failure or (
                     f"negative energy at tick {tick} {hh.household_id}")
+            resid = hh.energy_balance_residual_J
+            if resid is not None:
+                scale = max(abs(hh.storage_change_J or 0.0),
+                            abs(hh.thermal_delivered_kWh) * 3.6e6, 1.0)
+                if abs(resid) > 1e-6 * scale:
+                    energy_violations += 1
+                    log.warning("energy residual %.3g J at tick %d %s",
+                                resid, tick, hh.household_id)
 
         # 9. atomic checkpoint of the completed interval
         cp = {
             "schema_version": CONTRACT_VERSION,
-            "run_id": run_id, "tick": tick, "elapsed_s": t + dt,
-            "completed_s": t + dt,
-            "policy_clock_s": t + dt,
+            "run_id": run_id, "tick": tick, "elapsed_s": t + dt_eff,
+            "completed_s": t + dt_eff,
+            "policy_clock_s": t + dt_eff,
             "snapshot_id": f"{run_id}:{tick + 1}",
             "thermal_backend": backend.snapshot(),
             "comfort_evaluator": comfort.snapshot(),
@@ -513,26 +601,31 @@ async def run_closed_loop(
                             for pid, cs in comfort_map.items()},
             "resident_policy": policy.snapshot(),
             "behavior_source": source.snapshot(),
+            "action_resolver": resolver.snapshot(),
+            "control_expiries_s": sorted(control_expiries),
+            "first_failure": first_failure,
             "last_outcomes": {
                 pid: o.model_dump(mode="json")
                 for pid, o in last_outcomes.items()},
         }
         _write_checkpoint(run_dir, cp)
         emit("checkpoints", {
-            "tick": tick + 1, "elapsed_s": t + dt, "path": "checkpoint.json",
+            "tick": tick + 1, "elapsed_s": t + dt_eff, "path": "checkpoint.json",
             "snapshot_id": cp["snapshot_id"],
             "components": ["thermal_backend", "comfort_evaluator",
-                           "resident_policy", "behavior_source"],
+                           "resident_policy", "behavior_source",
+                           "action_resolver"],
         })
 
         prev_snapshot = snapshot_id
         step_count += 1
         tick += 1
+        t += dt_eff
         if max_ticks is not None and step_count >= max_ticks:
             log.info("stopping early at tick %d (max_ticks)", tick)
             break
         if tick % 48 == 0:
-            log.info("tick=%d elapsed_s=%d", tick, t + dt)
+            log.info("tick=%d elapsed_s=%d", tick, t)
 
     for fh in streams.values():
         fh.close()
@@ -542,12 +635,13 @@ async def run_closed_loop(
 
     status = {
         "run_id": run_id,
-        "status": ("completed" if tick * dt >= horizon else "partial")
+        "status": ("completed" if t >= horizon else "partial")
         if first_failure is None else "degraded",
         "mode": "offline",
         "steps": step_count,
         "first_failure": first_failure,
-        "completed_s": tick * dt,
+        "energy_balance_violations": energy_violations,
+        "completed_s": t,
         "policy": (wiring.get("policy") or "survey_feedback_v0")
         if isinstance(wiring.get("policy"), str)
         else wiring.get("policy", {}).get("kind", "survey_feedback_v0"),

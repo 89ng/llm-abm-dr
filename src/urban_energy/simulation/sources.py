@@ -39,7 +39,7 @@ class ConstantBehaviorSource:
     ) -> "ConstantBehaviorSource":
         spec = spec or {}
         power = spec.get("non_hvac_electric_power_W", 200.0)
-        activity = spec.get("activity_code", "at_home_leisure")
+        activity = spec.get("activity_code", "leisure_home")
         occupancy_semantics = spec.get("occupancy_semantics", "count")
         persons_by_hh: dict[str, list[str]] = {}
         for p in scenario.persons:

@@ -97,3 +97,64 @@ def test_setpoint_clipped_to_bounds() -> None:
     assert outcomes[0].status == OutcomeStatus.CLIPPED
     assert outcomes[0].validated_action.value == 30.0
     assert outcomes[0].validated_action.clipped_from == 60.0
+
+
+def test_non_ready_decision_never_applied() -> None:
+    """DEFERRED/etc decisions are skipped and do NOT consume the request id,
+    so a later READY retry with the same id can still be applied."""
+    resolver = ActionResolverSkeleton()
+    obs = _obs()
+    deferred = _dec("p1", "r1", 21.0).model_copy(
+        update={"decision_status": DecisionStatus.DEFERRED})
+    controls, outcomes = resolver.resolve(_batch([deferred]), obs, None, None)
+    assert outcomes[0].status == OutcomeStatus.REJECTED
+    assert outcomes[0].reason_code == "decision_not_ready"
+    assert controls.household_controls == []
+
+    # same request_id retried as READY is applied (id was not consumed)
+    controls, outcomes = resolver.resolve(
+        _batch([_dec("p1", "r1", 21.0)]), obs, None, None)
+    assert outcomes[0].status == OutcomeStatus.ACCEPTED
+    assert controls.household_controls[0].room_target_C == 21.0
+
+
+def test_batch_metadata_mismatch_rejects_all() -> None:
+    """Decisions stamped for a different snapshot/tick/run are never applied
+    and do not consume request ids."""
+    resolver = ActionResolverSkeleton()
+    obs = _obs()
+    stale_batch = _batch([_dec("p1", "r1", 21.0)]).model_copy(
+        update={"snapshot_id": "t:old"})
+    controls, outcomes = resolver.resolve(stale_batch, obs, None, None)
+    assert outcomes[0].status == OutcomeStatus.REJECTED
+    assert outcomes[0].reason_code == "snapshot_mismatch"
+    assert controls.household_controls == []
+
+    wrong_run = _batch([_dec("p1", "r2", 22.0)]).model_copy(
+        update={"run_id": "other-run"})
+    _, outcomes = resolver.resolve(wrong_run, obs, None, None)
+    assert outcomes[0].reason_code == "snapshot_mismatch"
+
+    wrong_tick = _batch([_dec("p1", "r3", 23.0)]).model_copy(
+        update={"tick_id": 7})
+    _, outcomes = resolver.resolve(wrong_tick, obs, None, None)
+    assert outcomes[0].reason_code == "snapshot_mismatch"
+
+    # none of the rejected ids were consumed
+    controls, outcomes = resolver.resolve(
+        _batch([_dec("p1", "r1", 21.0)]), obs, None, None)
+    assert outcomes[0].status == OutcomeStatus.ACCEPTED
+
+
+def test_dedup_state_survives_snapshot_restore() -> None:
+    """The request-id dedup table is checkpoint state: after restore, a
+    replayed request is still a duplicate (review A D3)."""
+    resolver = ActionResolverSkeleton()
+    obs = _obs()
+    resolver.resolve(_batch([_dec("p1", "r1", 21.0)]), obs, None, None)
+
+    restored = ActionResolverSkeleton()
+    restored.restore(resolver.snapshot())
+    _, outcomes = restored.resolve(
+        _batch([_dec("p1", "r1", 25.0)]), obs, None, None)
+    assert outcomes[0].status == OutcomeStatus.DUPLICATE

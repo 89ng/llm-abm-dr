@@ -114,9 +114,38 @@ def resume_offline(run_dir_str: str) -> int:
         return 2
     checkpoint = json.loads(ckpt_path.read_text(encoding="utf-8"))
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+    # resume validation (review A D8): refuse to continue a checkpoint under
+    # a different run id, schema version, or edited config file.
+    errors: list[str] = []
+    if checkpoint.get("run_id") != manifest.get("run_id"):
+        errors.append(
+            f"checkpoint run_id {checkpoint.get('run_id')!r} != manifest "
+            f"run_id {manifest.get('run_id')!r}")
+    for where, obj in (("checkpoint", checkpoint), ("manifest", manifest)):
+        if obj.get("schema_version") != CONTRACT_VERSION:
+            errors.append(
+                f"{where} schema_version {obj.get('schema_version')!r} "
+                f"!= {CONTRACT_VERSION!r}")
     cfg = Path(manifest["config_path"])
+    if not cfg.exists():
+        errors.append(f"config file missing: {cfg}")
+    elif hashlib.sha256(cfg.read_bytes()).hexdigest() != \
+            manifest.get("config_sha256"):
+        errors.append(
+            "config file changed since the run started "
+            "(config_sha256 mismatch)")
+    if errors:
+        for e in errors:
+            print(f"resume refused: {e}", file=sys.stderr)
+        return 2
+
     root = _repo_root(cfg)
     scenario, wiring = load_wiring(cfg)
+    if scenario.run_id != manifest["run_id"]:
+        print("resume refused: scenario run_id changed in config",
+              file=sys.stderr)
+        return 2
     logging.basicConfig(
         level=logging.INFO,
         handlers=[

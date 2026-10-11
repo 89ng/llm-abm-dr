@@ -70,8 +70,9 @@ def _wiring(policy: str = "survey_feedback_v0") -> dict:
 
 
 def _run(tmp_path: Path, wiring: dict, resume_state=None,
-         max_ticks=None, name="r") -> dict:
-    scenario = ScenarioConfig.model_validate(_scenario_dict())
+         max_ticks=None, name="r", scenario_dict: dict | None = None) -> dict:
+    scenario = ScenarioConfig.model_validate(
+        scenario_dict or _scenario_dict())
     run_dir = tmp_path / name
     return asyncio.run(run_closed_loop(
         scenario=scenario, wiring=wiring, run_dir=run_dir,
@@ -182,3 +183,93 @@ def test_archived_trace_survey_closed_loop(tmp_path):
     cs = fbs[-1]["persons"]
     assert any((p["comfort_state"] or {}).get("occupied_degree_hours", 0)
                is not None for p in cs)
+
+
+# ------------------------------------------- review-B defect regressions
+def test_person_presence_canonical_vocabulary():
+    """Review B defects #1/#3: contract-legal frames must not crash, and
+    canonical away codes (work_away/commute/...) mark the person absent."""
+    from urban_energy.contracts import HouseholdBehavior
+    from urban_energy.simulation.runner import _person_segment_presence
+
+    # occupancy_semantics=None but occupants_present set: contract-legal,
+    # previously AttributeError on .value
+    hb = HouseholdBehavior(
+        household_id="h1", occupants_present=1, occupancy_semantics=None)
+    assert _person_segment_presence(hb, "p1") is True
+
+    hb0 = HouseholdBehavior(household_id="h1", occupants_present=0)
+    assert _person_segment_presence(hb0, "p1") is False
+
+    # canonical away code in person_activity -> absent even when count>0
+    hb_away = HouseholdBehavior(
+        household_id="h1", occupants_present=1,
+        person_activity={"p1": "commute", "p2": "leisure_home"})
+    assert _person_segment_presence(hb_away, "p1") is False
+    assert _person_segment_presence(hb_away, "p2") is True
+
+    # away per-person code overrides a True household-level boolean
+    hb_bool = HouseholdBehavior(
+        household_id="h1", household_occupied=True,
+        occupancy_semantics="household_presence_boolean",
+        person_activity={"p1": "work_away"})
+    assert _person_segment_presence(hb_bool, "p1") is False
+    # unknown-coded activity falls back to the household signal
+    hb_unk = HouseholdBehavior(
+        household_id="h1", household_occupied=True,
+        occupancy_semantics="household_presence_boolean",
+        person_activity={"p1": "unknown"})
+    assert _person_segment_presence(hb_unk, "p1") is True
+
+
+# ------------------------------------------------- equipment-mode coverage
+_WCC = {"t_supply_ref_C": 45.0, "t_out_ref_C": 0.0, "slope": 1.0,
+        "t_supply_min_C": 25.0, "t_supply_max_C": 60.0}
+_EMITTER = {"ua_emitter_W_K": 200.0, "max_flow_kg_s": 0.02,
+            "fixed_opening": 1.0}
+_TERMINAL = {"proportional_band_K": 2.0, "half_band_K": 0.5}
+
+
+@pytest.mark.parametrize("mode", [
+    "ideal_room_tracking", "wcc_fixed_terminal",
+    "wcc_proportional_terminal", "wcc_hysteresis_terminal",
+])
+def test_equipment_modes_same_policy(tmp_path, mode):
+    """D-spec stage-1: scripted policy + all four control modes through the
+    same resolver/backend path; semantics differ, plumbing doesn't."""
+    sc = _scenario_dict()
+    sc["equipment_mode"] = mode
+    sc["horizon_s"] = 5400  # 18 ticks
+    wiring = _wiring("scripted_feedback")
+    if mode != "ideal_room_tracking":
+        wiring["household_overrides"] = {"h001": {
+            "equipment_mode": mode, "emitter": _EMITTER,
+            "terminal": _TERMINAL}}
+        wiring["buildings"] = {"b001": {
+            "building_id": "b001", "wcc": _WCC}}
+    status = _run(tmp_path, wiring, name="r", scenario_dict=sc)
+    assert status["status"] == "completed"
+    steps = _trace(tmp_path / "r", "step_results")
+    assert len(steps) == 18
+    t_end = steps[-1]["next_state"]["households"]["h001"]
+    vcs = _trace(tmp_path / "r", "validated_controls")
+    rejected = [o for vc in vcs for o in vc["outcomes"]
+                if o["status"] != "accepted"]
+    heat_kwh = sum(s["households"][0]["thermal_delivered_kWh"]
+                   for s in steps)
+    if mode == "wcc_fixed_terminal":
+        # no local setpoint capability: the room warms only via the fixed
+        # terminal + WCC supply; a resident request must not move the target
+        assert rejected, "fixed-terminal mode must not expose setpoint"
+        assert t_end["room_target_C"] in (None, 18.4)
+        assert t_end["T_air_C"] > 18.4, "WCC supply must still heat the room"
+    elif mode == "ideal_room_tracking":
+        assert t_end["T_air_C"] > 18.4
+    else:
+        # terminal modes: room starts AT target so the valve is initially
+        # closed and the room drifts cold; the resident's raised target
+        # re-opens the terminal. Assert the request took effect physically,
+        # not instant comfort.
+        assert t_end["room_target_C"] > 18.4, (
+            f"{mode}: resident request must move the terminal target")
+        assert heat_kwh > 0.0, f"{mode}: WCC supply must deliver heat"

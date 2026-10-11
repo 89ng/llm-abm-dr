@@ -25,6 +25,7 @@ from ..contracts import (
     CONTRACT_VERSION,
     Decision,
     DecisionBatch,
+    DecisionStatus,
     HouseholdControl,
     ObservationBatch,
     OutcomeStatus,
@@ -56,8 +57,29 @@ _SETPOINT_MAX_C = 30.0
 class ActionResolverSkeleton:
     """Deterministic resolver; satisfies contracts.ActionResolver protocol."""
 
+    # dedup memory bound: keep the newest ids only (FIFO eviction)
+    _SEEN_MAX = 8192
+
     def __init__(self) -> None:
         self._seen_request_ids: set[str] = set()
+        self._seen_order: list[str] = []  # insertion order for FIFO eviction
+
+    def snapshot(self) -> dict:
+        """Checkpointable dedup state (spec: the action dedup table is part
+        of the atomic checkpoint). Sorted for deterministic serialization."""
+        return {"seen_request_ids": sorted(self._seen_request_ids)}
+
+    def restore(self, state: dict) -> None:
+        self._seen_request_ids = set(state.get("seen_request_ids") or [])
+        self._seen_order = sorted(self._seen_request_ids)
+
+    def _mark_seen(self, request_id: str) -> None:
+        self._seen_request_ids.add(request_id)
+        self._seen_order.append(request_id)
+        if len(self._seen_order) > self._SEEN_MAX:
+            evict = self._seen_order[: len(self._seen_order) - self._SEEN_MAX]
+            self._seen_order = self._seen_order[len(evict):]
+            self._seen_request_ids.difference_update(evict)
 
     def resolve(
         self,
@@ -69,10 +91,28 @@ class ActionResolverSkeleton:
         obs_by_person = {p.person_id: p for p in snapshot.persons}
         outcomes: list[ActionOutcome] = []
 
-        # 1) reject decisions for already-committed ticks
+        # 0) snapshot/version validation (spec step 4): a decision batch that
+        # does not match the frozen snapshot is never applied. The envelope
+        # schema_version is enforced by pydantic at construction; run/tick/
+        # snapshot alignment is checked here.
+        if (decisions.snapshot_id != snapshot.snapshot_id
+                or decisions.tick_id != snapshot.tick_id
+                or decisions.run_id != snapshot.run_id):
+            for d in decisions.decisions:
+                outcomes.append(self._outcome(
+                    d, OutcomeStatus.REJECTED, "snapshot_mismatch"))
+            return self._controls(decisions, snapshot, outcomes, [], [])
+
+        # 1) decision status, staleness, dedup
         valid: list[Decision] = []
         for d in decisions.decisions:
-            if d.effective_from_s is not None and d.effective_from_s < snapshot.elapsed_s:
+            if d.decision_status is not None and \
+                    d.decision_status != DecisionStatus.READY:
+                # DEFERRED/etc is never applied and does not consume the id,
+                # so a later retry can still succeed.
+                outcomes.append(self._outcome(
+                    d, OutcomeStatus.REJECTED, "decision_not_ready"))
+            elif d.effective_from_s is not None and d.effective_from_s < snapshot.elapsed_s:
                 outcomes.append(self._outcome(d, OutcomeStatus.REJECTED, "stale_tick"))
             elif d.request_id in self._seen_request_ids:
                 outcomes.append(self._outcome(d, OutcomeStatus.DUPLICATE, "duplicate_request_id"))
@@ -126,7 +166,7 @@ class ActionResolverSkeleton:
                 if d.action_type == ActionType.REQUEST_LOCAL_SETPOINT else None,
             )
             outcomes.append(outcome)
-            self._seen_request_ids.add(d.request_id)
+            self._mark_seen(d.request_id)
 
             hc = household_controls.setdefault(
                 d.household_id, HouseholdControl(household_id=d.household_id))
@@ -141,14 +181,27 @@ class ActionResolverSkeleton:
                 bc.wcc_offset_K = d.requested_value
                 bc.source_request_ids.append(d.request_id)
 
+        return self._controls(
+            decisions, snapshot, outcomes,
+            list(household_controls.values()),
+            list(building_controls.values()))
+
+    def _controls(
+        self,
+        decisions: DecisionBatch,
+        snapshot: ObservationBatch,
+        outcomes: list[ActionOutcome],
+        household_controls: list[HouseholdControl],
+        building_controls: list[BuildingControl],
+    ) -> tuple[ValidatedControls, list[ActionOutcome]]:
         controls = ValidatedControls(
             schema_version=CONTRACT_VERSION,
             run_id=decisions.run_id,
-            tick_id=decisions.tick_id,
+            tick_id=snapshot.tick_id,
             elapsed_s=snapshot.elapsed_s,
-            snapshot_id=decisions.snapshot_id,
-            household_controls=list(household_controls.values()),
-            building_controls=list(building_controls.values()),
+            snapshot_id=snapshot.snapshot_id,
+            household_controls=household_controls,
+            building_controls=building_controls,
             outcomes=outcomes,
         )
         return controls, outcomes
