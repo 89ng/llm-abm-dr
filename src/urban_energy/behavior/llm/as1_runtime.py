@@ -89,6 +89,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import random
 import threading
 from collections import deque
 from dataclasses import dataclass, field
@@ -115,6 +116,7 @@ from ...contracts import (
     SourceKind,
 )
 from ..adapters.activity_map import PRESENCE, ActivityMapper
+from ..survey_feedback.rng import derive_seed
 from .as1_bridge import (
     observation_to_status_fields,
     pending_request_to_decision,
@@ -133,6 +135,7 @@ from .policy import (
 POLICY_VERSION = "as1-comfort-v0.1"
 
 # Vendor imports — installed editable from vendor/agentsociety_v1.
+import agentsociety._agent_rng as _agent_rng
 from agentsociety.agent import AgentToolbox
 from agentsociety.agent.distribution import ChoiceDistribution
 from agentsociety.environment import Environment, EnvironmentConfig
@@ -853,6 +856,18 @@ class AS1ResidentPolicy:
         self._building_of: dict[str, str | None] = {}
         # R2-03: coordinator-visible failure records (see class docstring)
         self.coordinator_failures: list[dict[str, Any]] = []
+        # R3-01: declared-seed-bound per-agent RNG streams. Derived in
+        # reset() from (base_seed, replicate_id, person_id, "activity")
+        # via the shared derive_seed helper (same one M4's survey policy
+        # uses); every agent.run() executes inside that agent's ContextVar
+        # stream so ambient random.seed / interleaving / resume order can
+        # never change a resident's activity draws.
+        self._replicate_id = "r000"
+        self._base_seed = 0
+        self._agent_rngs: dict[str, _agent_rng.AgentRng] = {}
+        # populated by restore(): pids whose snapshot lacked rng state
+        # (they keep fresh derived streams — flagged, never silent)
+        self._rng_restore_notes: list[str] = []
 
     # -- construction ------------------------------------------------------
 
@@ -914,6 +929,18 @@ class AS1ResidentPolicy:
                     + "; ".join(detail)
                     + " (on_missing='error')"
                 )
+        # R3-01: consume the declared seed_spec — same tolerant parsing
+        # as the survey_feedback policy (SeedSpec | dict | attrs object).
+        if isinstance(seed_spec, dict):
+            replicate_id = seed_spec.get("replicate_id", "r000")
+            base_seed = int(seed_spec.get("base_seed", 0) or 0)
+        else:
+            replicate_id = getattr(seed_spec, "replicate_id", "r000")
+            base_seed = int(getattr(seed_spec, "base_seed", 0) or 0)
+        self._replicate_id = str(replicate_id)
+        self._base_seed = base_seed
+        self._agent_rngs = {}
+        self._rng_restore_notes = []
         self._persons = {}
         self._agents = {}
         self._pre_forward_activity = {}
@@ -935,9 +962,51 @@ class AS1ResidentPolicy:
         self.coordinator_failures = []
         self._calendar_synced = False
         for pid in sorted(ids):
+            self._agent_rngs[pid] = self._new_agent_rng(pid)
             self._loop.run(self._build_agent(pid))
 
+    def _new_agent_rng(self, person_id: str) -> _agent_rng.AgentRng:
+        """Per-agent "activity" stream pair derived from the declared seed.
+
+        Seeds come from the SHARED ``derive_seed`` helper (the same
+        SHA-256 (base_seed, replicate_id, entity, purpose[, extra])
+        derivation M4's survey_feedback policy uses) — never from ambient
+        state, call order, or wall clock. ``random.Random`` takes the
+        full 64-bit derived seed; ``numpy.random.RandomState`` is masked
+        to its 32-bit seed domain.
+        """
+        seed_py = derive_seed(
+            self._base_seed, self._replicate_id, person_id,
+            "activity", "stdlib-random",
+        )
+        seed_np = (
+            derive_seed(
+                self._base_seed, self._replicate_id, person_id,
+                "activity", "numpy-randomstate",
+            )
+            & 0xFFFFFFFF
+        )
+        return _agent_rng.AgentRng(
+            py=random.Random(seed_py),
+            np_random=np.random.RandomState(seed_np),
+        )
+
+    def _rng_for(self, person_id: str) -> _agent_rng.AgentRng:
+        """Agent's RNG bundle; lazily derived if somehow missing."""
+        rng = self._agent_rngs.get(person_id)
+        if rng is None:
+            rng = self._new_agent_rng(person_id)
+            self._agent_rngs[person_id] = rng
+        return rng
+
     async def _build_agent(self, person_id: str) -> None:
+        # The build path itself draws (distribution sampling + the
+        # work_skill choice in memory_config_societyagent) — bind it to
+        # the same per-agent stream so construction is order-free too.
+        with _agent_rng.use_agent_rng(self._rng_for(person_id)):
+            await self._build_agent_inner(person_id)
+
+    async def _build_agent_inner(self, person_id: str) -> None:
         rec = self._persona_records.get(person_id, {})
         idx = len(self._agents) + 1
         home_aoi = self.config.home_aoi_base + idx
@@ -1336,12 +1405,17 @@ class AS1ResidentPolicy:
                     offer_id=offer_id,
                 )
 
-        # every agent's real forward, EVERY sim tick — the due flags only
-        # gate the comfort dialog inside comfort_dr_checkpoint
+        # every agent's real forward, EVERY sim tick — the due flags
+        # only gate the comfort dialog inside comfort_dr_checkpoint.
+        # Each forward runs inside that agent's own RNG context (R3-01):
+        # the vendor activity path draws consumed_time/dispatch values
+        # from the ContextVar stream, so ambient random.seed() or another
+        # resident's draw order can never leak into this resident's plan.
         for pid, agent in self._agents.items():
             self.llm.current_agent = pid
             try:
-                await agent.run()
+                with _agent_rng.use_agent_rng(self._rng_for(pid)):
+                    await agent.run()
             except Exception as e:  # noqa: BLE001 - visible, not fatal
                 self._record_coordinator_failure(
                     pid, f"as1_forward_error:{type(e).__name__}", None
@@ -1800,9 +1874,14 @@ class AS1ResidentPolicy:
         for pid, agent in self._agents.items():
             nb = agent.needs_block
             stream = agent.memory.stream
+            rng = self._agent_rngs.get(pid)
             agents[pid] = {
                 "agent_id": agent.id,
                 "step_count": agent.step_count,
+                # R3-01: full state of this agent's activity RNG streams —
+                # restore() resumes the same draws the uninterrupted run
+                # would have produced. JSON-able via AgentRng.get_state.
+                "rng": rng.get_state() if rng is not None else None,
                 "status": _jsonable(dict(agent.memory.status._data)),
                 "needs_block": {
                     "initialized": nb.initialized,
@@ -1860,6 +1939,12 @@ class AS1ResidentPolicy:
                 "start_tick": self.environment._environment_config.start_tick,
             },
             "calendar_synced": self._calendar_synced,
+            # the declared seed basis the activity streams were derived
+            # from (observability; reset() remains the source of truth)
+            "seed_spec": {
+                "replicate_id": self._replicate_id,
+                "base_seed": self._base_seed,
+            },
         }
 
     def restore(self, state: dict) -> None:
@@ -1903,10 +1988,30 @@ class AS1ResidentPolicy:
             self.environment.set_tick(int(env["tick"]))
         self._calendar_synced = bool(state.get("calendar_synced", True))
 
+        self._rng_restore_notes = []
         for pid, raw in (state.get("agents") or {}).items():
             agent = self._agents.get(pid)
             if agent is None:
                 continue
+            # R3-01: restore the agent's activity RNG streams. Snapshots
+            # written before this change carry no "rng" key — keep the
+            # fresh derived stream from reset() and flag it (never
+            # silently diverge).
+            rng_raw = raw.get("rng")
+            if rng_raw is None:
+                self._rng_restore_notes.append(
+                    f"{pid}: snapshot carries no rng state; "
+                    "fresh derived activity stream kept"
+                )
+            else:
+                try:
+                    self._rng_for(pid).set_state(rng_raw)
+                except Exception as e:  # noqa: BLE001 - flag, keep fresh
+                    self._rng_restore_notes.append(
+                        f"{pid}: rng state failed to apply "
+                        f"({type(e).__name__}: {e}); fresh derived "
+                        "activity stream kept"
+                    )
             status_data = raw.get("status") or {}
             agent.memory.status._data.clear()
             agent.memory.status._data.update(
@@ -1951,6 +2056,15 @@ class AS1ResidentPolicy:
             if stream.get("counter") is not None:
                 agent.memory.stream._memory_id_counter = int(
                     stream["counter"]
+                )
+        # agents with no snapshot entry at all keep their fresh derived
+        # streams — flagged the same way (empty/new agents case)
+        restored_pids = set(state.get("agents") or {})
+        for pid in self._agents:
+            if pid not in restored_pids:
+                self._rng_restore_notes.append(
+                    f"{pid}: no agent entry in snapshot; fresh derived "
+                    "activity stream kept"
                 )
 
     # -- lifecycle ------------------------------------------------------------
