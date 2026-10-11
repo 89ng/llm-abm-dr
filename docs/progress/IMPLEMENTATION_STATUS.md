@@ -12,10 +12,13 @@ ready_for_codex_review / codex_approved / blocked。
 | M2 热物理 | 子智能体 782800a3 | ready_for_codex_review | 0.1 | merged main 3ad5312 (含 D12/D13 冷热分通道) | 113 tests | GPU 未执行 | cooling_target_C 暂走 extra 通道，v0.2 契约化待定 |
 | M3 数据回放 | 子智能体 05a241a5 | ready_for_codex_review | 0.1 | merged main 97cb0ce | 69 tests | 无 | — |
 | M4 问卷策略 | 子智能体 d92bdf63 | ready_for_codex_review | 0.1 | merged main db4b59a (含 D11–D13 共享画像分层) | 82 tests | 无 | 共享画像可上移共享层（D11，待定） |
-| M5 集成 | 协调者 | in_progress | 0.1 | main e6a5309 | 全量 369 passed | 验证报告待收 | WCC 模式接线、archived_trace 闭环、replay/benchmark CLI |
+| M5 集成 | 协调者 | in_progress | 0.1 | main c4b9de2 | 全量 378 passed | — | replay/benchmark CLI；四设备模式测试已加；archived 闭环已跑通 |
 | 数据审计 | 只读子智能体 898c4729 | completed | — | docs/progress/DATA_AUDIT.md | — | — | 已供 M3/M4 引用 |
-| 验证·接口/异步 | 只读子智能体 cea37b5b | in_progress | — | worktree llm_abm-v1 | — | — | 报告后并入决策 |
-| 验证·物理/舒适 | 只读子智能体 174c5368 | in_progress | — | worktree llm_abm-v2 | — | — | 报告后并入决策 |
+| 验证·接口/异步 | 只读子智能体 cea37b5b | completed | — | 报告已收（12 项确认缺陷） | — | — | 协调者侧已修（D16），M1/M3/M4 项已分派 |
+| 验证·物理/舒适 | 只读子智能体 174c5368 | completed | — | 报告已收（3 确认缺陷） | — | — | 已修 presence/词表 + JAX latch（D17，M2 a8bb7cc） |
+| M1 验证跟进 | 子智能体 27bd85fa | in_progress | — | llm_abm-m1 | — | — | deadline 覆盖 permit、失败不耗 one-shot/cooldown、client 所有权、EMPTY 端点 |
+| M3 验证跟进 | 子智能体 38b8f352 | in_progress | — | llm_abm-m3 | — | — | 游标 restore、gap/stall 语义 |
+| M4 验证跟进 | 子智能体 d9be21da | in_progress | — | llm_abm-m4 | — | — | 两策略 snapshot 字段级覆盖审计 |
 
 ## 目录所有权（防冲突）
 
