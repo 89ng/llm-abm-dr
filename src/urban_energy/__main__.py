@@ -46,14 +46,21 @@ def main(argv: list[str] | None = None) -> int:
         return run_preflight(args.config, report_path=args.report)
 
     if args.command == "run":
-        if args.mode in ("offline", "offline-mock"):
+        if args.mode == "offline-mock":
             from .simulation.mock_loop import run_mock
             return run_mock(args.config)
+        if args.mode == "offline":
+            from .simulation.cli import run_offline
+            return run_offline(args.config)
         print("live-smoke requires a configured open-weights endpoint and budget; "
               "not implemented at M0", file=sys.stderr)
         return 2
 
-    if args.command in ("replay", "resume", "benchmark"):
+    if args.command == "resume":
+        from .simulation.cli import resume_offline
+        return resume_offline(args.run_dir)
+
+    if args.command in ("replay", "benchmark"):
         print(f"'{args.command}' is implemented by M3/M5 workstreams; "
               "not available yet", file=sys.stderr)
         return 2

@@ -1,0 +1,70 @@
+# M5 stage-1 closed-loop demo: archived-style constant behavior +
+# survey_feedback_v0 policy + real M2 thermal backend (ideal_room_tracking).
+# Fully fictional parameters — no calibrated Lausanne claims.
+
+scenario:
+  schema_version: "0.1"
+  run_id: cl-survey-cold-room
+  mode: offline
+  calendar_start: "2025-01-31T08:00:00+01:00"
+  calendar_timezone: Europe/Zurich
+  id_namespace: synthetic_fixture_v1
+  horizon_s: 21600          # 6 h: enough time for discomfort-driven action
+  decision_check_s: 300
+  physics_substep_s: 60
+  thermal_model: rc_1r1c
+  equipment_mode: ideal_room_tracking
+  behavior_source: synthetic_fixture
+  resident_policy: survey_feedback_v0
+  seed_spec:
+    replicate_id: r000
+    base_seed: 41
+    channels: [traits, dr_event, comfort_hazard, adjustment]
+  permissions:
+    p001: [request_local_setpoint, accept_dr, decline_dr, withdraw_dr]
+  households:
+    - household_id: h001
+      building_id: b001
+      building_group_verified: true
+      C_J_K: 10000000.0
+      UA_W_K: 100.0
+      initial_temperature_C: 18.4
+      initial_target_C: 18.4          # room starts cold and stays cold
+      heating_capacity_W: 3500.0
+      heating_source: heat_pump
+      cop_model: constant_fixture
+      cop: 3.5
+      cooling_enabled: false
+      parameter_source: entirely_synthetic
+  persons:
+    - person_id: p001
+      household_id: h001
+      T_pref_C: 20.0
+      comfort_low_C: 19.0
+      comfort_high_C: 22.0
+      trait_source: synthetic_fixture
+  weather:
+    outdoor_temperature_C: 0.0
+    solar_gain_W: 30.0
+    source: synthetic_constant
+  note: M5 stage-1 wiring demo. Does not encode calibrated Lausanne parameters.
+
+closed_loop:
+  policy:
+    kind: survey_feedback_v0
+    params:
+      # aggressive-enough hazard so the demo produces a request deterministically
+      lambda0_default_per_h: 0.8
+      g_k_cold_per_K: 0.6
+      g_k_discomfort_per_h: 0.3
+      reaction_delay_s: 0
+      cooldown_s: 600
+      max_single_adjust_K: 1.0
+  source:
+    kind: synthetic_constant
+    occupants_present: 1
+    activity_code: at_home_leisure
+    non_hvac_electric_power_W: 150.0
+  checkpoint_every_ticks: 1
+
+outputs_dir: "@root/outputs"

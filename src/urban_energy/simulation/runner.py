@@ -1,0 +1,478 @@
+"""M5 stage-1 closed-loop runner: real components over the contract order.
+
+Order per tick (contract v0.1):
+
+1. materialize behavior frame (frozen snapshot input);
+2. materialize observations (physics + comfort + permissions + DR/events);
+3. cheap ``policy.advance`` -> DecisionSchedule;
+4. ``policy.decide`` for due persons;
+5. deterministic resolve (ActionResolverSkeleton);
+6. physics step over the committed interval (M2 ThermalBackend);
+7. comfort accumulation over *completed* segments only (M2 evaluator);
+8. feedback -> policy.ingest_feedback; atomic checkpoint.
+
+Components are wired so that the resolver and backend are the same ones the
+LLM path will use: swapping the ResidentPolicy does not change physics,
+resolution, or the contract cadence.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+from pathlib import Path
+from typing import Any
+
+from ..contracts import (
+    CONTRACT_VERSION,
+    ActionOutcome,
+    ActionType,
+    AppliedControl,
+    ComfortReference,
+    ComfortState,
+    DRSpec,
+    DecisionBatch,
+    FeedbackBatch,
+    FeedbackPerson,
+    ObservationBatch,
+    PersonObservation,
+    ScenarioConfig,
+    SimEvent,
+    StepResult,
+)
+from ..comfort.evaluator import ComfortEvaluator, ComfortSegment, PersonComfortProfile
+from ..parameters.thermal import params_from_scenario
+from ..thermal.backend import ThermalBackend, initial_state_from_scenario
+from .action_resolver import ActionResolverSkeleton
+from .sources import make_behavior_source
+
+
+def _write_checkpoint(run_dir: Path, ckpt: dict) -> Path:
+    """tmp file + atomic rename so a checkpoint is either complete or absent."""
+    tmp = run_dir / "checkpoint.json.tmp"
+    final = run_dir / "checkpoint.json"
+    tmp.write_text(json.dumps(ckpt, indent=2, sort_keys=True),
+                   encoding="utf-8")
+    os.replace(tmp, final)
+    return final
+
+log = logging.getLogger("urban_energy.simulation.runner")
+
+# activities meaning "not at home" for count-semantics person presence
+_AWAY_ACTIVITIES = {"away", "out", "work", "school", "travel", "not_home"}
+
+
+# ------------------------------------------------------------------ policies
+
+
+def make_policy(spec: Any, scenario: ScenarioConfig) -> Any:
+    """Build a ResidentPolicy from the wiring ``policy`` spec."""
+    if spec is None or spec == "survey_feedback_v0" or (
+        isinstance(spec, dict) and spec.get("kind") == "survey_feedback_v0"
+    ):
+        from ..behavior.survey_feedback.policy import SurveyFeedbackPolicy
+
+        params = spec.get("params") if isinstance(spec, dict) else None
+        return SurveyFeedbackPolicy(params)
+    kind = spec.get("kind") if isinstance(spec, dict) else spec
+    if kind == "scripted_feedback":
+        from ..replay.scripted_policy import ScriptedFeedbackPolicy
+
+        params = (spec or {}).get("params") if isinstance(spec, dict) else None
+        return ScriptedFeedbackPolicy(params)
+    raise ValueError(
+        f"unknown resident policy {kind!r}; "
+        "supported: survey_feedback_v0, scripted_feedback"
+    )
+
+
+def policy_profiles(wiring: dict, scenario: ScenarioConfig) -> list[dict]:
+    """Profile records for policy.reset().
+
+    Explicit ``profiles:`` in the wiring win; otherwise derive
+    ``resident_traits`` records from scenario persons (T_pref and comfort
+    bands taken from the scenario; missing values left for params defaults).
+    """
+    if wiring.get("profiles"):
+        return list(wiring["profiles"])
+    profs: list[dict] = []
+    for p in scenario.persons:
+        hh = next(h for h in scenario.households
+                  if h.household_id == p.household_id)
+        low = p.comfort_low_C if p.comfort_low_C is not None else 19.0
+        high = p.comfort_high_C if p.comfort_high_C is not None else 24.0
+        profs.append({
+            "kind": "resident_traits",
+            "person_id": p.person_id,
+            "household_id": p.household_id,
+            "building_id": hh.building_id,
+            "T_pref_C": p.T_pref_C if p.T_pref_C is not None else (low + high) / 2.0,
+            "comfort_low_C": low,
+            "comfort_high_C": high,
+            "comfort_source": "scenario_person",
+            "trait_source": {"comfort": "scenario.person"},
+        })
+    return profs
+
+
+# ------------------------------------------------------------------ run spec
+
+
+def _active_dr(wiring: dict, elapsed_s: int) -> dict[str, DRSpec]:
+    """DR specs whose [start_s, end_s) window contains this tick."""
+    persons = wiring.get("_person_ids", [])
+    out: dict[str, DRSpec] = {}
+    for d in wiring.get("dr_events", []):
+        spec = DRSpec.model_validate(d)
+        start = spec.start_s or 0
+        end = spec.end_s if spec.end_s is not None else 2**63 - 1
+        if not (start <= elapsed_s < end):
+            continue
+        pid = d.get("person_id")
+        targets = [pid] if pid else persons
+        for t in targets:
+            if t is not None:
+                out[t] = spec
+    return out
+
+
+def _due_events(wiring: dict, elapsed_s: int, dt_s: int) -> list[SimEvent]:
+    return [
+        SimEvent.model_validate(e) for e in wiring.get("events", [])
+        if elapsed_s <= int(e.get("effective_sim_s", -1)) < elapsed_s + dt_s
+    ]
+
+
+# ------------------------------------------------------------------ runner
+
+
+async def run_closed_loop(
+    *,
+    scenario: ScenarioConfig,
+    wiring: dict[str, Any],
+    run_dir: Path,
+    config_dir: Path,
+    repo_root: Path,
+    resume_state: dict[str, Any] | None = None,
+    max_ticks: int | None = None,
+) -> dict[str, Any]:
+    """Execute the closed loop over ``scenario.horizon_s`` and write artifacts.
+
+    Returns the ``status.json`` payload. All trace JSONL files, the manifest
+    and the checkpoint live under ``run_dir`` (``outputs/<run_id>``).
+    """
+    run_dir.mkdir(parents=True, exist_ok=True)
+    trace_dir = run_dir / "trace"
+    trace_dir.mkdir(exist_ok=True)
+    append = resume_state is not None
+    streams: dict[str, Any] = {}
+
+    def emit(name: str, obj: Any) -> None:
+        fh = streams.get(name)
+        if fh is None:
+            fh = open(trace_dir / f"{name}.jsonl",
+                      "a" if append else "w", encoding="utf-8")
+            streams[name] = fh
+        payload = obj.model_dump(mode="json") if hasattr(obj, "model_dump") else obj
+        fh.write(json.dumps(payload, sort_keys=True) + "\n")
+        fh.flush()
+
+    dt = scenario.decision_check_s
+    horizon = scenario.horizon_s
+    run_id = scenario.run_id
+
+    # --- components --------------------------------------------------------
+    overrides = wiring.get("household_overrides")
+    buildings = wiring.get("buildings")
+    if buildings:
+        from ..parameters.thermal.models import BuildingThermalParams
+        buildings = {
+            bid: BuildingThermalParams.model_validate(b)
+            for bid, b in buildings.items()
+        }
+    params = params_from_scenario(
+        scenario, household_overrides=overrides, buildings=buildings)
+
+    backend = ThermalBackend()
+    backend.reset(params, initial_state_from_scenario(scenario))
+
+    comfort_profiles = [
+        PersonComfortProfile(
+            person_id=p.person_id,
+            household_id=p.household_id,
+            low_C=(p.comfort_low_C if p.comfort_low_C is not None else 19.0),
+            high_C=(p.comfort_high_C if p.comfort_high_C is not None else 24.0),
+            source="scenario.person",
+        )
+        for p in scenario.persons
+    ]
+    comfort = ComfortEvaluator()
+    comfort.reset(comfort_profiles)
+
+    resolver = ActionResolverSkeleton()
+    source = make_behavior_source(
+        wiring.get("source"), scenario, config_dir, repo_root)
+    source.reset(scenario)
+
+    policy = make_policy(wiring.get("policy", "survey_feedback_v0"), scenario)
+    seed_spec = wiring.get("seed_spec") or {
+        "replicate_id": wiring.get("replicate_id", "r000"),
+        "base_seed": scenario.seed_spec.base_seed,
+    }
+    policy.reset(policy_profiles(wiring, scenario), seed_spec)
+
+    caps = params.capabilities()
+    person_caps: dict[str, list[ActionType]] = {}
+    for p in scenario.persons:
+        raw = caps.household_actions.get(p.household_id, [])
+        person_caps[p.person_id] = [a for a in raw]
+    wiring = dict(wiring)
+    wiring["_person_ids"] = [p.person_id for p in scenario.persons]
+
+    hh_of = {h.household_id: h for h in scenario.households}
+
+    if scenario.weather.epw_path:
+        raise NotImplementedError(
+            "EPW weather is wired via the M3 adapter; stage-1 runner accepts "
+            "constant scenario.weather only")
+    from ..thermal.backend import WeatherSlice
+    weather_slice = WeatherSlice(
+        outdoor_temperature_C=scenario.weather.outdoor_temperature_C or 0.0,
+        solar_gain_W=scenario.weather.solar_gain_W or 0.0,
+        provenance=scenario.weather.source)
+
+    # --- resume ------------------------------------------------------------
+    comfort_map: dict[str, ComfortState] = {
+        p.person_id: ComfortState() for p in scenario.persons
+    }
+    last_outcomes: dict[str, ActionOutcome] = {}
+    start_tick = 0
+    if resume_state:
+        backend.restore(resume_state["thermal_backend"])
+        if resume_state.get("comfort_map"):
+            comfort_map = {
+                pid: ComfortState.model_validate(cs)
+                for pid, cs in resume_state["comfort_map"].items()
+            }
+        comfort.restore(resume_state.get("comfort_evaluator", {}))
+        policy.restore(resume_state["resident_policy"])
+        source.restore(resume_state.get("behavior_source", {}))
+        last_outcomes = {
+            pid: ActionOutcome.model_validate(o)
+            for pid, o in resume_state.get("last_outcomes", {}).items()
+        }
+        start_tick = int(resume_state["tick"]) + 1
+        log.info("resumed at tick %d (elapsed_s=%d)", start_tick, start_tick * dt)
+
+    step_count = 0
+    first_failure: str | None = None
+    prev_snapshot: str | None = None
+    tick = start_tick
+    while tick * dt < horizon:
+        t = tick * dt
+        snapshot_id = f"{run_id}:{tick}"
+
+        # 1. behavior frame (frozen input for this interval)
+        frame = await source.frame(t, dt)
+        emit("behavior_frames", frame)
+        beh = {h.household_id: h for h in frame.households}
+        bstate = backend.state
+
+        # 2. observations (frozen: physics/comfort/permissions/DR/events)
+        dr_now = _active_dr(wiring, t)
+        persons_obs: list[PersonObservation] = []
+        for p in scenario.persons:
+            hid = p.household_id
+            b = beh.get(hid)
+            st = bstate.households[hid]
+            perms = list(scenario.permissions.get(p.person_id, []))
+            persons_obs.append(PersonObservation(
+                person_id=p.person_id, household_id=hid,
+                building_id=hh_of[hid].building_id,
+                current_activity=(
+                    (b.person_activity or {}).get(p.person_id)
+                    if b else None) or (b.activity_code if b else None),
+                presence=(b.household_occupied
+                          if b and b.household_occupied is not None
+                          else ((b.occupants_present or 0) > 0 if b else None)),
+                indoor_temperature_C=st.t_air_C,
+                comfort_reference=ComfortReference(
+                    low_C=(p.comfort_low_C if p.comfort_low_C is not None
+                           else 19.0),
+                    high_C=(p.comfort_high_C if p.comfort_high_C is not None
+                            else 24.0),
+                    source="scenario.person"),
+                comfort_state=comfort_map.get(p.person_id, ComfortState()),
+                requested_setpoint_C=st.room_target_C,
+                current_applied_control=AppliedControl(
+                    room_target_C=st.room_target_C,
+                    terminal_opening=st.manual_opening,
+                    wcc_offset_K=None),
+                previous_action_outcome=last_outcomes.get(p.person_id),
+                control_capabilities=list(person_caps.get(p.person_id, [])),
+                control_permissions=perms,
+                dr_event=dr_now.get(p.person_id),
+            ))
+        obs = ObservationBatch(
+            schema_version=CONTRACT_VERSION, run_id=run_id,
+            tick_id=tick, elapsed_s=t, snapshot_id=snapshot_id,
+            previous_snapshot_id=prev_snapshot,
+            observation_delta_s=0 if tick == 0 else dt,
+            calendar_time=scenario.calendar_start,
+            events=_due_events(wiring, t, dt),
+            persons=persons_obs)
+        emit("observations", obs)
+
+        # 3-4. schedule then decide (due persons only, filtered by policy)
+        schedule = policy.advance(obs)
+        decisions: DecisionBatch = await policy.decide(obs)
+        emit("decision_batches", decisions)
+        if decisions.decisions:
+            for d in decisions.decisions:
+                emit("actions", d)
+
+        # 5. deterministic resolve
+        controls, outcomes = resolver.resolve(decisions, obs, caps, [])
+        emit("validated_controls", controls)
+
+        # 6. physics over the committed interval
+        result: StepResult = backend.step(
+            bstate, dt, weather_slice, frame, controls)
+        emit("step_results", result)
+
+        # 7. comfort over completed segments only
+        nxt = result.next_state.households
+        segments: list[ComfortSegment] = []
+        for h in scenario.households:
+            hid = h.household_id
+            hb = beh.get(hid)
+            ppl: dict[str, bool] = {}
+            if hb is not None:
+                for p in scenario.persons:
+                    if p.household_id != hid:
+                        continue
+                    act = (hb.person_activity or {}).get(p.person_id)
+                    if hb.occupancy_semantics.value == "count":
+                        if hb.occupants_present is None:
+                            continue  # unknown: evaluator default applies
+                        ppl[p.person_id] = (
+                            hb.occupants_present > 0
+                            and act not in _AWAY_ACTIVITIES
+                            and act is not None) or (
+                            hb.occupants_present > 0 and act is None)
+                    elif hb.household_occupied is None:
+                        continue
+                    else:
+                        ppl[p.person_id] = bool(hb.household_occupied)
+            segments.append(ComfortSegment(
+                household_id=hid, dt_s=dt,
+                t_start_C=bstate.households[hid].t_air_C,
+                t_end_C=nxt[hid].T_air_C,
+                persons_present=ppl,
+                household_occupied=(
+                    hb.household_occupied if hb is not None else None),
+            ))
+        comfort_map = comfort.advance(comfort_map, segments)
+
+        # 8. feedback after the committed interval
+        dr_after = _active_dr(wiring, t + dt)
+        fb = FeedbackBatch(
+            schema_version=CONTRACT_VERSION, run_id=run_id,
+            tick_id=tick + 1, elapsed_s=t + dt,
+            snapshot_id=f"{run_id}:{tick + 1}",
+            action_outcomes=outcomes,
+            persons=[FeedbackPerson(
+                person_id=p.person_id, household_id=p.household_id,
+                indoor_temperature_C=nxt[p.household_id].T_air_C,
+                comfort_reference=ComfortReference(
+                    low_C=(p.comfort_low_C if p.comfort_low_C is not None
+                           else 19.0),
+                    high_C=(p.comfort_high_C if p.comfort_high_C is not None
+                            else 24.0),
+                    source="scenario.person"),
+                comfort_state=comfort_map.get(p.person_id),
+                current_applied_control=AppliedControl(
+                    room_target_C=nxt[p.household_id].room_target_C),
+                dr_event=dr_after.get(p.person_id),
+            ) for p in scenario.persons])
+        emit("feedback", fb)
+        policy.ingest_feedback(fb)
+        for o in outcomes:
+            if o.requested_action is not None:
+                last_outcomes[o.requested_action.person_id] = o
+
+        for hh in result.households:
+            if hh.hvac_final_energy_kWh.total_kWh() < 0:
+                first_failure = first_failure or (
+                    f"negative energy at tick {tick} {hh.household_id}")
+
+        # 9. atomic checkpoint of the completed interval
+        cp = {
+            "schema_version": CONTRACT_VERSION,
+            "run_id": run_id, "tick": tick, "elapsed_s": t + dt,
+            "completed_s": t + dt,
+            "policy_clock_s": t + dt,
+            "snapshot_id": f"{run_id}:{tick + 1}",
+            "thermal_backend": backend.snapshot(),
+            "comfort_evaluator": comfort.snapshot(),
+            "comfort_map": {pid: cs.model_dump(mode="json")
+                            for pid, cs in comfort_map.items()},
+            "resident_policy": policy.snapshot(),
+            "behavior_source": source.snapshot(),
+            "last_outcomes": {
+                pid: o.model_dump(mode="json")
+                for pid, o in last_outcomes.items()},
+        }
+        _write_checkpoint(run_dir, cp)
+        emit("checkpoints", {
+            "tick": tick + 1, "elapsed_s": t + dt, "path": "checkpoint.json",
+            "snapshot_id": cp["snapshot_id"],
+            "components": ["thermal_backend", "comfort_evaluator",
+                           "resident_policy", "behavior_source"],
+        })
+
+        prev_snapshot = snapshot_id
+        step_count += 1
+        tick += 1
+        if max_ticks is not None and step_count >= max_ticks:
+            log.info("stopping early at tick %d (max_ticks)", tick)
+            break
+        if tick % 48 == 0:
+            log.info("tick=%d elapsed_s=%d", tick, t + dt)
+
+    for fh in streams.values():
+        fh.close()
+
+    status = {
+        "run_id": run_id,
+        "status": ("completed" if tick * dt >= horizon else "partial")
+        if first_failure is None else "degraded",
+        "mode": "offline",
+        "steps": step_count,
+        "first_failure": first_failure,
+        "completed_s": tick * dt,
+        "policy": (wiring.get("policy") or "survey_feedback_v0")
+        if isinstance(wiring.get("policy"), str)
+        else wiring.get("policy", {}).get("kind", "survey_feedback_v0"),
+        "source": "synthetic_constant"
+        if wiring.get("source") in (None, "synthetic_constant")
+        else (wiring.get("source") or {}).get("kind"),
+        "artifacts": {
+            "trace_dir": str(trace_dir),
+            "checkpoint": str(run_dir / "checkpoint.json"),
+        },
+    }
+    (run_dir / "status.json").write_text(json.dumps(status, indent=2))
+    return status
+
+
+def load_wiring(path: Path) -> tuple[ScenarioConfig, dict[str, Any]]:
+    """Parse a run config: ``scenario:`` is the frozen contract config; the
+    remaining top-level ``closed_loop:`` key is M5 wiring (policy, source,
+    DR/events, overrides) which is intentionally outside contract v0.1."""
+    import yaml
+
+    raw = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    scenario = ScenarioConfig.model_validate(raw.get("scenario", raw))
+    wiring = dict(raw.get("closed_loop") or {})
+    return scenario, wiring
