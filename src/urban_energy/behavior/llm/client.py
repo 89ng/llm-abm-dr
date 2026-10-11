@@ -10,7 +10,10 @@ Implements the API-layer requirements of
      shared httpx client;
    - ``attempt_timeout_s``: upper bound of one provider call (overrides read);
    - ``queue_timeout_s``: how long a request may wait for a concurrency permit;
-   - ``deadline_s``: total budget for queue + attempts + backoff.
+   - ``deadline_s``: total budget for queue + attempts + backoff. The
+     deadline also bounds the permit wait itself: a request whose
+     remaining budget is exhausted before (or while) acquiring a permit
+     fails fast with ``kind="deadline_permit_wait"`` instead of blocking.
 
    This removes the old ambiguity where a 300s default shadowed the 60s
    configuration value.
@@ -44,6 +47,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import random
 import threading
 import time
@@ -76,11 +80,40 @@ RETRYABLE_STATUS_CODES = frozenset({408, 409, 425, 429, 500, 502, 503, 504})
 
 
 class LLMQueueTimeoutError(asyncio.TimeoutError):
-    """Raised when a request waited too long for a concurrency permit."""
+    """Raised when a request waited too long for a concurrency permit.
+
+    ``kind`` names the deterministic budget that fired:
+
+    - ``"deadline_permit_wait"``: the total request deadline bound the
+      wait (or was already exhausted before acquisition);
+    - ``"queue_timeout"``: the configured ``queue_timeout_s`` permit-wait
+      cap bound the wait.
+
+    Policies carry ``kind`` through to DEFERRED decisions as
+    ``reason_code``.
+    """
+
+    def __init__(
+        self, message: str = "", *, kind: str = "queue_timeout"
+    ) -> None:
+        super().__init__(message)
+        self.kind = kind
 
 
 class LLMDeadlineExceededError(TimeoutError):
     """Raised when the total request deadline is exhausted."""
+
+
+class LLMMissingAPIKeyError(RuntimeError):
+    """Endpoint mode resolved to EMPTY: no credentials for a managed
+    (client-owned) transport.
+
+    Raised at client construction — i.e. at wiring/reset time, before any
+    request — so a missing key never silently degrades every call at
+    runtime. Caller-injected transports (tests/mocks/pre-authenticated
+    endpoints) and an explicit ``LLMClientConfig.offline=True``
+    declaration are exempt.
+    """
 
 
 class LLMProviderParamError(ValueError):
@@ -273,6 +306,14 @@ class LLMClientConfig:
     base_url: str | None = None
     account_id: str = "default"
 
+    # credentials: explicit ``api_key`` wins; otherwise the env var named
+    # by ``api_key_env`` is consulted. An EMPTY resolution is only valid
+    # for a caller-injected transport (mock/offline) or an explicit
+    # ``offline=True`` declaration — LLMClient raises
+    # LLMMissingAPIKeyError otherwise, at construction time.
+    api_key_env: str | None = "OPENAI_API_KEY"
+    offline: bool = False
+
     # concurrency budget
     max_in_flight: int = 200  # per quota group hard cap
     account_max_in_flight: int | None = None  # optional account-wide cap
@@ -300,6 +341,14 @@ class LLMClientConfig:
     @property
     def quota_key(self) -> str:
         return quota_group_key(self.account_id, self.base_url, self.model)
+
+    def resolved_api_key(self) -> str:
+        """Explicit ``api_key``, else the ``api_key_env`` lookup; '' if neither."""
+        if self.api_key:
+            return self.api_key
+        if self.api_key_env:
+            return os.environ.get(self.api_key_env, "")
+        return ""
 
 
 @dataclass
@@ -335,6 +384,24 @@ class LLMClient:
     ) -> None:
         self.config = config
         self._owns_http = http_client is None
+        self._closed = False
+        api_key = config.resolved_api_key()
+        if not api_key and self._owns_http and not config.offline:
+            # EMPTY endpoint mode on a managed transport is a wiring bug:
+            # fail here (construction == wiring/reset boundary) naming the
+            # missing env var, rather than 401-ing every call at runtime.
+            env_hint = (
+                f" or the {config.api_key_env} environment variable"
+                if config.api_key_env
+                else ""
+            )
+            raise LLMMissingAPIKeyError(
+                "endpoint mode resolved to EMPTY: no API key for endpoint "
+                f"{config.base_url or 'openai'} (model {config.model!r}). "
+                f"Set LLMClientConfig.api_key{env_hint}; for offline/mock "
+                "runs inject a caller-owned httpx.AsyncClient or set "
+                "LLMClientConfig.offline=True."
+            )
         self._http = http_client or httpx.AsyncClient(
             timeout=httpx.Timeout(
                 connect=config.connect_timeout_s,
@@ -348,7 +415,7 @@ class LLMClient:
             ),
         )
         self._client = AsyncOpenAI(
-            api_key=config.api_key or "EMPTY",
+            api_key=api_key or "EMPTY",
             base_url=config.base_url,
             http_client=self._http,
             max_retries=0,  # outer loop is the only retry layer
@@ -364,8 +431,22 @@ class LLMClient:
         self.completion_tokens_used = 0
 
     async def aclose(self) -> None:
-        await self._client.close()
+        """Release owned resources; idempotent and ownership-aware.
+
+        Whoever creates a transport closes it: an injected ``http_client``
+        is caller-owned, so ``aclose()`` deliberately does NOT close it —
+        ``AsyncOpenAI.close()`` would unconditionally ``aclose()`` the
+        underlying httpx client, so the SDK close is skipped entirely for
+        caller-owned transports (the SDK wrapper holds no other
+        resources). When this client created the transport itself, the
+        SDK close already shuts it down; the explicit ``aclose()`` below
+        is belt-and-braces for older SDK layouts.
+        """
+        if self._closed:
+            return
+        self._closed = True
         if self._owns_http:
+            await self._client.close()
             await self._http.aclose()
 
     async def __aenter__(self) -> "LLMClient":
@@ -389,13 +470,46 @@ class LLMClient:
             sent.update(provider_options)
         return (sent if sent else NOT_GIVEN), sent
 
-    async def _acquire_permits(self, queue_timeout_s: float | None) -> list:
+    async def _acquire_permits(
+        self, queue_timeout_s: float | None, deadline: float
+    ) -> list:
+        """Wait for account+group permits inside the request deadline.
+
+        Each limiter wait is bounded by ``min(queue_timeout_s, remaining
+        deadline)`` and the remaining budget is recomputed before every
+        acquire, so two sequential permits can never overshoot the
+        deadline. ``LLMQueueTimeoutError.kind`` deterministically names
+        the binding budget: ``"queue_timeout"`` for the configured cap,
+        ``"deadline_permit_wait"`` when the request deadline bound (or
+        was already exhausted before) the wait.
+        """
         acquired: list[ConcurrencyLimiter] = []
         try:
             for limiter in (self._account_limiter, self._group_limiter):
                 if limiter is None:
                     continue
-                await limiter.acquire(queue_timeout_s)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise LLMQueueTimeoutError(
+                        "request deadline exhausted while waiting for a "
+                        "concurrency permit",
+                        kind="deadline_permit_wait",
+                    )
+                wait_budget = (
+                    remaining
+                    if queue_timeout_s is None
+                    else min(queue_timeout_s, remaining)
+                )
+                try:
+                    await limiter.acquire(wait_budget)
+                except LLMQueueTimeoutError as e:
+                    kind = (
+                        "queue_timeout"
+                        if queue_timeout_s is not None
+                        and queue_timeout_s <= remaining
+                        else "deadline_permit_wait"
+                    )
+                    raise LLMQueueTimeoutError(str(e), kind=kind) from e
                 acquired.append(limiter)
             return acquired
         except BaseException:
@@ -457,13 +571,28 @@ class LLMClient:
         last_error: BaseException | None = None
         result: LLMResult | None = None
         try:
-            # queue phase: wait for account permit, then group permit
-            permits = await self._acquire_permits(queue_timeout)
+            # queue phase: wait for account permit, then group permit.
+            # The wait shares the request deadline — a permit that cannot
+            # be granted inside the remaining budget fails fast here
+            # instead of blocking past the deadline.
+            try:
+                permits = await self._acquire_permits(queue_timeout, deadline)
+            except asyncio.CancelledError:
+                rec.status = "cancelled"
+                rec.error_kind = "cancelled"
+                raise
+            except LLMQueueTimeoutError as e:
+                rec.queue_s = time.monotonic() - t0
+                rec.status = "failed"
+                rec.error_kind = getattr(e, "kind", None) or "queue_timeout"
+                raise
             rec.queue_s = time.monotonic() - t0
 
+            deadline_hit = False
             for attempt in range(retry.max_attempts):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
+                    deadline_hit = True
                     break
                 rec.attempts += 1
                 t_attempt = time.monotonic()
@@ -538,21 +667,25 @@ class LLMClient:
                     rec.retries += 1
                     remaining = deadline - time.monotonic()
                     if attempt >= retry.max_attempts - 1 or remaining <= 0:
+                        deadline_hit = remaining <= 0
                         break
                     sleep_s = retry.backoff(attempt, retry_after_seconds(e))
                     if sleep_s >= remaining:
+                        deadline_hit = True
                         break
                     await asyncio.sleep(sleep_s)  # async backoff; cancellable
 
             if result is None and rec.status != "cancelled":
                 rec.status = "failed"
-                if last_error is not None:
+                if last_error is not None and not deadline_hit:
                     raise last_error
-                rec.error_kind = rec.error_kind or "deadline_exceeded"
+                # the wall-clock budget (not the last attempt error) is
+                # why this request failed — surface a deadline outcome
+                rec.error_kind = "deadline_exceeded"
                 raise LLMDeadlineExceededError(
                     f"request {req_id} exceeded deadline "
                     f"{deadline_s or cfg.deadline_s}s"
-                )
+                ) from last_error
             return result  # type: ignore[return-value]
         finally:
             for limiter in reversed(permits):

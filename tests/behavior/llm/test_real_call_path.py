@@ -33,7 +33,7 @@ from urban_energy.behavior.llm.policy import (
 from urban_energy.contracts import ActionType, DecisionStatus
 
 from .mock_openai import ScriptedEndpoint, chat_response, tool_call
-from .test_policy import RUN, make_obs, make_person
+from .test_policy import RUN, make_obs, make_person, release
 
 BIO_ADA = (
     "Ada is a 40-year-old woman living in a two-room flat in Lausanne. "
