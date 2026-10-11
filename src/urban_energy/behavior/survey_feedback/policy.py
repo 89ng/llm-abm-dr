@@ -1007,7 +1007,7 @@ class SurveyFeedbackPolicy:
             prop={pid: pr.model_dump(mode="json")
                   for pid, pr in self._prop.items()},
             rng=self._rng.snapshot_state() if self._rng else {},
-            pending_due=sorted(self._due.keys()),
+            due={pid: list(reasons) for pid, reasons in self._due.items()},
         ).to_dict()
 
     def restore(self, state: dict) -> None:
@@ -1036,7 +1036,10 @@ class SurveyFeedbackPolicy:
         self._rng = RngRegistry(base_seed=self._base_seed,
                                 replicate_id=self._replicate_id)
         self._rng.restore_state(snap.rng)
-        self._due = {}
+        # restore the advance()->decide() hand-off cache verbatim: a
+        # checkpoint between advance and decide (or a repeated decide) must
+        # emit exactly what the uninterrupted policy would.
+        self._due = {pid: list(reasons) for pid, reasons in snap.due.items()}
 
 
 def dr_obs_end(batch: ObservationBatch, state: PersonState) -> int | None:

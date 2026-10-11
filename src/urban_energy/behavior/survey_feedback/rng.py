@@ -8,6 +8,7 @@ bit-generator state is captured in policy snapshots (acceptance B07).
 from __future__ import annotations
 
 import hashlib
+import json
 from typing import Iterable
 
 import numpy as np
@@ -27,6 +28,30 @@ KNOWN_PURPOSES = (
 )
 
 _SEED_DOMAIN = "survey_feedback_v0.rng.v1"
+
+
+def _encode_stream_key(entity: str, purpose: str, extra: str | None) -> str:
+    """Unambiguous snapshot key for one (entity, purpose, extra) stream.
+
+    A JSON tuple is delimiter-safe for arbitrary ids — the legacy
+    "entity|purpose|extra" format corrupted on "|" inside an entity id and
+    conflated ``extra=""`` with ``extra=None`` (both restore as None but
+    derive different seeds, so the resumed stream would diverge).
+    """
+    return json.dumps([entity, purpose, extra])
+
+
+def _decode_stream_key(key: str) -> tuple[str, str, str | None]:
+    """Inverse of :func:`_encode_stream_key`; also reads the legacy
+    pipe-joined format so snapshots written before this fix still restore."""
+    if key.startswith("["):
+        try:
+            entity, purpose, extra = json.loads(key)
+            return str(entity), str(purpose), extra
+        except (json.JSONDecodeError, ValueError):
+            pass  # legacy key whose entity id happens to start with "["
+    entity, purpose, extra = key.split("|", 2)
+    return entity, purpose, extra or None
 
 
 def derive_seed(
@@ -123,15 +148,14 @@ class RngRegistry:
         for (entity, purpose, extra), gen in sorted(
             self._streams.items(), key=lambda kv: (kv[0][0], kv[0][1], kv[0][2] or "")
         ):
-            key = f"{entity}|{purpose}|{extra if extra is not None else ''}"
-            out[key] = gen.bit_generator.state
+            out[_encode_stream_key(entity, purpose, extra)] = \
+                gen.bit_generator.state
         return out
 
     def restore_state(self, state: dict) -> None:
         self._streams = {}
         for key, bit_state in state.items():
-            entity, purpose, extra = key.split("|", 2)
-            extra = extra or None
+            entity, purpose, extra = _decode_stream_key(key)
             seed = derive_seed(self.base_seed, self.replicate_id, entity, purpose, extra)
             gen = np.random.Generator(np.random.PCG64(seed))
             gen.bit_generator.state = bit_state

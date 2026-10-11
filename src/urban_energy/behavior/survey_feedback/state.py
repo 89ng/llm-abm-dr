@@ -120,11 +120,24 @@ class PolicyState:
     traits: dict[str, dict[str, Any]] = field(default_factory=dict)
     prop: dict[str, dict[str, Any]] = field(default_factory=dict)
     rng: dict[str, Any] = field(default_factory=dict)
-    pending_due: list[str] = field(default_factory=list)
+    # advance()->decide() hand-off cache: person_id -> ordered due reason
+    # codes. It is real state, not scratch: it persists between advance() and
+    # decide() (and stale reasons persist after decide until the next
+    # advance clears them). A checkpoint taken between advance and decide —
+    # or followed by a repeated decide — must reproduce the reasons verbatim
+    # or the resumed run diverges from the uninterrupted one.
+    due: dict[str, list[str]] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "PolicyState":
+        d = dict(d)
+        # Legacy snapshots stored only the sorted due *person ids* in
+        # "pending_due"; the reason lists were never recorded and cannot be
+        # reconstructed. The field is dropped (advance() repopulates _due on
+        # the next tick), so a legacy mid-tick snapshot restores as {} — the
+        # same degraded behaviour it always had, never a crash.
+        d.pop("pending_due", None)
         return cls(**d)
