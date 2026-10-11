@@ -28,6 +28,10 @@ class HouseholdState(ContractModel):
     latch_open: bool | None = None
     # effective controls persisted between intervals
     room_target_C: float | None = None
+    # D12: separate cooling setpoint (distinct from the heating target so a
+    # heating-side DR setback can never move the cooling threshold). None =
+    # fall back to room_target_C (legacy single-setpoint behaviour).
+    cooling_target_C: float | None = None
     manual_opening: float | None = None
     cumulative_thermal_delivered_kWh: float = 0.0
     cumulative_hvac_final_energy_kWh: dict[str, float] = Field(
@@ -66,6 +70,7 @@ class BackendState(ContractModel):
                 terminal_latch=st.latch_open,
                 room_target_C=st.room_target_C,
                 # lossless extras for restore
+                cooling_target_C=st.cooling_target_C,
                 manual_opening=st.manual_opening,
                 cumulative_thermal_delivered_kWh=st.cumulative_thermal_delivered_kWh,
                 cumulative_hvac_final_energy_kWh=dict(
@@ -103,6 +108,7 @@ class BackendState(ContractModel):
                 t_mass_C=h.T_mass_C,
                 latch_open=h.terminal_latch,
                 room_target_C=h.room_target_C,
+                cooling_target_C=extra.get("cooling_target_C"),
                 manual_opening=extra.get("manual_opening"),
                 cumulative_thermal_delivered_kWh=extra.get(
                     "cumulative_thermal_delivered_kWh", 0.0

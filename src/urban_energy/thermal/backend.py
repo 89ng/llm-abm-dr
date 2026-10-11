@@ -307,12 +307,23 @@ class ThermalBackend(_protocols.ThermalBackend):
         changed: dict[str, bool] = {hid: False for hid in self.params.households}  # type: ignore[union-attr]
         if controls is None:
             return changed
+        # recognised HouseholdControl extras; anything else is an extended
+        # action the physics has no effect path for (fan/shading/window/
+        # clothing...) and must not be silently swallowed (D13)
+        _KNOWN_HH_EXTRA = {"cooling_target_C"}
         for hc in controls.household_controls:
             hid = hc.household_id
             hp = self.params.households.get(hid)  # type: ignore[union-attr]
             if hp is None or hid not in st.households:
-                continue
+                raise ValueError(
+                    f"validated control addresses unknown household {hid!r}"
+                )
             hs = st.households[hid]
+            for name in (hc.model_extra or {}):
+                if name not in _KNOWN_HH_EXTRA:
+                    flags[hid].append(
+                        f"unsupported_control_field_ignored:{name}"
+                    )
             if hc.room_target_C is not None:
                 if hp.local_setpoint_effective:
                     if hs.room_target_C != hc.room_target_C:
@@ -322,13 +333,44 @@ class ThermalBackend(_protocols.ThermalBackend):
                     flags[hid].append(
                         f"local_target_ignored_{hp.equipment_mode.value}"
                     )
+            # D12: explicit cooling setpoint channel, carried as a contract-
+            # allowed extra on HouseholdControl (no contract change needed)
+            ct = (hc.model_extra or {}).get("cooling_target_C")
+            if ct is not None:
+                if hp.cooling_enabled:
+                    hs.cooling_target_C = float(ct)
+                else:
+                    flags[hid].append(
+                        "cooling_target_ignored_cooling_disabled"
+                    )
+            # household-level wcc_offset_K is not a physical control path;
+            # offsets are building-level and must pass building_controls
+            if hc.wcc_offset_K is not None:
+                flags[hid].append(
+                    "household_wcc_offset_ignored_use_building_control"
+                )
             if hc.terminal_opening is not None:
-                if hp.terminal.manual_terminal_override:
+                if (
+                    hp.terminal.manual_terminal_override
+                    and hp.equipment_mode != EquipmentMode.IDEAL_ROOM_TRACKING
+                ):
                     hs.manual_opening = min(1.0, max(0.0, hc.terminal_opening))
                 else:
                     flags[hid].append("terminal_opening_ignored_no_capability")
         for bc in controls.building_controls:
             bid = bc.building_id
+            b = self.params.buildings.get(bid)  # type: ignore[union-attr]
+            if b is None:
+                raise ValueError(
+                    f"validated control addresses unknown building {bid!r}"
+                )
+            member_flags = [
+                flags[hid] for hid, hp in self.params.households.items()  # type: ignore[union-attr]
+                if hp.building_id == bid
+            ]
+            for name in (bc.model_extra or {}):
+                for fl in member_flags:
+                    fl.append(f"unsupported_control_field_ignored:{name}")
             off = (
                 bc.wcc_offset_K
                 if bc.wcc_offset_K is not None
@@ -336,13 +378,11 @@ class ThermalBackend(_protocols.ThermalBackend):
             )
             if off is None:
                 continue
-            b = self.params.buildings.get(bid)  # type: ignore[union-attr]
-            if b is not None and b.wcc_offset_allowed:
+            if b.wcc_offset_allowed:
                 st.buildings.setdefault(bid, BuildingState()).wcc_offset_K = off
             else:
-                for hid, hp in self.params.households.items():  # type: ignore[union-attr]
-                    if hp.building_id == bid:
-                        flags[hid].append("wcc_offset_ignored_no_capability")
+                for fl in member_flags:
+                    fl.append("wcc_offset_ignored_no_capability")
         return changed
 
     def _dynamic_households(self) -> set[str]:
@@ -371,37 +411,57 @@ class ThermalBackend(_protocols.ThermalBackend):
         gains_W: float,
         t_out_C: float,
         dt_s: float,
+        flags: list[str] | None = None,
     ):
-        """Required heating/cooling for ideal tracking, model-order aware."""
+        """Required heating/cooling for ideal tracking, model-order aware.
+
+        D12: heating uses ``room_target_C``; cooling uses the separate
+        ``cooling_target_C`` setpoint (fallback: the heating target, i.e. the
+        legacy single-setpoint behaviour). A heating-side DR setback can
+        therefore never trigger the cooling channel.
+        """
+        heat_target = hs.room_target_C
+        cool_target = (
+            hs.cooling_target_C
+            if hs.cooling_target_C is not None
+            else heat_target
+        )
+
+        def _flag_inverted(d: IdealDemand) -> IdealDemand:
+            if d.heat_W > 0.0 and d.cool_W > 0.0 and flags is not None:
+                flags.append("heating_cooling_simultaneous_targets_inverted")
+            return d
+
         if params.thermal_model == ThermalModel.RC_2R2C:
             r2 = hp.r2c2
             assert r2 is not None
-            target = hs.room_target_C
-            if target is None:
-                req = 0.0
-            else:
-                req = required_heat_2r2c_W(
+
+            def _req_2r2c(target: float) -> float:
+                return required_heat_2r2c_W(
                     hs.t_air_C, hs.t_mass_C or hs.t_air_C, t_out_C,
                     gains_W * r2.gains_conv_fraction,
                     gains_W * (1.0 - r2.gains_conv_fraction),
                     r2.h_out_W_K, r2.h_mass_W_K,
                     r2.c_air_J_K, r2.c_mass_J_K, dt_s, target,
                 ) / max(r2.heat_conv_fraction, 1e-9)
+
+            req = _req_2r2c(heat_target) if heat_target is not None else 0.0
             heat = max(0.0, req)
             limited = False
             if hp.heating_capacity_W is not None and heat > hp.heating_capacity_W:
                 heat = hp.heating_capacity_W
                 limited = True
             cool = 0.0
-            if req < 0.0 and hp.cooling_enabled:
-                cool = -req
+            if cool_target is not None and hp.cooling_enabled:
+                cool = max(0.0, -_req_2r2c(cool_target))
                 if hp.cooling_capacity_W is not None and cool > hp.cooling_capacity_W:
                     cool = hp.cooling_capacity_W
                     limited = True
-            return IdealDemand(req, heat, cool, limited)
-        return ideal_heating_demand_W(
-            hp, hs.t_air_C, t_out_C, gains_W, dt_s, hs.room_target_C
-        )
+            return _flag_inverted(IdealDemand(req, heat, cool, limited))
+        return _flag_inverted(ideal_heating_demand_W(
+            hp, hs.t_air_C, t_out_C, gains_W, dt_s, heat_target,
+            cooling_target_C=hs.cooling_target_C,
+        ))
 
     @staticmethod
     def _rc_advance(
@@ -452,7 +512,8 @@ class ThermalBackend(_protocols.ThermalBackend):
     ) -> tuple[_IntervalAccum, float, float | None]:
         """Standalone ideal tracking: one exact interval step."""
         d = self._ideal_demand(
-            params, hp, hs, g.total_gain_W, w.outdoor_temperature_C, dt_s
+            params, hp, hs, g.total_gain_W, w.outdoor_temperature_C, dt_s,
+            flags=flags,
         )
         if hp.heating_capacity_W is None:
             flags.append("no_household_capacity_declared")
@@ -505,7 +566,7 @@ class ThermalBackend(_protocols.ThermalBackend):
             if hp.equipment_mode == EquipmentMode.IDEAL_ROOM_TRACKING:
                 d = self._ideal_demand(
                     params, hp, st.households[hid], gains[hid].total_gain_W,
-                    t_out, dt_s,
+                    t_out, dt_s, flags=flags[hid],
                 )
                 ideal_const[hid] = d.heat_W
                 ideal_cool[hid] = d.cool_W
@@ -673,6 +734,12 @@ class ThermalBackend(_protocols.ThermalBackend):
             unmet = None
             if target is not None and acc.heat_J > 0:
                 unmet = max(0.0, target - t_end)
+            # D12: symmetric cooling-side unmet reporting on the separate
+            # cooling target (never mixes with the heating channel)
+            cool_target = hs.cooling_target_C
+            unmet_cooling = None
+            if cool_target is not None and acc.cool_J > 0:
+                unmet_cooling = max(0.0, t_end - cool_target)
 
             hh_results.append(HouseholdStepResult(
                 household_id=hid,
@@ -689,6 +756,8 @@ class ThermalBackend(_protocols.ThermalBackend):
                 energy_balance_residual_J=residual,
                 capacity_limited=acc.capacity_limited,
                 unmet_target_K_end=unmet,
+                unmet_cooling_K_end=unmet_cooling,
+                cooling_target_C=cool_target,
                 quality_flags=hh_flags,
                 # mode diagnostics (extra fields allowed by contract)
                 terminal_opening_end=acc.last_opening,
