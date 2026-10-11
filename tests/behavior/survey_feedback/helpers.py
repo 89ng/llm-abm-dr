@@ -33,7 +33,10 @@ from urban_energy.contracts import (
     PersonObservation,
     ValidatedAction,
 )
-from urban_energy.behavior.survey_feedback.profiles import ResidentTraits
+from urban_energy.behavior.survey_feedback.profiles import (
+    PolicyTraits,
+    ResidentTraits,
+)
 from urban_energy.parameters.behavior.survey_feedback import (
     SurveyFeedbackV0Params,
 )
@@ -51,15 +54,17 @@ CAL = "2025-01-31T17:30:00+01:00"  # evening window
 def make_traits(
     person_id: str = "p1",
     household_id: str = "h1",
-    adjust_propensity: float = 1.0,
-    dr_accept_propensity: float = 1.0,
-    dr_delta_interval_K=(1.0, 2.0),
-    period_propensities=None,
+    adjust_category: str | None = "always",
+    dr_willingness_category: str | None = "always",
+    dr_delta_class: str = "1_2",
+    period_classes=None,
     T_pref_C: float = 20.0,
     comfort_low_C: float = 19.0,
     comfort_high_C: float = 22.0,
     **kw,
 ) -> ResidentTraits:
+    """Build a SHARED trait record (D11): categories/facts only, no
+    policy-private propensity numerics — those are set via set_prop()."""
     return ResidentTraits(
         person_id=person_id,
         household_id=household_id,
@@ -67,15 +72,37 @@ def make_traits(
         comfort_low_C=comfort_low_C,
         comfort_high_C=comfort_high_C,
         comfort_source="synthetic_explicit",
-        adjust_propensity=adjust_propensity,
-        dr_accept_propensity=dr_accept_propensity,
-        dr_delta_class="1_2",
-        dr_delta_interval_K=tuple(dr_delta_interval_K),
-        period_propensities=period_propensities
-        or {w: 1.0 for w in ("morning", "afternoon", "evening", "night")},
+        adjust_category=adjust_category,
+        dr_willingness_category=dr_willingness_category,
+        dr_delta_class=dr_delta_class,
+        period_classes=period_classes
+        or {w: "mostly" for w in ("morning", "afternoon", "evening", "night")},
         trait_source={"all": "synthetic"},
         **kw,
     )
+
+
+def make_prop(person_id: str = "p1", **kw) -> PolicyTraits:
+    """Policy-private propensity numerics (survey_feedback_v0 only)."""
+    base = dict(
+        adjust_propensity=1.0,
+        dr_accept_propensity=1.0,
+        dr_delta_interval_K=(1.0, 2.0),
+        period_propensities={
+            w: 1.0 for w in ("morning", "afternoon", "evening", "night")
+        },
+        habit_multiplier=1.0,
+        label_lambda_multiplier=1.0,
+    )
+    base.update(kw)
+    return PolicyTraits(person_id=person_id, **base)
+
+
+def set_prop(policy, person_id: str = "p1", **kw) -> None:
+    """Test-only: force the policy-private propensity record for person_id
+    after reset(). Keeps the shared ResidentTraits record untouched — this is
+    exactly the D11 split: fixtures pin numerics without rewriting facts."""
+    policy._prop[person_id] = make_prop(person_id=person_id, **kw)
 
 
 def make_person_obs(

@@ -49,9 +49,11 @@ from ...parameters.behavior.survey_feedback import (
     time_window_for_local_hour,
 )
 from .profiles import (
+    PolicyTraits,
     PredictedHouseholdProfile,
     RawSurveyProfile,
     ResidentTraits,
+    derive_propensities,
     derive_traits,
 )
 from .rng import (
@@ -80,6 +82,17 @@ _ACTIVE_DR_STATUSES = {DR_OFFERED, DR_ACCEPTED}
 _EPS = 1e-9
 _OUTCOME_LOG_MAX = 50
 
+# D13: the only ActionTypes this policy may ever emit. Enforced by
+# _mk_decision(); the contract's other optional actions (terminal opening,
+# wcc offset, clothing, window, appliance deferral) are never produced.
+ALLOWED_ACTIONS = frozenset({
+    ActionType.HOLD,
+    ActionType.REQUEST_LOCAL_SETPOINT,
+    ActionType.ACCEPT_DR,
+    ActionType.DECLINE_DR,
+    ActionType.WITHDRAW_DR,
+})
+
 
 def _period_from_calendar(calendar_time: str | None) -> str | None:
     """Local-time survey window for an ISO calendar_time, or None."""
@@ -106,7 +119,8 @@ class SurveyFeedbackPolicy:
             self.params = params
         else:
             self.params = SurveyFeedbackV0Params.model_validate(params)
-        self._traits: dict[str, ResidentTraits] = {}
+        self._traits: dict[str, ResidentTraits] = {}  # shared profile record
+        self._prop: dict[str, PolicyTraits] = {}  # policy-private numerics
         self._states: dict[str, PersonState] = {}
         self._rng: RngRegistry | None = None
         self._replicate_id = "r000"
@@ -150,11 +164,17 @@ class SurveyFeedbackPolicy:
                                 replicate_id=self._replicate_id)
 
         self._traits = {}
+        self._prop = {}
         self._states = {}
         self._due = {}
         for raw in profile_list:
+            # shared layer: derive_traits only reads params.profile (the
+            # SharedProfileConfig block every policy family consumes, D11)
             traits = derive_traits(raw, self.params, self._rng)
             self._traits[traits.person_id] = traits
+            # private layer: propensity numerics for survey_feedback_v0
+            self._prop[traits.person_id] = derive_propensities(
+                traits, self.params)
             self._states[traits.person_id] = PersonState(
                 person_id=traits.person_id, household_id=traits.household_id
             )
@@ -186,30 +206,39 @@ class SurveyFeedbackPolicy:
             return "hot"
         return None
 
-    def _lambda(self, state: PersonState, traits: ResidentTraits) -> float:
-        """Piecewise-constant hazard rate (per hour) for the next interval."""
+    def _lambda(
+        self, state: PersonState, prop: PolicyTraits
+    ) -> float:
+        """Piecewise-constant hazard rate (per hour) for the next interval.
+
+        Hazard-group params are read through ``seasonal_value`` so the active
+        season's overrides apply (D12); propensity numerics come from the
+        policy-private PolicyTraits, not the shared trait record.
+        """
         p = self.params
         direction = self._discomfort_direction(state)
         if direction is None:
             return 0.0
-        lam = p.lambda0_by_activity.get(
-            state.activity or "unknown", p.lambda0_default_per_h)
+        lam = p.seasonal_value("lambda0_by_activity").get(
+            state.activity or "unknown",
+            p.seasonal_value("lambda0_default_per_h"))
         if state.presence is False:
-            lam *= p.absent_lambda_multiplier
+            lam *= p.seasonal_value("absent_lambda_multiplier")
         if state.activity and "sleep" in state.activity:
-            lam *= p.sleeping_lambda_multiplier
+            lam *= p.seasonal_value("sleeping_lambda_multiplier")
+        min_factor = p.seasonal_value("propensity_lambda_min_factor")
         propensity_factor = (
-            p.propensity_lambda_min_factor
-            + (1.0 - p.propensity_lambda_min_factor) * traits.adjust_propensity
+            min_factor + (1.0 - min_factor) * prop.adjust_propensity
         )
         g = (
             1.0
-            + p.g_k_cold_per_K * state.cold_excess_K
-            + p.g_k_hot_per_K * state.hot_excess_K
-            + p.g_k_discomfort_per_h * (state.continuous_discomfort_s / 3600.0)
+            + p.seasonal_value("g_k_cold_per_K") * state.cold_excess_K
+            + p.seasonal_value("g_k_hot_per_K") * state.hot_excess_K
+            + p.seasonal_value("g_k_discomfort_per_h")
+            * (state.continuous_discomfort_s / 3600.0)
         )
-        return lam * propensity_factor * g * traits.habit_multiplier \
-            * traits.label_lambda_multiplier
+        return lam * propensity_factor * g * prop.habit_multiplier \
+            * prop.label_lambda_multiplier
 
     # ---------------------------------------------------------------- advance
 
@@ -219,9 +248,11 @@ class SurveyFeedbackPolicy:
         for p_obs in observations.persons:
             state = self._states.get(p_obs.person_id)
             traits = self._traits.get(p_obs.person_id)
-            if state is None or traits is None:
+            prop = self._prop.get(p_obs.person_id)
+            if state is None or traits is None or prop is None:
                 continue
-            person_next = self._advance_person(state, traits, p_obs, observations)
+            person_next = self._advance_person(
+                state, traits, prop, p_obs, observations)
             if person_next is not None:
                 next_due = person_next if next_due is None else min(next_due, person_next)
         return DecisionSchedule(
@@ -234,6 +265,7 @@ class SurveyFeedbackPolicy:
         self,
         state: PersonState,
         traits: ResidentTraits,
+        prop: PolicyTraits,
         p_obs: PersonObservation,
         batch: ObservationBatch,
     ) -> int | None:
@@ -247,9 +279,9 @@ class SurveyFeedbackPolicy:
             self._copy_observation(state, p_obs, batch)
             state.last_obs_elapsed_s = elapsed
             self._reevaluate_pending(state, batch)
-            self._update_dr(state, traits, p_obs, batch)
+            self._update_dr(state, prop, p_obs, batch)
             self._continue_recovery(state, batch)
-            self._refresh_lambda(state, traits)
+            self._refresh_lambda(state, prop)
             self._schedule_deterministic(state, batch)
 
         self._mark_due(state, traits, p_obs, batch)
@@ -319,8 +351,8 @@ class SurveyFeedbackPolicy:
             "due_s": due, "direction": direction,
         })
 
-    def _refresh_lambda(self, state: PersonState, traits: ResidentTraits) -> None:
-        lam = self._lambda(state, traits)
+    def _refresh_lambda(self, state: PersonState, prop: PolicyTraits) -> None:
+        lam = self._lambda(state, prop)
         state.lambda_per_h = lam
         was_active = state.discomfort_episode_active
         state.discomfort_episode_active = lam > 0.0
@@ -402,16 +434,16 @@ class SurveyFeedbackPolicy:
     # -- DR --------------------------------------------------------------
 
     def _dr_period_propensity(
-        self, traits: ResidentTraits, period: str | None
+        self, prop: PolicyTraits, period: str | None
     ) -> float:
+        fallback = self.params.profile.priors.unknown_period_propensity
         if period is None:
-            return self.params.unknown_period_propensity
-        return traits.period_propensities.get(period,
-                                              self.params.unknown_period_propensity)
+            return fallback
+        return prop.period_propensities.get(period, fallback)
 
-    def _dr_accept_prob(self, traits: ResidentTraits, period: str | None) -> float:
-        a = traits.dr_accept_propensity
-        b = self._dr_period_propensity(traits, period)
+    def _dr_accept_prob(self, prop: PolicyTraits, period: str | None) -> float:
+        a = prop.dr_accept_propensity
+        b = self._dr_period_propensity(prop, period)
         rule = self.params.dr_combine_rule
         if rule == "product":
             return a * b
@@ -420,16 +452,16 @@ class SurveyFeedbackPolicy:
         return math.sqrt(a * b)
 
     def _draw_dr_decision(
-        self, state: PersonState, traits: ResidentTraits,
+        self, state: PersonState, prop: PolicyTraits,
         event_id: str, period: str | None,
     ) -> None:
         """Draw the (single) acceptance decision + held magnitude for an event."""
         assert self._rng is not None
-        p_accept = self._dr_accept_prob(traits, period)
+        p_accept = self._dr_accept_prob(prop, period)
         u = self._rng.draw_uniform(state.person_id, PURPOSE_DR_EVENT,
                                    extra=f"{event_id}|accept")
         accepted = u < p_accept
-        lo, hi = traits.dr_delta_interval_K
+        lo, hi = prop.dr_delta_interval_K
         delta = self._rng.draw_interval(state.person_id, PURPOSE_DR_EVENT,
                                         lo, hi, extra=f"{event_id}|delta")
         state.dr.decision_drawn = True
@@ -442,7 +474,7 @@ class SurveyFeedbackPolicy:
     def _update_dr(
         self,
         state: PersonState,
-        traits: ResidentTraits,
+        prop: PolicyTraits,
         p_obs: PersonObservation,
         batch: ObservationBatch,
     ) -> None:
@@ -462,13 +494,22 @@ class SurveyFeedbackPolicy:
             keep_dr = state.dr
             state.dr = DRState(event_id=dr_obs.event_id, status=DR_OFFERED)
             state.dr.last_period = period
+            # Direction semantics (D12/D13): a per-event "direction" extra on
+            # DRSpec overrides params.dr_direction; offered_delta_K stays a
+            # non-negative magnitude, the setpoint sign comes from direction.
+            direction = getattr(dr_obs, "direction", None) \
+                or self.params.dr_direction
+            state.dr.direction = (
+                "cooling" if self.params.dr_direction_sign(direction) > 0
+                else "heating"
+            )
             state.dr.baseline_setpoint_C = (
                 keep_dr.baseline_setpoint_C
                 if keep_dr.baseline_setpoint_C is not None
                 else state.current_request_C
             )
             # one acceptance draw per event id, seeded by the event id
-            self._draw_dr_decision(state, traits, dr_obs.event_id, period)
+            self._draw_dr_decision(state, prop, dr_obs.event_id, period)
 
         dr = state.dr
         if dr.event_id is None:
@@ -495,7 +536,7 @@ class SurveyFeedbackPolicy:
             and period != dr.last_period
         ):
             assert self._rng is not None
-            p_accept = self._dr_accept_prob(traits, period)
+            p_accept = self._dr_accept_prob(prop, period)
             u = self._rng.draw_uniform(state.person_id, PURPOSE_DR_EVENT,
                                        extra=f"{dr.event_id}|reconsider|{period}")
             dr.last_period = period
@@ -644,6 +685,11 @@ class SurveyFeedbackPolicy:
         request_id: str | None = None,
         valid_s: int = 1800,
     ) -> Decision:
+        if action not in ALLOWED_ACTIONS:
+            raise ValueError(
+                f"survey_feedback_v0 may not emit {action.value!r} "
+                f"(allowed: {sorted(a.value for a in ALLOWED_ACTIONS)})"
+            )
         return Decision(
             request_id=request_id or self._new_request_id(batch.run_id, state),
             person_id=state.person_id,
@@ -702,8 +748,11 @@ class SurveyFeedbackPolicy:
                         (dr_obs_end(batch, state) or elapsed + 3600) - elapsed)),
                 ))
                 if dr.delta_K > _EPS and state.current_request_C is not None:
+                    # D12: dr.delta_K is a magnitude; the setpoint sign comes
+                    # from the event direction (heating lowers, cooling raises)
+                    sign = self.params.dr_direction_sign(dr.direction)
                     target = min(max(
-                        state.current_request_C - dr.delta_K,
+                        state.current_request_C + sign * dr.delta_K,
                         self.params.request_min_C), self.params.request_max_C)
                     out.append(self._mk_decision(
                         state, batch, ActionType.REQUEST_LOCAL_SETPOINT,
@@ -794,7 +843,8 @@ class SurveyFeedbackPolicy:
             if dr.baseline_setpoint_C is None:
                 return None
             new_delta = max(0.0, dr.applied_delta_K - self.params.dr_reduce_step_K)
-            goal = dr.baseline_setpoint_C - new_delta
+            sign = self.params.dr_direction_sign(dr.direction)
+            goal = dr.baseline_setpoint_C + sign * new_delta
             pending.target_C = goal  # remembered for feedback accounting
             step_limit = self.params.dr_reduce_step_K
         else:
@@ -906,8 +956,8 @@ class SurveyFeedbackPolicy:
                 state.last_change_applied_s = elapsed
                 if matched and pending.kind == PENDING_DR_REDUCE \
                         and state.dr.baseline_setpoint_C is not None:
-                    state.dr.applied_delta_K = max(
-                        0.0, state.dr.baseline_setpoint_C - applied_value)
+                    state.dr.applied_delta_K = abs(
+                        state.dr.baseline_setpoint_C - applied_value)
                 if matched and pending.kind == PENDING_DR_RESTORE \
                         and state.dr.status == DR_RECOVERING:
                     goal = pending.target_C
@@ -927,8 +977,8 @@ class SurveyFeedbackPolicy:
                 and state.dr.baseline_setpoint_C is not None \
                 and applied_value is not None \
                 and oc.requested_action.reason_code == "dr_participation":
-            state.dr.applied_delta_K = max(
-                0.0, state.dr.baseline_setpoint_C - applied_value)
+            state.dr.applied_delta_K = abs(
+                state.dr.baseline_setpoint_C - applied_value)
 
     def _dr_external_status(
         self, state: PersonState, dr_obs: DRSpec | None, elapsed: int
@@ -954,6 +1004,8 @@ class SurveyFeedbackPolicy:
             persons={pid: st.to_dict() for pid, st in self._states.items()},
             traits={pid: tr.model_dump(mode="json")
                     for pid, tr in self._traits.items()},
+            prop={pid: pr.model_dump(mode="json")
+                  for pid, pr in self._prop.items()},
             rng=self._rng.snapshot_state() if self._rng else {},
             pending_due=sorted(self._due.keys()),
         ).to_dict()
@@ -971,6 +1023,13 @@ class SurveyFeedbackPolicy:
             pid: ResidentTraits.model_validate(tr)
             for pid, tr in snap.traits.items()
         }
+        self._prop = {
+            pid: PolicyTraits.model_validate(pr)
+            for pid, pr in snap.prop.items()
+        }
+        # snapshots from before the prop/traits split: re-derive deterministically
+        for pid, tr in self._traits.items():
+            self._prop.setdefault(pid, derive_propensities(tr, self.params))
         self._states = {
             pid: PersonState.from_dict(st) for pid, st in snap.persons.items()
         }

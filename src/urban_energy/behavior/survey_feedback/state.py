@@ -49,6 +49,9 @@ class DRState:
     decision_request_id: str | None = None  # stable across transport retries
     withdraw_request_id: str | None = None
     last_period: str | None = None  # for named period-change reconsideration
+    # D12: setpoint direction for this event ("heating" lowers the target,
+    # "cooling" raises it); resolved from DRSpec.direction or params default
+    direction: str = "heating"
 
 
 @dataclass
@@ -115,6 +118,7 @@ class PolicyState:
     base_seed: int
     persons: dict[str, dict[str, Any]] = field(default_factory=dict)
     traits: dict[str, dict[str, Any]] = field(default_factory=dict)
+    prop: dict[str, dict[str, Any]] = field(default_factory=dict)
     rng: dict[str, Any] = field(default_factory=dict)
     pending_due: list[str] = field(default_factory=list)
 

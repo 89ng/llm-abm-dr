@@ -8,6 +8,7 @@ from urban_energy.behavior.survey_feedback.profiles import (
     RawSurveyProfile,
     ResidentTraits,
     canon_category,
+    derive_propensities,
     derive_traits,
     validate_distribution,
 )
@@ -96,11 +97,14 @@ class TestRawProfileTraits:
             T_pref_C=21.0, comfort_low_C=20.0, comfort_high_C=23.0,
         )
         t = derive_traits(p, params, rng)
+        # shared record holds categories/facts; numerics are policy-private
         assert t.adjust_category == "always"
-        assert t.adjust_propensity == params.adjust_frequency_map["always"]
+        prop = derive_propensities(t, params)
+        assert prop.adjust_propensity == params.adjust_frequency_map["always"]
         assert t.dr_delta_class == "3_4"
-        assert t.dr_delta_interval_K == (3.0, 4.0)
-        assert t.period_propensities["evening"] == \
+        assert prop.dr_delta_interval_K == (3.0, 4.0)
+        assert t.period_classes["evening"] == "mostly"
+        assert prop.period_propensities["evening"] == \
             params.period_willingness_map["mostly"]
         assert t.T_pref_C == 21.0 and t.comfort_low_C == 20.0
         # comfort label kept as evidence, never converted to degrees
@@ -119,9 +123,10 @@ class TestRawProfileTraits:
         t = derive_traits(p, params, rng)
         assert any("prior_applied" in f for f in t.quality_flags)
         # an actual category was drawn from the declared prior, not "refuse"
-        assert t.dr_willingness_category in params.prior_dr_willingness
+        assert t.dr_willingness_category in \
+            params.profile.priors.prior_dr_willingness
         assert t.dr_delta_class in params.dr_delta_intervals_K
-        assert t.trait_source["dr_acceptance"].startswith("prior")
+        assert t.trait_source["dr_willingness"].startswith("prior")
 
     def test_comfort_label_scenario_changes_speed_not_temperature(
         self, rng
@@ -131,14 +136,17 @@ class TestRawProfileTraits:
             comfort_winter="Very uncomfortable",
             T_pref_C=20.0, comfort_low_C=19.0, comfort_high_C=22.0,
         )
-        off = derive_traits(p, SurveyFeedbackV0Params(), rng)
-        on = derive_traits(
-            p,
-            SurveyFeedbackV0Params(comfort_label_scenario="comfort_label_response_v1"),
-            RngRegistry(base_seed=7, replicate_id="r001"),
-        )
-        assert off.label_lambda_multiplier == 1.0
-        assert on.label_lambda_multiplier == pytest.approx(1.5)
+        off_p = SurveyFeedbackV0Params()
+        on_p = SurveyFeedbackV0Params(
+            comfort_label_scenario="comfort_label_response_v1")
+        off = derive_traits(p, off_p, rng)
+        on = derive_traits(p, on_p, RngRegistry(base_seed=7, replicate_id="r001"))
+        # the label modulates the POLICY-PRIVATE hazard multiplier only; the
+        # shared trait record keeps it as evidence in both configs
+        assert off == on  # shared record identical: label is facts, not speed
+        assert derive_propensities(off, off_p).label_lambda_multiplier == 1.0
+        assert derive_propensities(
+            on, on_p).label_lambda_multiplier == pytest.approx(1.5)
         # band unchanged in both cases — labels never become temperatures
         assert on.comfort_low_C == off.comfort_low_C == 19.0
         assert on.comfort_high_C == off.comfort_high_C == 22.0
@@ -162,7 +170,7 @@ class TestPredictedProfileTraits:
         # missing windows fell back to prior with flags
         assert any("set_point_willingness_morning:prior_applied" in f
                    for f in t.quality_flags)
-        assert t.trait_source["dr_acceptance"].startswith("prediction")
+        assert t.trait_source["dr_willingness"].startswith("prediction")
 
     def test_predicted_deterministic_per_seed(self, params) -> None:
         p = PredictedHouseholdProfile(
@@ -177,7 +185,8 @@ class TestPredictedProfileTraits:
         # replicate changes the stream (may coincidentally match category,
         # but must not crash and must be a valid category)
         assert c.dr_willingness_category in params.dr_acceptance_map or \
-            c.dr_willingness_category in params.prior_dr_willingness
+            c.dr_willingness_category in \
+            params.profile.priors.prior_dr_willingness
 
     def test_renormalized_predicted_probabilities_flagged(self, params, rng) -> None:
         p = PredictedHouseholdProfile(

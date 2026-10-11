@@ -11,6 +11,7 @@ from helpers import (
     make_obs,
     make_person_obs,
     make_traits,
+    set_prop,
 )
 from urban_energy.behavior.survey_feedback import SurveyFeedbackPolicy
 from urban_energy.contracts import ActionType, OutcomeStatus
@@ -217,8 +218,8 @@ class TestParameterSemantics:
     def test_zero_dr_tolerance_still_daily_adjusts(self) -> None:
         """B04: DR tolerance class 0C does not disable daily comfort control."""
         pol = make_policy()
-        pol.reset([make_traits(dr_delta_interval_K=(0.0, 0.0))],
-                  {"replicate_id": "r0", "base_seed": 3})
+        pol.reset([make_traits()], {"replicate_id": "r0", "base_seed": 3})
+        set_prop(pol, "p1", dr_delta_interval_K=(0.0, 0.0))
         batches = drive(pol, cold_seq(40))
         reqs = [d for b in batches for d in b.decisions
                 if d.action_type == ActionType.REQUEST_LOCAL_SETPOINT]
