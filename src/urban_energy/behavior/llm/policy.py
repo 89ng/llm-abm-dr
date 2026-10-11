@@ -44,8 +44,37 @@ from ...contracts import (
     PolicyKind,
 )
 from .client import LLMClient
+from .persona import (
+    PersonaConfig,
+    PersonaLibrary,
+    load_personas,
+    render_persona_block,
+)
 
 POLICY_VERSION = "llm-comfort-v0.1"
+
+# D13: actions valid for this round. Extended actions
+# (change_clothing / open_window / defer_appliance / ...) stay in the
+# contract enum but are never offered to the LLM here.
+ROUND1_ACTIONS: frozenset[ActionType] = frozenset(
+    {
+        ActionType.HOLD,
+        ActionType.REQUEST_LOCAL_SETPOINT,
+        ActionType.ACCEPT_DR,
+        ActionType.DECLINE_DR,
+        ActionType.WITHDRAW_DR,
+    }
+)
+
+# Only appear in the permitted list when the corresponding device-mode
+# experiment explicitly enables them (ComfortPolicyConfig.
+# enable_equipment_actions) AND the person's control_permissions allow.
+EQUIPMENT_GATED_ACTIONS: frozenset[ActionType] = frozenset(
+    {
+        ActionType.REQUEST_TERMINAL_OPENING,
+        ActionType.REQUEST_WCC_OFFSET,
+    }
+)
 
 # Event types that force a decision checkpoint for the addressed person.
 DEFAULT_TRIGGER_EVENTS = frozenset(
@@ -69,7 +98,7 @@ _VALUE_UNITS = {
 
 COMFORT_DECISION_PROMPT = """You are deciding heating control actions for a simulated resident.
 
-Current situation for resident {person_id} (household {household_id}):
+{persona_block}Current situation for resident {person_id} (household {household_id}):
 - Current activity: {current_activity}
 - Present at home: {presence}
 - Indoor temperature: {indoor_temperature_C} degC
@@ -100,6 +129,52 @@ class PromptRenderError(RuntimeError):
     """A required observation field is missing; never render a guess."""
 
 
+class PersonaConsistencyError(PromptRenderError):
+    """Persona configuration does not cover the simulated population.
+
+    Raised at ``reset()`` (fail fast, before any LLM call) when the
+    profile person-id set cannot be matched against the configured
+    persona source, or when the persona ``id_namespace`` disagrees with
+    the profiles' namespace. Subclasses PromptRenderError so existing
+    "fail loudly" handlers keep working.
+    """
+
+
+def _extract_profile_ids(profiles: Any) -> set[str] | None:
+    """Best-effort person-id extraction from a ``reset()`` profiles payload.
+
+    Supports ScenarioConfig-like objects (``profiles.persons``), dicts
+    with a ``"persons"`` list, plain ``person_id -> profile`` mappings,
+    and iterables of objects/dicts carrying ``person_id``. Returns
+    ``None`` when no recognizable id source exists.
+    """
+    if profiles is None:
+        return None
+    persons = getattr(profiles, "persons", None)
+    if persons is None:
+        if isinstance(profiles, dict):
+            if "persons" in profiles:
+                persons = profiles["persons"]
+            elif profiles and all(
+                isinstance(v, dict) for v in profiles.values()
+            ):
+                return {str(k) for k in profiles}
+            else:
+                return None
+        elif isinstance(profiles, (list, tuple, set, frozenset)):
+            persons = profiles
+        else:
+            return None
+    ids: set[str] = set()
+    for item in persons:
+        pid = getattr(item, "person_id", None)
+        if pid is None and isinstance(item, dict):
+            pid = item.get("person_id")
+        if pid is not None:
+            ids.add(str(pid))
+    return ids
+
+
 @dataclass
 class ComfortPolicyConfig:
     """Versioned behavior parameters for the LLM comfort policy."""
@@ -115,6 +190,15 @@ class ComfortPolicyConfig:
     temperature: float = 0.7
     max_tokens: int | None = 256
     deadline_s: float | None = None
+    # D10/D15: persona wiring. None disables the channel; otherwise
+    # PersonaConfig(path= or texts=, variant="original" (verbatim; the
+    # "revised" slot is a no-rewrite placeholder pending a dedicated
+    # revision spec), on_missing="error" (strict default; "skip" is only
+    # for named no-persona ablations), id_namespace for population check).
+    persona: PersonaConfig | None = None
+    # D13: request_terminal_opening / request_wcc_offset only enter the
+    # permitted list for device-mode experiments that enable this flag.
+    enable_equipment_actions: bool = False
 
 
 @dataclass
@@ -173,14 +257,47 @@ def _person_due_reasons(
     return reasons
 
 
-def _allowed_actions(p: PersonObservation) -> list[str]:
-    """Tool-visible actions: permitted ones plus the always-available hold."""
-    allowed = {a.value for a in p.control_permissions}
-    allowed.add(ActionType.HOLD.value)
-    return sorted(allowed)
+def _allowed_actions(
+    p: PersonObservation, cfg: ComfortPolicyConfig
+) -> list[str]:
+    """Tool-visible actions for this round (D13).
+
+    Permitted = control_permissions intersected with the round-1 action
+    set, plus the always-available ``hold``. Extended actions
+    (change_clothing / open_window / defer_appliance) are never offered;
+    terminal/WCC actions only when the device-mode experiment enabled
+    them via ``cfg.enable_equipment_actions``.
+    """
+    permitted = set(p.control_permissions)
+    allowed = permitted & ROUND1_ACTIONS
+    if cfg.enable_equipment_actions:
+        allowed |= permitted & EQUIPMENT_GATED_ACTIONS
+    allowed.add(ActionType.HOLD)
+    return sorted(a.value for a in allowed)
 
 
 def _tool_schema(allowed: list[str]) -> dict:
+    """Forced tool-call schema; only permitted value params are exposed."""
+    allowed_set = set(allowed)
+    properties: dict[str, Any] = {
+        "action_type": {"type": "string", "enum": allowed},
+        "reason": {"type": "string"},
+    }
+    if ActionType.REQUEST_LOCAL_SETPOINT.value in allowed_set:
+        properties["setpoint_C"] = {
+            "type": "number",
+            "description": "new room target in degC",
+        }
+    if ActionType.REQUEST_WCC_OFFSET.value in allowed_set:
+        properties["wcc_offset_K"] = {
+            "type": "number",
+            "description": "water-side curve offset in K",
+        }
+    if ActionType.REQUEST_TERMINAL_OPENING.value in allowed_set:
+        properties["terminal_opening"] = {
+            "type": "number",
+            "description": "terminal opening fraction",
+        }
     return {
         "type": "function",
         "function": {
@@ -192,16 +309,7 @@ def _tool_schema(allowed: list[str]) -> dict:
             ),
             "parameters": {
                 "type": "object",
-                "properties": {
-                    "action_type": {"type": "string", "enum": allowed},
-                    "setpoint_C": {
-                        "type": "number",
-                        "description": "new room target in degC",
-                    },
-                    "wcc_offset_K": {"type": "number"},
-                    "terminal_opening": {"type": "number"},
-                    "reason": {"type": "string"},
-                },
+                "properties": properties,
                 "required": ["action_type", "reason"],
             },
         },
@@ -217,9 +325,22 @@ def _require(cond: bool, what: str, person_id: str) -> None:
 
 
 def build_decision_prompt(
-    p: PersonObservation, reasons: list[str], template: str
+    p: PersonObservation,
+    reasons: list[str],
+    template: str,
+    *,
+    cfg: ComfortPolicyConfig | None = None,
+    persona_text: str | None = None,
 ) -> list[dict]:
-    """Render the comfort decision prompt; fails loudly on missing fields."""
+    """Render the comfort decision prompt; fails loudly on missing fields.
+
+    ``persona_text`` is the already-resolved biography block (D10); when
+    ``None`` the ``{persona_block}`` slot renders empty. The persona block
+    sits before the volatile situation lines so its stable prefix can be
+    provider-cached.
+    """
+    if cfg is None:
+        cfg = ComfortPolicyConfig()
     _require(p.presence is not None, "presence", p.person_id)
     _require(
         p.indoor_temperature_C is not None or p.sensation is not None,
@@ -254,8 +375,14 @@ def build_decision_prompt(
         if p.dr_event is not None
         else "none"
     )
-    allowed = _allowed_actions(p)
+    allowed = _allowed_actions(p, cfg)
+    persona_block = (
+        f"Resident background:\n{persona_text}\n\n"
+        if persona_text
+        else ""
+    )
     body = template.format(
+        persona_block=persona_block,
         person_id=p.person_id,
         household_id=p.household_id,
         current_activity=p.current_activity or "unknown",
@@ -330,10 +457,87 @@ class LLMResidentPolicy:
         self.run_id = run_id
         self.policy_kind = policy_kind
         self._persons: dict[str, _PersonState] = {}
+        # D10: persona library is loaded once at construction; a malformed
+        # persona config/path fails loudly here, not mid-decision.
+        self._personas: PersonaLibrary = (
+            load_personas(self.config.persona)
+            if self.config.persona is not None
+            else PersonaLibrary()
+        )
+
+    def _persona_text(self, p: PersonObservation) -> str | None:
+        """Resolve the biography block for one person (D10).
+
+        Missing persona data follows ``cfg.persona.on_missing``: ``skip``
+        omits the block, ``error`` raises PromptRenderError.
+        """
+        pcfg = self.config.persona
+        if pcfg is None:
+            return None
+        text = render_persona_block(
+            self._personas,
+            p.person_id,
+            variant=pcfg.variant,
+            low_C=p.comfort_reference.low_C,
+            high_C=p.comfort_reference.high_C,
+        )
+        if text is None and pcfg.on_missing == "error":
+            raise PromptRenderError(
+                f"no persona biography resolved for person {p.person_id!r} "
+                f"(persona.on_missing='error')"
+            )
+        return text
 
     # ---- protocol -------------------------------------------------------
     def reset(self, profiles: Any, seed_spec: Any) -> None:
         self._persons = {}
+        self._check_persona_consistency(profiles)
+
+    def _check_persona_consistency(self, profiles: Any) -> None:
+        """Verify persona coverage against the simulated population (D15).
+
+        Runs at ``reset()`` — chosen over first-use because a misconfigured
+        persona source is a wiring bug that must surface before any
+        decision/LLM call, not mid-run. Checks:
+
+        1. population namespace: if both ``profiles.id_namespace`` (or
+           dict key) and ``persona.id_namespace`` are set they must match —
+           the persona file and the profiles must describe the same
+           population.
+        2. id coverage: every profile person_id must resolve to a
+           biography in the persona library when ``on_missing="error"``
+           (the strict default). Extra persona entries are tolerated —
+           the source file is the full population of which a run may
+           simulate a subset.
+        """
+        pcfg = self.config.persona
+        if pcfg is None:
+            return
+        profile_ns = getattr(profiles, "id_namespace", None)
+        if profile_ns is None and isinstance(profiles, dict):
+            profile_ns = profiles.get("id_namespace")
+        if (
+            pcfg.id_namespace
+            and profile_ns
+            and str(pcfg.id_namespace) != str(profile_ns)
+        ):
+            raise PersonaConsistencyError(
+                f"persona id_namespace {pcfg.id_namespace!r} does not match "
+                f"profiles id_namespace {profile_ns!r} — persona source and "
+                "simulated profiles must describe the same population"
+            )
+        ids = _extract_profile_ids(profiles)
+        if ids is None:
+            raise PersonaConsistencyError(
+                "persona is configured but the profiles payload carries no "
+                "recognizable person ids; cannot verify persona coverage"
+            )
+        missing = sorted(ids - set(self._personas.texts))
+        if missing and pcfg.on_missing == "error":
+            raise PersonaConsistencyError(
+                f"persona id mismatch: profiles reference {missing} with no "
+                "biography in the persona source (on_missing='error')"
+            )
 
     def _state(self, person_id: str) -> _PersonState:
         return self._persons.setdefault(person_id, _PersonState())
@@ -396,9 +600,13 @@ class LLMResidentPolicy:
             st.last_decision_elapsed_s = observations.elapsed_s
             try:
                 messages = build_decision_prompt(
-                    p, reasons, cfg.prompt_template
+                    p,
+                    reasons,
+                    cfg.prompt_template,
+                    cfg=cfg,
+                    persona_text=self._persona_text(p),
                 )
-                allowed = _allowed_actions(p)
+                allowed = _allowed_actions(p, cfg)
                 result = await self.client.complete(
                     messages,
                     tools=[_tool_schema(allowed)],
