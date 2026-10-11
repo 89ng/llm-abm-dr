@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import pytest
 
-from conftest import (
+from ph_builders import (
     EquipmentMode,
     default_wcc,
     frame,

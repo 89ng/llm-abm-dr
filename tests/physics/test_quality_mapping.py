@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import pytest
 
-from conftest import ideal_household, param_set
+from ph_builders import ideal_household, param_set
 from urban_energy.contracts.enums import CarrierKind, EquipmentMode
 from urban_energy.parameters.thermal import (
     LEGACY_COMPAT_DEFAULTS,
@@ -123,7 +123,7 @@ def test_composite_source_without_shares_unknown() -> None:
 
 def test_capabilities_exposed_for_resolver() -> None:
     """The backend exposes which action types physically apply (P05 path)."""
-    from conftest import wcc_household, default_wcc
+    from ph_builders import wcc_household, default_wcc
     from urban_energy.parameters.thermal import BuildingThermalParams
 
     fixed = wcc_household("hf", EquipmentMode.WCC_FIXED_TERMINAL)

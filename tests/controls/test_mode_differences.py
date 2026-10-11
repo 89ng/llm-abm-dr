@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from conftest import (
+from ctl_builders import (
     EquipmentMode,
     default_wcc,
     frame,

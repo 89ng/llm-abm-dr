@@ -7,7 +7,7 @@ import math
 import numpy as np
 import pytest
 
-from conftest import (
+from ph_builders import (
     EquipmentMode,
     frame,
     hb_row,
