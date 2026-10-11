@@ -110,9 +110,11 @@ def make_policy(spec: Any, scenario: ScenarioConfig,
         return ScriptedFeedbackPolicy(params)
     if kind == "llm":
         return _make_llm_policy(spec, scenario, config_dir, repo_root)
+    if kind == "as1":
+        return _make_as1_policy(spec, scenario, config_dir, repo_root)
     raise ValueError(
         f"unknown resident policy {kind!r}; "
-        "supported: survey_feedback_v0, scripted_feedback, llm"
+        "supported: survey_feedback_v0, scripted_feedback, llm, as1"
     )
 
 
@@ -192,6 +194,80 @@ def _make_llm_policy(spec: dict, scenario: ScenarioConfig,
     )
     # exposed for offline verification (captured request bodies)
     policy.mock_endpoint = endpoint
+    return policy
+
+
+def _make_as1_policy(spec: dict, scenario: ScenarioConfig,
+                     config_dir, repo_root) -> Any:
+    """AS1 resident policy: real AgentSociety EnergyAgents (M1 integration).
+
+    ``closed_loop.policy.as1``:
+
+    - ``persona``: same shape as the LLM policy's persona block (``path``
+      resolved against config_dir/repo_root, or ``texts``); strict
+      ``on_missing='error'`` default.
+    - ``llm``: ``mode: scripted`` (default, offline) drives the vendored
+      ``atext_request`` surface with a deterministic handler;
+      ``mock_action`` sets the comfort-decision JSON payload.
+    - ``agent_params``: vendored ``SocietyAgentConfig`` overrides.
+    """
+    from ..behavior.llm.as1_runtime import (
+        AS1PolicyConfig,
+        AS1ResidentPolicy,
+        ScriptedAS1LLM,
+    )
+    from ..behavior.llm.persona import PersonaConfig
+    from ..behavior.llm.policy import ComfortPolicyConfig
+    from ..config import resolve_path
+
+    spec = spec or {}
+    persona_raw = spec.get("persona")
+    pcfg = None
+    if persona_raw:
+        pcfg = PersonaConfig(
+            path=(str(resolve_path(persona_raw["path"], config_dir, repo_root))
+                  if persona_raw.get("path") else None),
+            texts=persona_raw.get("texts"),
+            id_field=persona_raw.get("id_field", "id"),
+            text_field=persona_raw.get("text_field", "background_story"),
+            name_field=persona_raw.get("name_field", "name"),
+            variant=persona_raw.get("variant", "original"),
+            on_missing=persona_raw.get("on_missing", "error"),
+            id_namespace=persona_raw.get("id_namespace"),
+        )
+    llm_cfg = dict(spec.get("llm") or {})
+    mode = llm_cfg.get("mode", "scripted")
+    if mode != "scripted":
+        raise ValueError(
+            f"policy.llm.mode {mode!r} unsupported for as1; only the "
+            "offline scripted LLM double is wired this round")
+    scripted = ScriptedAS1LLM(
+        comfort_decision=llm_cfg.get("mock_action"),
+        guidance_option=llm_cfg.get("guidance_option", "Stay at home"),
+        plan=llm_cfg.get("plan"),
+    )
+    comfort_raw = dict(spec.get("comfort") or {})
+    comfort = ComfortPolicyConfig(
+        discomfort_trigger_s=int(
+            comfort_raw.get("discomfort_trigger_s", 1800)),
+        decision_cooldown_s=int(comfort_raw.get("decision_cooldown_s", 900)),
+        decision_validity_s=int(
+            comfort_raw.get("decision_validity_s", 1800)),
+        retry_backoff_s=int(comfort_raw.get("retry_backoff_s", 60)),
+        enable_equipment_actions=bool(
+            comfort_raw.get("enable_equipment_actions", False)),
+    )
+    policy = AS1ResidentPolicy(
+        AS1PolicyConfig(
+            persona=pcfg,
+            comfort=comfort,
+            agent_params=dict(spec.get("agent_params") or {}),
+        ),
+        llm=scripted,
+        run_id=scenario.run_id,
+    )
+    # exposed for offline verification (recorded outbound dialogs)
+    policy.scripted_llm = scripted
     return policy
 
 

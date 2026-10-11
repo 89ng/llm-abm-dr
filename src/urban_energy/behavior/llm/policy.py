@@ -276,6 +276,99 @@ def _person_due_reasons(
     return reasons
 
 
+def _compute_due_schedule(
+    persons: dict[str, "_PersonState"],
+    cfg: ComfortPolicyConfig,
+    observations: ObservationBatch,
+) -> tuple[list[str], dict[str, list[str]], int | None]:
+    """Shared due-person evaluation for LLM and AS1 resident policies.
+
+    Returns ``(due_person_ids, reasons_by_person, next_due_s)``. Cheap:
+    no LLM, no side effects besides ``setdefault`` on the per-person state
+    map (owned by the caller).
+    """
+    due: list[str] = []
+    reasons_by: dict[str, list[str]] = {}
+    next_due: int | None = None
+
+    # index trigger events by (person, event_id) so the same event is
+    # reported until decide() consumes it, but not twice afterwards
+    events_by_person: dict[str, list[SimEvent]] = {}
+    for ev in observations.events:
+        if (
+            ev.event_type in cfg.trigger_event_types
+            and ev.person_id is not None
+        ):
+            events_by_person.setdefault(ev.person_id, []).append(ev)
+
+    for p in observations.persons:
+        st = persons.setdefault(p.person_id, _PersonState())
+        person_events = [
+            f"event:{ev.event_type}"
+            for ev in events_by_person.get(p.person_id, [])
+            if ev.event_id not in st.seen_events
+        ]
+        reasons = _person_due_reasons(
+            p, st, cfg, observations.elapsed_s, person_events
+        )
+        if reasons:
+            due.append(p.person_id)
+            reasons_by[p.person_id] = reasons
+        else:
+            # not due now — report the earliest pending wake-up: the
+            # retry backoff after a failed call, or the cooldown
+            # boundary after a produced decision.
+            cands: list[int] = []
+            if (
+                st.retry_not_before_elapsed_s is not None
+                and st.retry_not_before_elapsed_s > observations.elapsed_s
+            ):
+                cands.append(st.retry_not_before_elapsed_s)
+            if st.last_decision_elapsed_s is not None:
+                remaining = cfg.decision_cooldown_s - (
+                    observations.elapsed_s - st.last_decision_elapsed_s
+                )
+                if remaining > 0:
+                    cands.append(observations.elapsed_s + remaining)
+            if cands:
+                cand = min(cands)
+                next_due = cand if next_due is None else min(next_due, cand)
+    return due, reasons_by, next_due
+
+
+def _consume_decision_triggers(
+    st: "_PersonState",
+    action: ActionType,
+    p: PersonObservation,
+    observations: ObservationBatch,
+    cfg: ComfortPolicyConfig,
+) -> None:
+    """Post-decision bookkeeping shared by LLM and AS1 policies.
+
+    A Decision was produced this checkpoint: start the cooldown, clear any
+    retry backoff and consume the one-shot triggers that were presented.
+    """
+    st.last_decision_elapsed_s = observations.elapsed_s
+    st.retry_not_before_elapsed_s = None
+    if action in (
+        ActionType.ACCEPT_DR,
+        ActionType.DECLINE_DR,
+        ActionType.WITHDRAW_DR,
+    ) and p.dr_event is not None:
+        st.responded_dr[p.dr_event.event_id] = action.value
+    if (
+        p.previous_action_outcome is not None
+        and p.previous_action_outcome.status == OutcomeStatus.REJECTED
+    ):
+        st.responded_outcomes.add(p.previous_action_outcome.request_id)
+    for ev in observations.events:
+        if (
+            ev.person_id == p.person_id
+            and ev.event_type in cfg.trigger_event_types
+        ):
+            st.seen_events.add(ev.event_id)
+
+
 def _allowed_actions(
     p: PersonObservation, cfg: ComfortPolicyConfig
 ) -> list[str]:
@@ -563,53 +656,9 @@ class LLMResidentPolicy:
 
     def advance(self, observations: ObservationBatch) -> DecisionSchedule:
         """Cheap per-checkpoint update; never calls the LLM."""
-        cfg = self.config
-        due: list[str] = []
-        reasons_by: dict[str, list[str]] = {}
-        next_due: int | None = None
-
-        # index trigger events by (person, event_id) so the same event is
-        # reported until decide() consumes it, but not twice afterwards
-        events_by_person: dict[str, list[SimEvent]] = {}
-        for ev in observations.events:
-            if (
-                ev.event_type in cfg.trigger_event_types
-                and ev.person_id is not None
-            ):
-                events_by_person.setdefault(ev.person_id, []).append(ev)
-
-        for p in observations.persons:
-            st = self._state(p.person_id)
-            person_events = [
-                f"event:{ev.event_type}"
-                for ev in events_by_person.get(p.person_id, [])
-                if ev.event_id not in st.seen_events
-            ]
-            reasons = _person_due_reasons(
-                p, st, cfg, observations.elapsed_s, person_events
-            )
-            if reasons:
-                due.append(p.person_id)
-                reasons_by[p.person_id] = reasons
-            else:
-                # not due now — report the earliest pending wake-up: the
-                # retry backoff after a failed call, or the cooldown
-                # boundary after a produced decision.
-                cands: list[int] = []
-                if (
-                    st.retry_not_before_elapsed_s is not None
-                    and st.retry_not_before_elapsed_s > observations.elapsed_s
-                ):
-                    cands.append(st.retry_not_before_elapsed_s)
-                if st.last_decision_elapsed_s is not None:
-                    remaining = cfg.decision_cooldown_s - (
-                        observations.elapsed_s - st.last_decision_elapsed_s
-                    )
-                    if remaining > 0:
-                        cands.append(observations.elapsed_s + remaining)
-                if cands:
-                    cand = min(cands)
-                    next_due = cand if next_due is None else min(next_due, cand)
+        due, reasons_by, next_due = _compute_due_schedule(
+            self._persons, self.config, observations
+        )
         return DecisionSchedule(
             due_person_ids=due,
             next_due_s=next_due,
@@ -709,28 +758,7 @@ class LLMResidentPolicy:
             # a Decision was produced this checkpoint: start the cooldown,
             # clear any retry backoff and consume the one-shot triggers
             # that were presented in the prompt.
-            st.last_decision_elapsed_s = observations.elapsed_s
-            st.retry_not_before_elapsed_s = None
-            if action in (
-                ActionType.ACCEPT_DR,
-                ActionType.DECLINE_DR,
-                ActionType.WITHDRAW_DR,
-            ) and p.dr_event is not None:
-                st.responded_dr[p.dr_event.event_id] = action.value
-            if (
-                p.previous_action_outcome is not None
-                and p.previous_action_outcome.status
-                == OutcomeStatus.REJECTED
-            ):
-                st.responded_outcomes.add(
-                    p.previous_action_outcome.request_id
-                )
-            for ev in observations.events:
-                if (
-                    ev.person_id == p.person_id
-                    and ev.event_type in cfg.trigger_event_types
-                ):
-                    st.seen_events.add(ev.event_id)
+            _consume_decision_triggers(st, action, p, observations, cfg)
         return DecisionBatch(
             schema_version=CONTRACT_VERSION,
             run_id=observations.run_id,
