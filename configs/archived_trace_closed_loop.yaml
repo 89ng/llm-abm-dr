@@ -1,0 +1,241 @@
+# M5 archived-trace closed loop: real rand48.csv activities (10 agents x 48h)
+# + survey_feedback_v0 online policy + M2 ideal-tracking physics.
+# Trace is LOCAL raw data (not committed); thermal params are declared
+# synthetic placeholders, NOT calibrated Lausanne values.
+
+scenario:
+  schema_version: "0.1"
+  run_id: cl-archived-10hh
+  mode: offline
+  calendar_start: "2025-01-31T08:00:01+01:00"
+  calendar_timezone: Europe/Zurich
+  id_namespace: archived_rand48
+  horizon_s: 172800         # full 48 h trace
+  decision_check_s: 300
+  physics_substep_s: 60
+  thermal_model: rc_1r1c
+  equipment_mode: ideal_room_tracking
+  behavior_source: archived_trace
+  resident_policy: survey_feedback_v0
+  seed_spec:
+    replicate_id: r000
+    base_seed: 41
+    channels: [traits, dr_event, comfort_hazard, adjustment]
+  permissions:
+    "1": [request_local_setpoint, accept_dr, decline_dr, withdraw_dr]
+    "2": [request_local_setpoint, accept_dr, decline_dr, withdraw_dr]
+    "3": [request_local_setpoint, accept_dr, decline_dr, withdraw_dr]
+    "4": [request_local_setpoint, accept_dr, decline_dr, withdraw_dr]
+    "5": [request_local_setpoint, accept_dr, decline_dr, withdraw_dr]
+    "6": [request_local_setpoint, accept_dr, decline_dr, withdraw_dr]
+    "7": [request_local_setpoint, accept_dr, decline_dr, withdraw_dr]
+    "8": [request_local_setpoint, accept_dr, decline_dr, withdraw_dr]
+    "9": [request_local_setpoint, accept_dr, decline_dr, withdraw_dr]
+    "10": [request_local_setpoint, accept_dr, decline_dr, withdraw_dr]
+  households:
+    - household_id: h001
+      building_id: b001
+      C_J_K: 10000000.0
+      UA_W_K: 100.0
+      initial_temperature_C: 18.4
+      initial_target_C: 18.4
+      heating_capacity_W: 3500.0
+      heating_source: heat_pump
+      cop: 3.5
+      cooling_enabled: false
+      parameter_source: synthetic_placeholder_not_calibrated
+    - household_id: h002
+      building_id: b001
+      C_J_K: 10000000.0
+      UA_W_K: 100.0
+      initial_temperature_C: 18.4
+      initial_target_C: 18.4
+      heating_capacity_W: 3500.0
+      heating_source: heat_pump
+      cop: 3.5
+      cooling_enabled: false
+      parameter_source: synthetic_placeholder_not_calibrated
+    - household_id: h003
+      building_id: b001
+      C_J_K: 10000000.0
+      UA_W_K: 100.0
+      initial_temperature_C: 18.4
+      initial_target_C: 18.4
+      heating_capacity_W: 3500.0
+      heating_source: heat_pump
+      cop: 3.5
+      cooling_enabled: false
+      parameter_source: synthetic_placeholder_not_calibrated
+    - household_id: h004
+      building_id: b001
+      C_J_K: 10000000.0
+      UA_W_K: 100.0
+      initial_temperature_C: 18.4
+      initial_target_C: 18.4
+      heating_capacity_W: 3500.0
+      heating_source: heat_pump
+      cop: 3.5
+      cooling_enabled: false
+      parameter_source: synthetic_placeholder_not_calibrated
+    - household_id: h005
+      building_id: b001
+      C_J_K: 10000000.0
+      UA_W_K: 100.0
+      initial_temperature_C: 18.4
+      initial_target_C: 18.4
+      heating_capacity_W: 3500.0
+      heating_source: heat_pump
+      cop: 3.5
+      cooling_enabled: false
+      parameter_source: synthetic_placeholder_not_calibrated
+    - household_id: h006
+      building_id: b001
+      C_J_K: 10000000.0
+      UA_W_K: 100.0
+      initial_temperature_C: 18.4
+      initial_target_C: 18.4
+      heating_capacity_W: 3500.0
+      heating_source: heat_pump
+      cop: 3.5
+      cooling_enabled: false
+      parameter_source: synthetic_placeholder_not_calibrated
+    - household_id: h007
+      building_id: b001
+      C_J_K: 10000000.0
+      UA_W_K: 100.0
+      initial_temperature_C: 18.4
+      initial_target_C: 18.4
+      heating_capacity_W: 3500.0
+      heating_source: heat_pump
+      cop: 3.5
+      cooling_enabled: false
+      parameter_source: synthetic_placeholder_not_calibrated
+    - household_id: h008
+      building_id: b001
+      C_J_K: 10000000.0
+      UA_W_K: 100.0
+      initial_temperature_C: 18.4
+      initial_target_C: 18.4
+      heating_capacity_W: 3500.0
+      heating_source: heat_pump
+      cop: 3.5
+      cooling_enabled: false
+      parameter_source: synthetic_placeholder_not_calibrated
+    - household_id: h009
+      building_id: b001
+      C_J_K: 10000000.0
+      UA_W_K: 100.0
+      initial_temperature_C: 18.4
+      initial_target_C: 18.4
+      heating_capacity_W: 3500.0
+      heating_source: heat_pump
+      cop: 3.5
+      cooling_enabled: false
+      parameter_source: synthetic_placeholder_not_calibrated
+    - household_id: h010
+      building_id: b001
+      C_J_K: 10000000.0
+      UA_W_K: 100.0
+      initial_temperature_C: 18.4
+      initial_target_C: 18.4
+      heating_capacity_W: 3500.0
+      heating_source: heat_pump
+      cop: 3.5
+      cooling_enabled: false
+      parameter_source: synthetic_placeholder_not_calibrated
+  persons:
+    - person_id: "1"
+      household_id: h001
+      T_pref_C: 20.0
+      comfort_low_C: 19.0
+      comfort_high_C: 22.0
+      trait_source: synthetic_fixture
+    - person_id: "2"
+      household_id: h002
+      T_pref_C: 20.0
+      comfort_low_C: 19.0
+      comfort_high_C: 22.0
+      trait_source: synthetic_fixture
+    - person_id: "3"
+      household_id: h003
+      T_pref_C: 20.0
+      comfort_low_C: 19.0
+      comfort_high_C: 22.0
+      trait_source: synthetic_fixture
+    - person_id: "4"
+      household_id: h004
+      T_pref_C: 20.0
+      comfort_low_C: 19.0
+      comfort_high_C: 22.0
+      trait_source: synthetic_fixture
+    - person_id: "5"
+      household_id: h005
+      T_pref_C: 20.0
+      comfort_low_C: 19.0
+      comfort_high_C: 22.0
+      trait_source: synthetic_fixture
+    - person_id: "6"
+      household_id: h006
+      T_pref_C: 20.0
+      comfort_low_C: 19.0
+      comfort_high_C: 22.0
+      trait_source: synthetic_fixture
+    - person_id: "7"
+      household_id: h007
+      T_pref_C: 20.0
+      comfort_low_C: 19.0
+      comfort_high_C: 22.0
+      trait_source: synthetic_fixture
+    - person_id: "8"
+      household_id: h008
+      T_pref_C: 20.0
+      comfort_low_C: 19.0
+      comfort_high_C: 22.0
+      trait_source: synthetic_fixture
+    - person_id: "9"
+      household_id: h009
+      T_pref_C: 20.0
+      comfort_low_C: 19.0
+      comfort_high_C: 22.0
+      trait_source: synthetic_fixture
+    - person_id: "10"
+      household_id: h010
+      T_pref_C: 20.0
+      comfort_low_C: 19.0
+      comfort_high_C: 22.0
+      trait_source: synthetic_fixture
+  weather:
+    outdoor_temperature_C: 0.0
+    solar_gain_W: 30.0
+    source: synthetic_constant
+  note: >
+    Activities/occupancy replayed from archived rand48.csv; thermal params are
+    declared placeholders pending real household parameters. Not a calibrated
+    run.
+
+closed_loop:
+  policy:
+    kind: survey_feedback_v0
+    params:
+      lambda0_default_per_h: 0.6
+      reaction_delay_s: 300
+      cooldown_s: 1800
+  source:
+    kind: archived_trace
+    path: "@root/data/local/raw/traces/rand48.csv"
+    source_run_id: rand48
+    source_origin_s: 28801
+    final_hold_s: 600
+    agent_to_household:
+      "1": "h001"
+      "2": "h002"
+      "3": "h003"
+      "4": "h004"
+      "5": "h005"
+      "6": "h006"
+      "7": "h007"
+      "8": "h008"
+      "9": "h009"
+      "10": "h010"
+
+outputs_dir: "@root/outputs"

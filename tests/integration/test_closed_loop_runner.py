@@ -145,3 +145,40 @@ def test_cli_config_loads_and_runs(tmp_path):
     assert status["status"] == "completed"
     assert (run_dir / "checkpoint.json").exists()
     assert (run_dir / "trace" / "validated_controls.jsonl").exists()
+
+
+# ------------------------------------------------------ archived trace path
+ARCHIVED_CONFIG = REPO / "configs" / "archived_trace_closed_loop.yaml"
+RAND48 = REPO / "data/local/raw/traces/rand48.csv"
+
+
+@pytest.mark.skipif(not RAND48.exists(),
+                    reason="local raw trace not available")
+def test_archived_trace_survey_closed_loop(tmp_path):
+    """Archived rand48 activities + survey_feedback_v0 + M2 physics.
+
+    Shortened horizon (4 h) for test speed; the full 48 h config is
+    exercised by `run --config configs/archived_trace_closed_loop.yaml`.
+    """
+    scenario, wiring = load_wiring(ARCHIVED_CONFIG)
+    scenario = scenario.model_copy(update={"horizon_s": 14400})
+    status = asyncio.run(run_closed_loop(
+        scenario=scenario, wiring=wiring, run_dir=tmp_path / "r",
+        config_dir=ARCHIVED_CONFIG.parent, repo_root=REPO))
+    assert status["status"] == "completed"
+
+    frames = _trace(tmp_path / "r", "behavior_frames")
+    assert len(frames) == 48
+    # real activity mapping: frames carry mapped codes and occupancy that
+    # differs across households (trace is real, not constant)
+    codes = {h.get("activity_code") for f in frames for h in f["households"]}
+    assert len(codes) > 3
+    occ = [h.get("occupants_present") for f in frames
+           for h in f["households"]]
+    assert 0 in occ and 1 in occ, "real trace must vary occupancy"
+    steps = _trace(tmp_path / "r", "step_results")
+    assert all(s["dt_s"] == 300 for s in steps)
+    fbs = _trace(tmp_path / "r", "feedback")
+    cs = fbs[-1]["persons"]
+    assert any((p["comfort_state"] or {}).get("occupied_degree_hours", 0)
+               is not None for p in cs)

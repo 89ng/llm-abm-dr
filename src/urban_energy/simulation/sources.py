@@ -131,6 +131,7 @@ def make_behavior_source(
             cfg = TraceAdapterConfig(
                 path=str(path),
                 source_run_id=spec.get("source_run_id", Path(str(path)).stem),
+                source_origin_s=int(spec.get("source_origin_s", 28801)),
                 final_hold_s=int(spec.get("final_hold_s", 600)),
                 agent_to_household=spec.get("agent_to_household"),
                 agent_to_building=spec.get("agent_to_building"),
