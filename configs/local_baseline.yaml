@@ -22,6 +22,7 @@ scenario:
   schema_version: "0.1"
   run_id: local-baseline-preflight
   mode: offline
+  calendar_start: "2025-01-31T08:00:00+01:00"
   calendar_timezone: Europe/Zurich
   horizon_s: 3600
   decision_check_s: 300

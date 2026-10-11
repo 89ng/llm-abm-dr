@@ -96,11 +96,13 @@ closed_loop:
       discomfort_trigger_s: 600
       decision_cooldown_s: 900
       retry_backoff_s: 60
-  source:
-    kind: as1                 # live activity: frames come from AS1 plans
-    activity_power_W: {}      # per canonical-activity W (defaults used)
+    # declared non-HVAC load model for the as1 activity source (an
+    # assumption, flagged as1_declared_load_model in every frame)
+    activity_power_W: {}
     base_load_W: 60.0
     default_activity_power_W: 100.0
+  source:
+    kind: as1                 # live activity: frames come from AS1 plans
   events:
     - event_id: cold-1
       event_type: comfort_breach

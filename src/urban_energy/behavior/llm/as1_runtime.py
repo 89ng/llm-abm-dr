@@ -919,6 +919,19 @@ class AS1ResidentPolicy:
         self._pre_forward_activity = {}
         self._household_of = {}
         self._building_of = {}
+        # household/building membership is known at reset from the profile
+        # records — the first as1_frame (before any advance) must already
+        # produce real household rows, not flagged placeholders (verifier F1)
+        profile_rows = (
+            profiles.get("persons", []) if isinstance(profiles, dict)
+            else list(profiles) if isinstance(profiles, list) else [])
+        for rec in profile_rows:
+            if isinstance(rec, dict):
+                pid = str(rec.get("person_id") or "")
+                if pid:
+                    self._household_of[pid] = str(
+                        rec.get("household_id") or pid)
+                    self._building_of[pid] = rec.get("building_id")
         self.coordinator_failures = []
         self._calendar_synced = False
         for pid in sorted(ids):

@@ -480,6 +480,10 @@ async def run_closed_loop(
 
     # authoritative calendar: absolute elapsed seconds re-rendered in the
     # declared scenario timezone (DST-safe; R2-02)
+    if scenario.calendar_start is None:
+        raise ValueError(
+            "scenario.calendar_start is required — observations carry "
+            "real calendar instants derived from it")
     cal_start = datetime.fromisoformat(scenario.calendar_start)
     cal_tz = ZoneInfo(scenario.calendar_timezone)
 
@@ -875,6 +879,11 @@ def load_wiring(path: Path) -> tuple[ScenarioConfig, dict[str, Any]]:
         raise ValueError(
             f"{Path(path).name}: unknown top-level config keys: {hints}")
     scenario = ScenarioConfig.model_validate(raw.get("scenario", raw))
+    if scenario.calendar_start is None:
+        raise ValueError(
+            f"{Path(path).name}: scenario.calendar_start is required "
+            "(closed-loop observations and weather anchoring need an "
+            "authoritative start timestamp)")
     wiring = dict(raw.get("closed_loop") or {})
     bad = set(wiring) - _WIRING_KEYS
     if bad:
