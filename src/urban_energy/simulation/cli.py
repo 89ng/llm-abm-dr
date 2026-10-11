@@ -217,6 +217,36 @@ def benchmark_offline(config_path: str) -> int:
     from .runner import policy_profiles
     shared_profiles = policy_profiles(wiring, scenario)
 
+    from .runner import _POLICY_FAMILY
+
+    def _declared_policy_for(kind: str) -> str:
+        """Map a concrete wiring kind to the scenario.resident_policy
+        declaration whose family contains it (as1 -> llm)."""
+        for declared, members in _POLICY_FAMILY.items():
+            if kind in members:
+                return declared
+        return kind
+
+    def _freeze_input_paths(node: Any) -> Any:
+        """Normalize config input paths to absolute at freeze time so the
+        effective config resolves identically from any cwd/run dir (R3-03).
+        ``resolve_path`` handles relative (vs the ORIGINAL config dir) and
+        ``@root/`` values."""
+        from ..config import resolve_path
+        if isinstance(node, dict):
+            out = {}
+            for k, v in node.items():
+                if isinstance(v, str) and (
+                        k == "path" or k.endswith("_path")
+                        or k == "outputs_dir"):
+                    out[k] = str(resolve_path(v, cfg.parent, root))
+                else:
+                    out[k] = _freeze_input_paths(v)
+            return out
+        if isinstance(node, list):
+            return [_freeze_input_paths(v) for v in node]
+        return node
+
     runs: list[dict] = []
     for i, pspec in enumerate(policies):
         # pin profiles into the arm's policy spec unless the arm explicitly
@@ -231,20 +261,35 @@ def benchmark_offline(config_path: str) -> int:
         arm = wiring | {"policy": arm_policy}
         arm_name = (pspec if isinstance(pspec, str)
                     else str(pspec.get("kind", f"arm{i}")))
+        arm_kind = (arm_policy.get("kind") if isinstance(arm_policy, dict)
+                    else arm_policy)
         run_dir = out_base / f"{scenario.run_id}-bench-{i}-{arm_name}"
         run_dir.mkdir(parents=True, exist_ok=True)
         # freeze the arm's EFFECTIVE config for resume + audit (R2-04):
-        # manifest points at this file, not the base benchmark config
-        arm_cfg = {"scenario": raw.get("scenario"),
-                   "closed_loop": arm,
-                   "outputs_dir": raw.get("outputs_dir")}
+        # manifest points at this file, not the base benchmark config.
+        # The scenario declaration is synced to the arm's policy family so
+        # the frozen file passes load_wiring's consistency check on its own
+        # (R3-02); input paths are normalized to absolute so resume reads
+        # the same inputs from the arm dir (R3-03).
+        arm_declared = _declared_policy_for(str(arm_kind))
+        from ..contracts import PolicyKind as _PK
+        try:
+            arm_scenario = scenario.model_copy(
+                update={"resident_policy": _PK(arm_declared)})
+        except ValueError:
+            arm_scenario = scenario  # unmapped kind: keep base declaration
+        arm_cfg = _freeze_input_paths(
+            {"scenario": yaml.safe_load(yaml.safe_dump(
+                 raw.get("scenario"))) | {"resident_policy": arm_declared},
+             "closed_loop": arm,
+             "outputs_dir": raw.get("outputs_dir")})
         eff_path = run_dir / "effective_config.yaml"
         eff_path.write_text(yaml.safe_dump(
             arm_cfg, sort_keys=False), encoding="utf-8")
-        _write_manifest(run_dir, eff_path, scenario, arm)
+        _write_manifest(run_dir, eff_path, arm_scenario, arm)
         try:
             status = asyncio.run(run_closed_loop(
-                scenario=scenario, wiring=arm, run_dir=run_dir,
+                scenario=arm_scenario, wiring=arm, run_dir=run_dir,
                 config_dir=cfg.parent, repo_root=root))
         except Exception as e:
             print(f"benchmark arm {arm_name!r} failed: {e}", file=sys.stderr)

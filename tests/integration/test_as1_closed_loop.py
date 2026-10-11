@@ -774,3 +774,75 @@ def test_as1_source_rejects_non_as1_policy(tmp_path):
         pass
     with pytest.raises(TypeError, match="as1_frame"):
         source.bind(NotAs1())
+
+
+# --------------------------------------------------------------------------
+# R3-06/R3-07: configured retry budget + init-failure resource cleanup
+# --------------------------------------------------------------------------
+
+def test_as1_max_attempts_honored_from_config(tmp_path):
+    """R3-06: policy.comfort.max_attempts bounds offer retries — wired 2
+    exhausts after 2 calls, 1 after a single call, and <1 is rejected."""
+    scenario = _scenario()
+
+    def build(n):
+        wiring = _wiring()
+        wiring["policy"]["comfort"] = {"max_attempts": n}
+        policy = make_policy(wiring["policy"], scenario, tmp_path, REPO)
+        policy.reset({"persons": [{"person_id": "1"},
+                                  {"person_id": "2"}]}, {})
+
+        def always_fail(text, opts):
+            if policy.llm.COMFORT_MARKER in text:
+                raise TimeoutError("persistent failure")
+            return policy.llm._default_response(text)
+        policy.llm.handler = always_fail
+        return policy
+
+    with pytest.raises(ValueError, match="max_attempts"):
+        bad = _wiring()
+        bad["policy"]["comfort"] = {"max_attempts": 0}
+        make_policy(bad["policy"], scenario, tmp_path, REPO)
+
+    for n in (1, 2):
+        policy = build(n)
+        try:
+            ev = SimEvent(event_id=f"e-n{n}", event_type="comfort_breach",
+                          effective_sim_s=0, person_id="1")
+            for tick, elapsed in enumerate((0, 300, 600, 900)):
+                asyncio.run(_drive_tick(
+                    policy, _obs(elapsed, tick,
+                                 events=[ev] if tick == 0 else [])))
+            assert len(_comfort_requests(policy)) == n, (
+                f"max_attempts={n} must stop after {n} calls")
+            fails = policy.coordinator_failures
+            assert len(fails) == 1 and fails[0]["attempts"] == n
+        finally:
+            policy.close()
+
+
+def test_as1_init_failure_closes_owned_policy(tmp_path):
+    """R3-07: when the RUNNER creates the AS1 policy and reset() fails
+    (missing persona record), the private agent loop thread is cleaned up —
+    repeated failing runs must not accumulate threads."""
+    import threading
+
+    scenario = _scenario()
+    recs = json.loads(PERSONA_PATH.read_text(encoding="utf-8"))
+    one = tmp_path / "personas-one.json"
+    one.write_text(json.dumps(
+        [r for r in recs if str(r["id"]) == "1"]), encoding="utf-8")
+    wiring = _wiring()
+    wiring["policy"]["persona"]["path"] = str(one)
+
+    baseline = {t.name for t in threading.enumerate()}
+    for i in range(3):
+        with pytest.raises(Exception):
+            asyncio.run(run_closed_loop(
+                scenario=scenario, wiring=dict(wiring),
+                run_dir=tmp_path / f"leak-{i}", config_dir=tmp_path,
+                repo_root=REPO))
+        leaked = [t.name for t in threading.enumerate()
+                  if t.name not in baseline]
+        assert not any("as1" in n for n in leaked), (
+            f"init failure left AS1 threads alive: {leaked}")

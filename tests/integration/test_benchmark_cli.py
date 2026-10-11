@@ -131,3 +131,142 @@ def test_resume_refuses_policy_kind_switch(tmp_path):
         eff.read_bytes()).hexdigest()
     (run_dir / "manifest.json").write_text(json.dumps(manifest))
     assert resume_offline(str(run_dir)) == 0
+
+
+# ---------------------------------------------------------------------------
+# R3-02/R3-03: heterogeneous benchmark arms — frozen config must pass
+# load_wiring on its own (scenario declaration synced to the arm's policy
+# family) and resolve its input paths from the arm directory.
+# ---------------------------------------------------------------------------
+
+LLM_SCENARIO = dict(
+    SCENARIO,
+    run_id="bench-hetero",
+    resident_policy="llm",
+    permissions={"1": ["request_local_setpoint"],
+                 "2": ["request_local_setpoint"]},
+    households=[
+        {"household_id": "h001", "C_J_K": 1e7, "UA_W_K": 100.0,
+         "initial_temperature_C": 18.4, "initial_target_C": 18.4,
+         "heating_capacity_W": 3500.0, "parameter_source": "synthetic"},
+        {"household_id": "h002", "C_J_K": 1e7, "UA_W_K": 100.0,
+         "initial_temperature_C": 18.4, "initial_target_C": 18.4,
+         "heating_capacity_W": 3500.0, "parameter_source": "synthetic"},
+    ],
+    persons=[
+        {"person_id": "1", "household_id": "h001",
+         "comfort_low_C": 19.0, "comfort_high_C": 22.0},
+        {"person_id": "2", "household_id": "h002",
+         "comfort_low_C": 19.0, "comfort_high_C": 22.0},
+    ],
+)
+
+PROFILES2 = [
+    dict(PROFILES[0], person_id="1", household_id="h001"),
+    dict(PROFILES[0], person_id="2", household_id="h002"),
+]
+
+_LLM_POLICY = {
+    "kind": "llm",
+    "persona": {"path": "@root/data/fixtures/synthetic/personas/"
+                        "two_residents.json",
+                "variant": "original", "on_missing": "error"},
+    "llm": {"mode": "mock", "model": "mock-model",
+            "mock_action": {"action_type": "request_local_setpoint",
+                            "setpoint_C": 20.5, "reason": "review"}},
+}
+
+
+def _hetero_cfg(tmp_path: Path, persona_path: str) -> Path:
+    import copy
+    pol = copy.deepcopy(_LLM_POLICY)
+    if persona_path is not None:
+        pol["persona"]["path"] = persona_path
+    cfg = {
+        "scenario": LLM_SCENARIO,
+        "closed_loop": {
+            "policy": pol,
+            "source": {"kind": "synthetic_constant", "occupants_present": 1,
+                       "activity_code": "leisure_home",
+                       "non_hvac_electric_power_W": 100.0},
+            "benchmark": {"policies": [
+                copy.deepcopy(_LLM_POLICY),
+                {"kind": "survey_feedback_v0", "profiles": PROFILES2,
+                 "params": {"reaction_delay_s": 0}},
+            ]},
+        },
+        "outputs_dir": str(tmp_path / "out"),
+    }
+    p = tmp_path / "bench.yaml"
+    p.write_text(yaml.safe_dump(cfg, sort_keys=False))
+    return p
+
+
+def _partial_benchmark(cfg: Path, monkeypatch, ticks: int = 1) -> int:
+    import urban_energy.simulation.cli as cli
+    orig = cli.run_closed_loop
+
+    async def partial(**kw):
+        kw["max_ticks"] = ticks
+        return await orig(**kw)
+    monkeypatch.setattr(cli, "run_closed_loop", partial)
+    try:
+        return cli.benchmark_offline(str(cfg))
+    finally:
+        monkeypatch.setattr(cli, "run_closed_loop", orig)
+
+
+def test_heterogeneous_arms_resume_with_own_identity(tmp_path, monkeypatch):
+    """R3-02: an LLM-declared base config produces llm + survey arms whose
+    frozen configs declare the ARM's family and resume independently."""
+    rc = _partial_benchmark(_hetero_cfg(tmp_path, None), monkeypatch)
+    assert rc == 1, "all arms partial under the forced max_ticks"
+    arms = sorted((tmp_path / "out").glob("bench-hetero-bench-*"))
+    assert len(arms) == 2
+    for arm in arms:
+        eff = yaml.safe_load((arm / "effective_config.yaml").read_text())
+        kind = eff["closed_loop"]["policy"]["kind"]
+        declared = eff["scenario"]["resident_policy"]
+        if kind == "survey_feedback_v0":
+            assert declared == "survey_feedback_v0"
+        else:
+            assert declared == "llm"
+        # frozen file is loadable on its own and resumes to completion
+        from urban_energy.simulation.runner import load_wiring
+        load_wiring(arm / "effective_config.yaml")
+        assert resume_offline(str(arm)) == 0, arm.name
+        status = json.loads((arm / "status.json").read_text())
+        assert status["status"] == "completed"
+        assert status["policy"] == kind
+
+
+def test_frozen_config_resolves_input_paths(tmp_path, monkeypatch):
+    """R3-03: a relative persona path in the base config is normalized to
+    absolute in each arm's frozen config — resume resolves the SAME input
+    from inside the arm directory regardless of cwd."""
+    personas = tmp_path / "personas.json"
+    personas.write_text(json.dumps([
+        {"id": "1", "name": "R1",
+         "background_story": "fictional resident one"},
+        {"id": "2", "name": "R2",
+         "background_story": "fictional resident two"},
+    ]))
+    cfg = _hetero_cfg(tmp_path, "personas.json")
+    import copy, urban_energy.simulation.cli as cli
+    raw = yaml.safe_load(cfg.read_text())
+    raw["closed_loop"]["benchmark"] = {
+        "policies": [copy.deepcopy(_LLM_POLICY)]}
+    raw["closed_loop"]["benchmark"]["policies"][0][
+        "persona"] = {"path": "personas.json"}
+    cfg.write_text(yaml.safe_dump(raw, sort_keys=False))
+
+    assert _partial_benchmark(cfg, monkeypatch) == 1  # forced partial
+    arms = list((tmp_path / "out").glob("bench-hetero-bench-*"))
+    assert len(arms) == 1
+    eff = yaml.safe_load(
+        (arms[0] / "effective_config.yaml").read_text())
+    frozen_path = eff["closed_loop"]["policy"]["persona"]["path"]
+    assert Path(frozen_path).is_absolute()
+    assert Path(frozen_path) == personas.resolve()
+    # resume from inside the arm dir resolves the original input file
+    assert resume_offline(str(arms[0])) == 0

@@ -315,6 +315,25 @@ def test_observation_delta_survives_resume(tmp_path):
     assert at700[-1]["observation_delta_s"] == 100
 
 
+def test_message_tick_identity_aligned_across_split(tmp_path):
+    """R3-04: the coordinator assigns tick ids — behavior_frames,
+    observations, decisions and step_results share the same monotonic
+    sequence even when a mid-interval event split changes dt."""
+    scenario = _scenario_dict() | {"horizon_s": 1300}
+    wiring = _wiring()
+    wiring["events"] = [{"event_id": "split-700",
+                         "event_type": "review_split",
+                         "effective_sim_s": 700, "person_id": "p001"}]
+    _run(tmp_path, wiring, name="ticks", scenario_dict=scenario)
+    run_dir = tmp_path / "ticks"
+    expected = list(range(5))
+    for name in ("behavior_frames", "observations", "step_results"):
+        ticks = [r["tick_id"] for r in _trace(run_dir, name)]
+        assert ticks == expected, f"{name} ticks {ticks} != {expected}"
+    batches = _trace(run_dir, "decision_batches")
+    assert [b["tick_id"] for b in batches] == expected
+
+
 def test_calendar_time_tracks_elapsed(tmp_path):
     """R2-02: calendar_time = calendar_start + elapsed in the declared tz."""
     from datetime import datetime

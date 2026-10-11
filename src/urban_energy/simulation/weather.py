@@ -75,6 +75,7 @@ class EpwWeatherProvider:
         calendar_start_iso: str | None,
         *,
         std_utc_offset_h: float | None = None,
+        calendar_start_dt: datetime | None = None,
         emit_ghi: bool = True,
         provenance: str | None = None,
     ) -> None:
@@ -85,7 +86,14 @@ class EpwWeatherProvider:
             loc_off = (epw.location or {}).get("gmt_offset_h")
             offset = float(loc_off) if loc_off is not None else 1.0
         self._std_tz = timezone(timedelta(hours=offset))
-        self._start = self._parse_start(calendar_start_iso)
+        if calendar_start_dt is not None:
+            if calendar_start_dt.tzinfo is None:
+                raise ValueError(
+                    "calendar_start_dt must be timezone-aware — the "
+                    "coordinator resolves the single authoritative anchor")
+            self._start = calendar_start_dt.astimezone(self._std_tz)
+        else:
+            self._start = self._parse_start(calendar_start_iso)
         self._provenance = provenance or f"epw:{Path(epw.path).name}"
         # loaded-input identity, frozen at load: describe() must report what
         # was actually parsed, not re-read a file that may change mid-run
@@ -169,8 +177,14 @@ def make_weather_provider(
     repo_root,
     household_overrides: dict | None = None,
     thermal_params: Any | None = None,
+    calendar_start_dt: datetime | None = None,
 ) -> Any:
     """Build the run's WeatherProvider.
+
+    ``calendar_start_dt``: the coordinator's single aware anchor. When
+    provided it overrides ``scenario.calendar_start`` interpretation so a
+    naive (DST-bearing) declared start cannot be reinterpreted as fixed
+    standard time here (R3-05).
 
     ``scenario.weather.epw_path`` set → EPW mode (time-varying). Otherwise a
     declared constant slice. ``closed_loop.weather:`` may hold:
@@ -229,6 +243,7 @@ def make_weather_provider(
         return EpwWeatherProvider(
             epw, scenario.calendar_start,
             std_utc_offset_h=wspec.get("std_utc_offset_h"),
+            calendar_start_dt=calendar_start_dt,
             emit_ghi=(solar == "ghi_times_aperture"),
             provenance=f"epw:{path.name}"
                        f"|sha256:{hashlib.sha256(path.read_bytes()).hexdigest()[:12]}")

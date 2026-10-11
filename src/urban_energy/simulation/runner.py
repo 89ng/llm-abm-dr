@@ -251,6 +251,12 @@ def _make_as1_policy(spec: dict, scenario: ScenarioConfig,
         plan=llm_cfg.get("plan"),
     )
     comfort_raw = dict(spec.get("comfort") or {})
+    max_attempts = int(comfort_raw.get("max_attempts", 3))
+    if max_attempts < 1:
+        raise ValueError(
+            "policy.comfort.max_attempts must be >= 1 — it bounds how many "
+            "times a one-shot comfort offer may be retried before the "
+            "coordinator sees an exhaustion failure")
     comfort = ComfortPolicyConfig(
         discomfort_trigger_s=int(
             comfort_raw.get("discomfort_trigger_s", 1800)),
@@ -258,6 +264,7 @@ def _make_as1_policy(spec: dict, scenario: ScenarioConfig,
         decision_validity_s=int(
             comfort_raw.get("decision_validity_s", 1800)),
         retry_backoff_s=int(comfort_raw.get("retry_backoff_s", 60)),
+        max_attempts=max_attempts,
         enable_equipment_actions=bool(
             comfort_raw.get("enable_equipment_actions", False)),
     )
@@ -345,6 +352,26 @@ def _due_events(wiring: dict, elapsed_s: int, dt_s: int) -> list[SimEvent]:
 # ------------------------------------------------------------------ runner
 
 
+async def _close_owned_policy(policy: Any) -> None:
+    """Close a runner-created policy and any client it owns.
+
+    Called on every exit path — normal completion, halt, loop errors and
+    initialization failures — so AS1's private loop/thread cannot leak
+    (R3-07). Injected policies are the caller's responsibility and are
+    never passed here.
+    """
+    closer = getattr(policy, "aclose", None)
+    if closer is None:
+        closer = getattr(policy, "close", None)
+    if closer is not None:
+        maybe = closer()
+        if inspect.iscoroutine(maybe):
+            await maybe
+    client = getattr(policy, "client", None)
+    if client is not None and hasattr(client, "aclose"):
+        await client.aclose()
+
+
 async def run_closed_loop(
     *,
     scenario: ScenarioConfig,
@@ -415,141 +442,157 @@ async def run_closed_loop(
     source.reset(scenario)
 
     owns_policy = policy is None
-    if owns_policy:
-        policy = make_policy(wiring.get("policy", "survey_feedback_v0"),
-                             scenario, config_dir, repo_root)
-    # full SeedSpec passes through: wiring.seed_spec wins, else the
-    # scenario's declared spec (incl. replicate_id and channels — R2-05).
-    # wiring.replicate_id remains a deprecated shorthand override.
-    if wiring.get("seed_spec"):
-        seed_spec = dict(wiring["seed_spec"])
-    else:
-        seed_spec = scenario.seed_spec.model_dump()
-        if wiring.get("replicate_id"):
-            seed_spec["replicate_id"] = wiring["replicate_id"]
-    # D11: the same profile records feed every policy kind. The LLM policy
-    # only needs ids + namespace for the persona consistency check (D15);
-    # the survey policy consumes the full trait records.
-    profs = policy_profiles(wiring, scenario)
-    from ..contracts import PolicyKind as _PolicyKind
-    if getattr(policy, "policy_kind", None) == _PolicyKind.LLM:
-        policy.reset({"persons": profs,
-                      "id_namespace": scenario.id_namespace}, seed_spec)
-    else:
-        policy.reset(profs, seed_spec)
+    try:
+        if owns_policy:
+            policy = make_policy(wiring.get("policy", "survey_feedback_v0"),
+                                 scenario, config_dir, repo_root)
+        # full SeedSpec passes through: wiring.seed_spec wins, else the
+        # scenario's declared spec (incl. replicate_id and channels — R2-05).
+        # wiring.replicate_id remains a deprecated shorthand override.
+        if wiring.get("seed_spec"):
+            seed_spec = dict(wiring["seed_spec"])
+        else:
+            seed_spec = scenario.seed_spec.model_dump()
+            if wiring.get("replicate_id"):
+                seed_spec["replicate_id"] = wiring["replicate_id"]
+        # D11: the same profile records feed every policy kind. The LLM policy
+        # only needs ids + namespace for the persona consistency check (D15);
+        # the survey policy consumes the full trait records.
+        profs = policy_profiles(wiring, scenario)
+        from ..contracts import PolicyKind as _PolicyKind
+        if getattr(policy, "policy_kind", None) == _PolicyKind.LLM:
+            policy.reset({"persons": profs,
+                          "id_namespace": scenario.id_namespace}, seed_spec)
+        else:
+            policy.reset(profs, seed_spec)
 
-    # source kind "as1": frames come from the policy's live agent state
-    if hasattr(source, "bind"):
-        source.bind(policy)
+        # source kind "as1": frames come from the policy's live agent state
+        if hasattr(source, "bind"):
+            source.bind(policy)
 
-    caps = params.capabilities()
-    person_caps: dict[str, list[ActionType]] = {}
-    hh_of = {h.household_id: h for h in scenario.households}
-    for p in scenario.persons:
-        # A person's effective capabilities = household-level actions +
-        # building-level actions on their building (WCC offset lives in
-        # building_actions — review A D5).
-        acts = list(caps.household_actions.get(p.household_id, []))
-        bid = hh_of[p.household_id].building_id
-        acts += caps.building_actions.get(bid, [])
-        # HOLD is the no-op: implicitly available to every resident even
-        # when not listed in scenario permissions.
-        if ActionType.HOLD not in acts:
-            acts.append(ActionType.HOLD)
-        person_caps[p.person_id] = sorted(set(acts), key=lambda a: a.value)
-    wiring = dict(wiring)
-    wiring["_person_ids"] = [p.person_id for p in scenario.persons]
+        caps = params.capabilities()
+        person_caps: dict[str, list[ActionType]] = {}
+        hh_of = {h.household_id: h for h in scenario.households}
+        for p in scenario.persons:
+            # A person's effective capabilities = household-level actions +
+            # building-level actions on their building (WCC offset lives in
+            # building_actions — review A D5).
+            acts = list(caps.household_actions.get(p.household_id, []))
+            bid = hh_of[p.household_id].building_id
+            acts += caps.building_actions.get(bid, [])
+            # HOLD is the no-op: implicitly available to every resident even
+            # when not listed in scenario permissions.
+            if ActionType.HOLD not in acts:
+                acts.append(ActionType.HOLD)
+            person_caps[p.person_id] = sorted(set(acts), key=lambda a: a.value)
+        wiring = dict(wiring)
+        wiring["_person_ids"] = [p.person_id for p in scenario.persons]
 
-    # Interval boundaries (spec: DR arrivals, event times and control
-    # expiries must split the integration interval — review A D11).
-    static_boundaries: set[int] = set()
-    for d in wiring.get("dr_events", []):
-        for k in ("start_s", "end_s"):
-            if d.get(k) is not None:
-                static_boundaries.add(int(d[k]))
-    for e in wiring.get("events", []):
-        v = e.get("effective_sim_s")
-        if v is not None:
-            static_boundaries.add(int(v))
+        # Interval boundaries (spec: DR arrivals, event times and control
+        # expiries must split the integration interval — review A D11).
+        static_boundaries: set[int] = set()
+        for d in wiring.get("dr_events", []):
+            for k in ("start_s", "end_s"):
+                if d.get(k) is not None:
+                    static_boundaries.add(int(d[k]))
+        for e in wiring.get("events", []):
+            v = e.get("effective_sim_s")
+            if v is not None:
+                static_boundaries.add(int(v))
 
-    # weather: constant (declared) or EPW (time-varying per interval)
-    from .weather import make_weather_provider
-    weather_provider = make_weather_provider(
-        scenario, wiring, config_dir, repo_root,
-        household_overrides=overrides, thermal_params=params)
+        # authoritative calendar: ONE aware anchor shared by every component.
+        # A naive calendar_start means local wall time in the declared
+        # calendar_timezone (DST-aware); the same instant feeds observations
+        # and the EPW provider so a summer naive start cannot be interpreted
+        # as standard time downstream (R3-05).
+        if scenario.calendar_start is None:
+            raise ValueError(
+                "scenario.calendar_start is required — observations carry "
+                "real calendar instants derived from it")
+        cal_start = datetime.fromisoformat(scenario.calendar_start)
+        cal_tz = ZoneInfo(scenario.calendar_timezone)
+        cal_anchor = (cal_start if cal_start.tzinfo
+                      else cal_start.replace(tzinfo=cal_tz))
 
-    # authoritative calendar: absolute elapsed seconds re-rendered in the
-    # declared scenario timezone (DST-safe; R2-02)
-    if scenario.calendar_start is None:
-        raise ValueError(
-            "scenario.calendar_start is required — observations carry "
-            "real calendar instants derived from it")
-    cal_start = datetime.fromisoformat(scenario.calendar_start)
-    cal_tz = ZoneInfo(scenario.calendar_timezone)
+        # weather: constant (declared) or EPW (time-varying per interval)
+        from .weather import make_weather_provider
+        weather_provider = make_weather_provider(
+            scenario, wiring, config_dir, repo_root,
+            household_overrides=overrides, thermal_params=params,
+            calendar_start_dt=cal_anchor)
 
-    def _calendar_at(elapsed_s: int) -> str:
-        anchor = cal_start if cal_start.tzinfo else cal_start.replace(tzinfo=cal_tz)
-        return (anchor.astimezone(timezone.utc) + timedelta(seconds=elapsed_s)
-                ).astimezone(cal_tz).isoformat()
+        def _calendar_at(elapsed_s: int) -> str:
+            return (cal_anchor.astimezone(timezone.utc)
+                    + timedelta(seconds=elapsed_s)).astimezone(cal_tz).isoformat()
 
-    # --- resume ------------------------------------------------------------
-    comfort_map: dict[str, ComfortState] = {
-        p.person_id: ComfortState() for p in scenario.persons
-    }
-    last_outcomes: dict[str, ActionOutcome] = {}
-    start_tick = 0
-    elapsed0 = 0
-    first_failure: str | None = None
-    prev_snapshot: str | None = None
-    control_expiries: set[int] = set()
-    if resume_state:
-        backend.restore(resume_state["thermal_backend"])
-        if resume_state.get("comfort_map"):
-            comfort_map = {
-                pid: ComfortState.model_validate(cs)
-                for pid, cs in resume_state["comfort_map"].items()
-            }
-        comfort.restore(resume_state.get("comfort_evaluator", {}))
-        policy.restore(resume_state["resident_policy"])
-        source.restore(resume_state.get("behavior_source", {}))
-        if resume_state.get("action_resolver"):
-            resolver.restore(resume_state["action_resolver"])
-        last_outcomes = {
-            pid: ActionOutcome.model_validate(o)
-            for pid, o in resume_state.get("last_outcomes", {}).items()
+        # --- resume ------------------------------------------------------------
+        comfort_map: dict[str, ComfortState] = {
+            p.person_id: ComfortState() for p in scenario.persons
         }
-        start_tick = int(resume_state["tick"]) + 1
-        elapsed0 = int(resume_state.get("elapsed_s", start_tick * dt))
-        first_failure = resume_state.get("first_failure")
-        prev_snapshot = f"{run_id}:{start_tick - 1}" if start_tick else None
-        control_expiries = set(
-            int(v) for v in resume_state.get("control_expiries_s", []))
-        last_completed_delta = int(resume_state.get("last_completed_delta_s", dt))
-        # weather identity bound at each checkpoint: resume must see the
-        # same loaded input (R2-06). describe() reports load-time identity.
-        weather_now = weather_provider.describe()
-        weather_cp = resume_state.get("weather")
-        if weather_cp is None:
-            raise ValueError(
-                "resume refused: checkpoint predates weather-identity "
-                "binding; cannot verify unchanged input")
-        diffs = {k: (weather_cp.get(k), weather_now.get(k))
-                 for k in set(weather_cp) | set(weather_now)
-                 if weather_cp.get(k) != weather_now.get(k)}
-        if diffs:
-            raise ValueError(
-                f"resume refused: weather input changed since checkpoint "
-                f"{diffs}")
-        emit("checkpoints", {"resumed_from_tick": int(resume_state["tick"]),
-                             "elapsed_s": elapsed0})
-        log.info("resumed at tick %d (elapsed_s=%d)", start_tick, elapsed0)
-    else:
-        last_completed_delta = 0
+        last_outcomes: dict[str, ActionOutcome] = {}
+        start_tick = 0
+        elapsed0 = 0
+        first_failure: str | None = None
+        prev_snapshot: str | None = None
+        control_expiries: set[int] = set()
+        if resume_state:
+            backend.restore(resume_state["thermal_backend"])
+            if resume_state.get("comfort_map"):
+                comfort_map = {
+                    pid: ComfortState.model_validate(cs)
+                    for pid, cs in resume_state["comfort_map"].items()
+                }
+            comfort.restore(resume_state.get("comfort_evaluator", {}))
+            policy.restore(resume_state["resident_policy"])
+            source.restore(resume_state.get("behavior_source", {}))
+            if resume_state.get("action_resolver"):
+                resolver.restore(resume_state["action_resolver"])
+            last_outcomes = {
+                pid: ActionOutcome.model_validate(o)
+                for pid, o in resume_state.get("last_outcomes", {}).items()
+            }
+            start_tick = int(resume_state["tick"]) + 1
+            elapsed0 = int(resume_state.get("elapsed_s", start_tick * dt))
+            first_failure = resume_state.get("first_failure")
+            prev_snapshot = f"{run_id}:{start_tick - 1}" if start_tick else None
+            control_expiries = set(
+                int(v) for v in resume_state.get("control_expiries_s", []))
+            last_completed_delta = int(resume_state.get("last_completed_delta_s", dt))
+            # weather identity bound at each checkpoint: resume must see the
+            # same loaded input (R2-06). describe() reports load-time identity.
+            weather_now = weather_provider.describe()
+            weather_cp = resume_state.get("weather")
+            if weather_cp is None:
+                raise ValueError(
+                    "resume refused: checkpoint predates weather-identity "
+                    "binding; cannot verify unchanged input")
+            diffs = {k: (weather_cp.get(k), weather_now.get(k))
+                     for k in set(weather_cp) | set(weather_now)
+                     if weather_cp.get(k) != weather_now.get(k)}
+            if diffs:
+                raise ValueError(
+                    f"resume refused: weather input changed since checkpoint "
+                    f"{diffs}")
+            emit("checkpoints", {"resumed_from_tick": int(resume_state["tick"]),
+                                 "elapsed_s": elapsed0})
+            log.info("resumed at tick %d (elapsed_s=%d)", start_tick, elapsed0)
+        else:
+            last_completed_delta = 0
 
-    step_count = 0
-    energy_violations = 0
-    tick = start_tick
-    t = elapsed0
+        step_count = 0
+        energy_violations = 0
+        tick = start_tick
+        t = elapsed0
+    except BaseException:
+        # init failure after policy construction (reset, source bind,
+        # weather init, resume validation — R3-07): the runner owns
+        # and must close it before propagating.
+        if owns_policy:
+            try:
+                await _close_owned_policy(policy)
+            except Exception:
+                pass
+        raise
     try:
         while t < horizon:
             # variable dt: split the interval at the nearest upcoming boundary
@@ -558,8 +601,13 @@ async def run_closed_loop(
             dt_eff = int(min(dt, horizon - t, min(future) - t if future else dt))
             snapshot_id = f"{run_id}:{tick}"
 
-            # 1. behavior frame (frozen input for this interval)
-            frame = await source.frame(t, dt_eff)
+            # 1. behavior frame (frozen input for this interval). The
+            # coordinator is the single authority on message tick identity:
+            # sources must not derive tick_id from elapsed/dt — variable-dt
+            # interval splitting (DR arrivals, control expiry, short tails)
+            # would regress it (R3-04). Override whatever the source set.
+            frame = (await source.frame(t, dt_eff)).model_copy(
+                update={"tick_id": tick})
             emit("behavior_frames", frame)
             beh = {h.household_id: h for h in frame.households}
             bstate = backend.state
@@ -787,16 +835,7 @@ async def run_closed_loop(
         # and follow-up calls — as1 tests do exactly that); the runner only
         # closes what it created itself
         if owns_policy:
-            closer = getattr(policy, "aclose", None)
-            if closer is None:
-                closer = getattr(policy, "close", None)
-            if closer is not None:
-                maybe = closer()
-                if inspect.iscoroutine(maybe):
-                    await maybe
-            client = getattr(policy, "client", None)
-            if client is not None and hasattr(client, "aclose"):
-                await client.aclose()
+            await _close_owned_policy(policy)
 
     status = {
         "run_id": run_id,

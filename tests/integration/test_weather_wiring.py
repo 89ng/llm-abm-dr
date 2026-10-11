@@ -152,6 +152,75 @@ def test_epw_closed_loop_consumes_varying_weather(tmp_path):
     assert len(hours) >= 2, "weather provenance must advance through EPW cells"
 
 
+def test_naive_start_shares_coordinator_aware_anchor(epw):
+    """R3-05: naive 12:00 on a summer day means 12:00 local wall time in the
+    declared tz (CEST, +02) — i.e. standard-time 11:00. The provider must
+    consume the coordinator's aware anchor, not re-attach fixed +01."""
+    from zoneinfo import ZoneInfo
+    aware = datetime(2025, 7, 15, 12, 0,
+                     tzinfo=ZoneInfo("Europe/Zurich"))
+    p = EpwWeatherProvider(epw, "2025-07-15T12:00:00",
+                           calendar_start_dt=aware)
+    s = p.slice_at(0, 3600)
+    # [11:00,12:00) standard time -> EPW hour index 11
+    assert s.outdoor_temperature_C == pytest.approx(
+        epw.at(7, 15, 11).dry_bulb_C)
+    # a naive datetime must not be accepted as the shared anchor
+    with pytest.raises(ValueError, match="timezone-aware"):
+        EpwWeatherProvider(epw, "2025-07-15T12:00:00",
+                           calendar_start_dt=datetime(2025, 7, 15, 12, 0))
+
+
+def test_runner_naive_summer_start_reads_dst_correct_cell(epw, tmp_path):
+    """R3-05 end-to-end: calendar_start without offset + Europe/Zurich —
+    the first observation renders +02:00 and the EPW read is the
+    standard-time-11 cell, not hour 12."""
+    from urban_energy.simulation.runner import run_closed_loop
+    from urban_energy.contracts import ScenarioConfig
+
+    epw_copy = tmp_path / "run.epw"
+    epw_copy.write_text(Path(epw.path).read_text())
+    sc = ScenarioConfig.model_validate({
+        "schema_version": "0.1", "run_id": "naive-summer",
+        "horizon_s": 600, "decision_check_s": 300, "physics_substep_s": 60,
+        "calendar_start": "2025-07-15T12:00:00",   # naive: local Zurich time
+        "calendar_timezone": "Europe/Zurich",
+        "equipment_mode": "ideal_room_tracking",
+        "behavior_source": "synthetic_fixture",
+        "resident_policy": "survey_feedback_v0",
+        "households": [{"household_id": "h1", "C_J_K": 1e7, "UA_W_K": 100.0,
+                        "initial_temperature_C": 18.0,
+                        "initial_target_C": 18.0,
+                        "heating_capacity_W": 3000.0}],
+        "persons": [{"person_id": "p1", "household_id": "h1"}],
+        "weather": {"epw_path": str(epw_copy)},
+    })
+    wiring = {"policy": "survey_feedback_v0",
+              "source": "synthetic_constant",
+              "weather": {"solar": "off"}}
+    asyncio.run(run_closed_loop(
+        scenario=sc, wiring=wiring, run_dir=tmp_path / "r",
+        config_dir=tmp_path, repo_root=tmp_path))
+    obs = [json.loads(l) for l in
+           (tmp_path / "r" / "trace" / "observations.jsonl")
+           .read_text().splitlines()]
+    assert obs[0]["calendar_time"] == "2025-07-15T12:00:00+02:00"
+    steps = [json.loads(l) for l in
+             (tmp_path / "r" / "trace" / "step_results.jsonl")
+             .read_text().splitlines()]
+    prov = steps[0]["weather_provenance"]
+    # 'std:MM-DDT<H>+<span>' — 12:00 CEST is the standard-time-11 cell
+    assert "std:07-15T11" in prov, prov
+    # the consumed value is that cell's dry-bulb (provider cross-check)
+    from zoneinfo import ZoneInfo
+    p = EpwWeatherProvider(epw, None, emit_ghi=False,
+                           calendar_start_dt=datetime(
+                               2025, 7, 15, 12, 0,
+                               tzinfo=ZoneInfo("Europe/Zurich")))
+    assert p.slice_at(0, 300).outdoor_temperature_C == pytest.approx(
+        epw.at(7, 15, 11).dry_bulb_C)
+
+
 def test_missing_data_sentinel_raises_not_physics(epw, tmp_path):
     """Round-2: EPW missing-data sentinels (99.9 dry-bulb, 9999 GHI) must
     never enter physics — a missing required cell raises EpwCoverageError."""
