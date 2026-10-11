@@ -12,7 +12,7 @@ ready_for_codex_review / codex_approved / blocked。
 | M2 热物理 | 子智能体 782800a3 | ready_for_codex_review | 0.1 | merged main 3ad5312 (含 D12/D13 冷热分通道) | 113 tests | GPU 未执行 | cooling_target_C 暂走 extra 通道，v0.2 契约化待定 |
 | M3 数据回放 | 子智能体 05a241a5 | ready_for_codex_review | 0.1 | merged main 97cb0ce | 69 tests | 无 | — |
 | M4 问卷策略 | 子智能体 d92bdf63 | ready_for_codex_review | 0.1 | merged main db4b59a (含 D11–D13 共享画像分层) | 82 tests | 无 | 共享画像可上移共享层（D11，待定） |
-| M5 集成 | 协调者 | ready_for_codex_review | 0.1 | main HEAD | 全量 429 passed | — | 配置严格化+EPW+AS1 已并入；live-smoke/GPU/RCP 待外部资源 |
+| M5 集成 | 协调者 | in_progress | 0.1 | main HEAD | 全量 452 passed | — | R2-01..06+支撑修复已落地，独立复验中；live-smoke/GPU/RCP 待外部资源 |
 | 数据审计 | 只读子智能体 898c4729 | completed | — | docs/progress/DATA_AUDIT.md | — | — | 已供 M3/M4 引用 |
 | 验证·接口/异步 | 只读子智能体 cea37b5b | completed | — | 报告已收（12 项确认缺陷） | — | — | 协调者侧已修（D16），M1/M3/M4 项已分派 |
 | 验证·物理/舒适 | 只读子智能体 174c5368 | completed | — | 报告已收（3 确认缺陷） | — | — | 已修 presence/词表 + JAX latch（D17，M2 a8bb7cc） |

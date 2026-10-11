@@ -266,6 +266,11 @@ def _make_as1_policy(spec: dict, scenario: ScenarioConfig,
             persona=pcfg,
             comfort=comfort,
             agent_params=dict(spec.get("agent_params") or {}),
+            # declared load model for source.kind: as1 frames (R2-01)
+            activity_power_W=dict(spec.get("activity_power_W") or {}),
+            base_load_W=float(spec.get("base_load_W", 60.0)),
+            default_activity_power_W=float(
+                spec.get("default_activity_power_W", 100.0)),
         ),
         llm=scripted,
         run_id=scenario.run_id,

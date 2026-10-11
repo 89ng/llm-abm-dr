@@ -1,0 +1,114 @@
+# Real AS1 closed-loop demo — two residents from the real personas file
+# (data/local/raw/personas/agentsV3.json, ids "1"/"2"), vendored EnergyAgent
+# activity planning + comfort/DR checkpoint, offline scripted LLM double.
+#
+# Real code path (no stubs except the LLM service itself):
+#   EnergyAgent.run -> SocietyAgent.forward -> comfort_dr_checkpoint
+#   -> injected comfort hook (verbatim background_story in the dialog)
+#   -> pending_control_request -> as1_bridge -> Decision -> resolver
+#   -> M2 thermal -> comfort -> feedback
+#
+# resident_policy declares the LLM-resident family; closed_loop.policy.kind
+# "as1" selects the concrete AgentSociety implementation (same family).
+
+scenario:
+  schema_version: "0.1"
+  run_id: cl-as1-activity-driven
+  mode: offline
+  calendar_start: "2025-01-31T08:00:00+01:00"
+  calendar_timezone: Europe/Zurich
+  id_namespace: agentsv3            # person ids are agentsV3 record ids
+  horizon_s: 3600
+  decision_check_s: 300
+  physics_substep_s: 60
+  thermal_model: rc_1r1c
+  equipment_mode: ideal_room_tracking
+  behavior_source: generated_realtime
+  resident_policy: llm              # family; as1 selected in closed_loop
+  seed_spec:
+    replicate_id: r000
+    base_seed: 1
+    channels: [traits]
+  permissions:
+    "1": [request_local_setpoint, accept_dr, decline_dr, withdraw_dr]
+    "2": [request_local_setpoint, accept_dr, decline_dr, withdraw_dr]
+  households:
+    - household_id: h001
+      building_id: b001
+      C_J_K: 10000000.0
+      UA_W_K: 100.0
+      initial_temperature_C: 18.4
+      initial_target_C: 18.4
+      heating_capacity_W: 3500.0
+      heating_source: heat_pump
+      cop_model: constant_fixture
+      cop: 3.5
+      cooling_enabled: false
+      parameter_source: entirely_synthetic
+    - household_id: h002
+      building_id: b001
+      C_J_K: 12000000.0
+      UA_W_K: 120.0
+      initial_temperature_C: 18.1
+      initial_target_C: 18.1
+      heating_capacity_W: 3500.0
+      heating_source: heat_pump
+      cop_model: constant_fixture
+      cop: 3.5
+      cooling_enabled: false
+      parameter_source: entirely_synthetic
+  persons:
+    - person_id: "1"               # agentsV3 record id "1"
+      household_id: h001
+      T_pref_C: 20.0
+      comfort_low_C: 19.0
+      comfort_high_C: 22.0
+      trait_source: agentsV3_scenario
+    - person_id: "2"               # agentsV3 record id "2"
+      household_id: h002
+      T_pref_C: 21.0
+      comfort_low_C: 19.5
+      comfort_high_C: 23.0
+      trait_source: agentsV3_scenario
+  weather:
+    outdoor_temperature_C: 0.0
+    solar_gain_W: 0.0
+    source: synthetic_constant
+  note: >
+    Offline AS1 wiring check: two real agentsV3 residents, scripted LLM
+    double, deterministic cold-room trigger. Does not encode calibrated
+    household parameters.
+
+closed_loop:
+  policy:
+    kind: as1
+    persona:
+      path: "@root/data/local/raw/personas/agentsV3.json"
+      variant: original            # D15: verbatim background_story
+      on_missing: error            # strict persona matching
+    llm:
+      mode: scripted               # offline double for the LLM service only
+      mock_action:
+        action_type: request_local_setpoint
+        requested_value: 21.0
+        reason: cold
+    comfort:
+      discomfort_trigger_s: 600
+      decision_cooldown_s: 900
+      retry_backoff_s: 60
+  source:
+    kind: as1                 # live activity: frames come from AS1 plans
+    activity_power_W: {}      # per canonical-activity W (defaults used)
+    base_load_W: 60.0
+    default_activity_power_W: 100.0
+  events:
+    - event_id: cold-1
+      event_type: comfort_breach
+      effective_sim_s: 0
+      person_id: "1"
+    - event_id: cold-2
+      event_type: comfort_breach
+      effective_sim_s: 0
+      person_id: "2"
+
+outputs_dir: "@root/outputs"

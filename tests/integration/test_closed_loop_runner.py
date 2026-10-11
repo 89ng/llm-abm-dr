@@ -70,14 +70,15 @@ def _wiring(policy: str = "survey_feedback_v0") -> dict:
 
 
 def _run(tmp_path: Path, wiring: dict, resume_state=None,
-         max_ticks=None, name="r", scenario_dict: dict | None = None) -> dict:
+         max_ticks=None, name="r", scenario_dict: dict | None = None,
+         policy=None) -> dict:
     scenario = ScenarioConfig.model_validate(
         scenario_dict or _scenario_dict())
     run_dir = tmp_path / name
     return asyncio.run(run_closed_loop(
         scenario=scenario, wiring=wiring, run_dir=run_dir,
         config_dir=tmp_path, repo_root=REPO,
-        resume_state=resume_state, max_ticks=max_ticks))
+        resume_state=resume_state, max_ticks=max_ticks, policy=policy))
 
 
 def _trace(run_dir: Path, name: str) -> list[dict]:
@@ -366,3 +367,34 @@ def test_seed_spec_replicate_id_passes_through(tmp_path):
     _run(tmp_path, wiring, name="seed2", scenario_dict=scenario)
     ckpt2 = json.loads((tmp_path / "seed2" / "checkpoint.json").read_text())
     assert ckpt2["resident_policy"]["replicate_id"] == "review-r778"
+
+
+def test_policy_failure_surfaces_as_degraded(tmp_path):
+    """R2-03 seam: a policy reporting coordinator_failures must not produce
+    a clean 'completed' status — the run is marked degraded (default) or
+    halts when configured."""
+    from unittest.mock import patch
+
+    class FailingPolicy:
+        policy_kind = None
+        coordinator_failures = [
+            {"person_id": "p001", "reason_code": "as1_offer_exhausted:x",
+             "event_id": "e1", "attempts": 3}]
+
+        def reset(self, *a, **k): pass
+        def advance(self, obs):
+            from urban_energy.contracts import DecisionSchedule
+            return DecisionSchedule(due_person_ids=[])
+        async def decide(self, obs): raise AssertionError("unused")
+        def snapshot(self): return {}
+        def restore(self, s): pass
+        def ingest_feedback(self, fb): pass
+
+    status = _run(tmp_path, _wiring(), name="fail", policy=FailingPolicy())
+    assert status["status"] == "degraded"
+    assert "as1_offer_exhausted" in status["first_failure"]
+
+    wiring_halt = _wiring() | {"on_policy_failure": "halt"}
+    with pytest.raises(RuntimeError, match="as1_offer_exhausted"):
+        _run(tmp_path, wiring_halt, name="halt",
+             policy=FailingPolicy())

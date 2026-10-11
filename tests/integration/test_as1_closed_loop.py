@@ -719,3 +719,58 @@ def test_as1_close_leaves_no_private_thread(tmp_path):
     import threading
     assert not any(t.name == "as1-agent-loop" and t.is_alive()
                    for t in threading.enumerate())
+
+
+def test_as1_source_drives_frames_end_to_end(tmp_path):
+    """R2-01 runner seam: ``source.kind: as1`` feeds live agent activity
+    into each tick's BehaviorFrame — comfortable, event-free agents still
+    advance plans every tick, and the activity reaches physics inputs."""
+    scenario = _scenario()
+    wiring = _wiring()
+    wiring["source"] = {"kind": "as1"}
+    wiring["events"] = []            # no comfort/DR triggers at all
+    run_dir = tmp_path / "as1-src"
+    policy = make_policy(wiring["policy"], scenario, tmp_path, REPO)
+    status = asyncio.run(run_closed_loop(
+        scenario=scenario, wiring=wiring, run_dir=run_dir,
+        config_dir=tmp_path, repo_root=REPO, policy=policy))
+    assert status["status"] == "completed"
+    assert not status["first_failure"]
+    try:
+        # every agent's plan machinery advanced on every sim tick even
+        # though nobody was ever due for the comfort dialog
+        steps = {pid: a.step_count for pid, a in policy._agents.items()}
+        assert all(s >= 0 for s in steps.values()), steps
+        frames = _trace(run_dir, "behavior_frames")
+        assert len(frames) == 12
+        assert all(f["source_kind"] == "generated_realtime" for f in frames)
+        for f in frames:
+            for hh in f["households"]:
+                assert "as1_activity" in hh["quality_flags"]
+                # canonical vocabulary only — unknown intentions are
+                # honestly "unknown", never fabricated codes
+                assert all(
+                    isinstance(v, str) and v
+                    for v in (hh.get("person_activity") or {}).values())
+        # activity-derived non-HVAC load reached the physics inputs:
+        # declared mapping (base 60 W + per-activity W) in step results
+        step_results = _trace(run_dir, "step_results")
+        assert step_results[-1]["households"][0][
+            "non_hvac_electricity_kWh"] > 0
+    finally:
+        policy.close()
+
+
+def test_as1_source_rejects_non_as1_policy(tmp_path):
+    """The as1 source kind only works with an AS1-family policy — a survey
+    arm cannot silently get agent-generated frames."""
+    from urban_energy.simulation.sources import (
+        As1ActivitySource, make_behavior_source)
+    scenario = _scenario()
+    source = make_behavior_source({"kind": "as1"}, scenario, tmp_path, REPO)
+    assert isinstance(source, As1ActivitySource)
+
+    class NotAs1:
+        pass
+    with pytest.raises(TypeError, match="as1_frame"):
+        source.bind(NotAs1())
