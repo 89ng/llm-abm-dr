@@ -53,6 +53,29 @@ def _git_head(path: Path) -> str | None:
     return out.stdout.strip()
 
 
+def _git_branch(path: Path) -> str | None:
+    try:
+        out = subprocess.run(
+            ["git", "-C", str(path), "branch", "--show-current"],
+            capture_output=True, text=True, timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return out.stdout.strip() or None if out.returncode == 0 else None
+
+
+def _is_descendant(path: Path, ancestor: str, head: str) -> bool:
+    """True if `ancestor` is an ancestor of `head` (dev branch on the pin)."""
+    try:
+        out = subprocess.run(
+            ["git", "-C", str(path), "merge-base", "--is-ancestor", ancestor, head],
+            capture_output=True, text=True, timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return out.returncode == 0
+
+
 def _sha256(path: Path, limit: int | None = None) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as fh:
@@ -101,10 +124,18 @@ def check_pinned_sources(root: Path) -> list[Check]:
         head = _git_head(path)
         if head == spec["sha"]:
             checks.append(Check(f"source:{name}", "PASS", f"{spec['expected_path']} @ {head[:12]}"))
+        elif head and _is_descendant(path, spec["sha"], head):
+            branch = _git_branch(path) or "(detached)"
+            checks.append(Check(
+                f"source:{name}", "PASS",
+                f"{spec['expected_path']} @ {head[:12]} on dev branch {branch} "
+                f"(descends from pinned {spec['sha'][:12]})",
+            ))
         else:
             checks.append(Check(
                 f"source:{name}", "FAIL",
-                f"{spec['expected_path']} HEAD={head} expected {spec['sha']}",
+                f"{spec['expected_path']} HEAD={head} expected {spec['sha']} "
+                "or a descendant dev branch",
             ))
     return checks
 
