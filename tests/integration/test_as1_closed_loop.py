@@ -457,7 +457,9 @@ def test_as1_frame_contract_and_canonical_codes(tmp_path):
         for tick in range(2):
             policy.advance(_obs(elapsed=tick * 300, tick=tick))
         frame = asyncio.run(policy.as1_frame(0, 300))
-        assert frame.tick_id == 0  # elapsed_s // dt_s convention
+        # tick_id on the raw as1_frame is a placeholder — the coordinator
+        # overrides it with the authoritative tick before emit (R3-04)
+        assert frame.tick_id >= 0
         assert frame.source_kind.value == "generated_realtime"
         assert {h.household_id for h in frame.households} == {
             "h001", "h002"}, "exactly one row per household"
@@ -846,3 +848,17 @@ def test_as1_init_failure_closes_owned_policy(tmp_path):
                   if t.name not in baseline]
         assert not any("as1" in n for n in leaked), (
             f"init failure left AS1 threads alive: {leaked}")
+
+    # same guarantee when the policy CONSTRUCTOR itself fails (missing
+    # persona file) — the runner never obtains a policy object to close
+    wiring_file = _wiring()
+    wiring_file["policy"]["persona"]["path"] = "/nonexistent/p.json"
+    for i in range(3):
+        with pytest.raises(Exception):
+            asyncio.run(run_closed_loop(
+                scenario=scenario, wiring=dict(wiring_file),
+                run_dir=tmp_path / f"leak-ctor-{i}", config_dir=tmp_path,
+                repo_root=REPO))
+    leaked = [t.name for t in threading.enumerate()
+              if t.name not in baseline]
+    assert not any("as1" in n for n in leaked), leaked

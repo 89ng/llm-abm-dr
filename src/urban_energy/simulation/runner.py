@@ -157,6 +157,12 @@ def _make_llm_policy(spec: dict, scenario: ScenarioConfig,
             id_namespace=persona_raw.get("id_namespace"),
         )
 
+    # fail before spawning resources: an unreadable persona source must
+    # error before the httpx client exists (init-failure ownership, R3-07)
+    if pcfg is not None and pcfg.path and not Path(pcfg.path).exists():
+        raise FileNotFoundError(
+            f"policy.persona.path does not exist: {pcfg.path}")
+
     mode = llm_cfg.get("mode", "mock")
     endpoint = None
     if mode == "mock":
@@ -176,6 +182,9 @@ def _make_llm_policy(spec: dict, scenario: ScenarioConfig,
     else:
         raise ValueError(f"unknown policy.llm.mode {mode!r}")
 
+    # the runner created this client — keep a reference so cleanup can
+    # close it (LLMClient.aclose deliberately skips injected clients)
+    runner_owned_http = http_client
     client = LLMClient(
         LLMClientConfig(
             model=llm_cfg.get("model", "mock-model"),
@@ -198,6 +207,7 @@ def _make_llm_policy(spec: dict, scenario: ScenarioConfig,
     )
     # exposed for offline verification (captured request bodies)
     policy.mock_endpoint = endpoint
+    policy.mock_http_client = runner_owned_http
     return policy
 
 
@@ -370,6 +380,9 @@ async def _close_owned_policy(policy: Any) -> None:
     client = getattr(policy, "client", None)
     if client is not None and hasattr(client, "aclose"):
         await client.aclose()
+    mock_http = getattr(policy, "mock_http_client", None)
+    if mock_http is not None and hasattr(mock_http, "aclose"):
+        await mock_http.aclose()
 
 
 async def run_closed_loop(
@@ -590,6 +603,11 @@ async def run_closed_loop(
         if owns_policy:
             try:
                 await _close_owned_policy(policy)
+            except Exception:
+                pass
+        for fh in streams.values():
+            try:
+                fh.close()
             except Exception:
                 pass
         raise
@@ -835,7 +853,11 @@ async def run_closed_loop(
         # and follow-up calls — as1 tests do exactly that); the runner only
         # closes what it created itself
         if owns_policy:
-            await _close_owned_policy(policy)
+            try:
+                await _close_owned_policy(policy)
+            except Exception:
+                log.warning("policy cleanup raised during teardown",
+                            exc_info=True)
 
     status = {
         "run_id": run_id,

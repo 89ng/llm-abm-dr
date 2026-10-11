@@ -278,11 +278,17 @@ def benchmark_offline(config_path: str) -> int:
                 update={"resident_policy": _PK(arm_declared)})
         except ValueError:
             arm_scenario = scenario  # unmapped kind: keep base declaration
+        # the frozen file records the declaration the arm ACTUALLY ran
+        # under — never an unmapped kind that would fail its own
+        # load_wiring (frozen configs must be self-consistent)
         arm_cfg = _freeze_input_paths(
             {"scenario": yaml.safe_load(yaml.safe_dump(
-                 raw.get("scenario"))) | {"resident_policy": arm_declared},
+                 raw.get("scenario"))) | {
+                 "resident_policy": arm_scenario.resident_policy.value},
              "closed_loop": arm,
              "outputs_dir": raw.get("outputs_dir")})
+        # note: only run-relevant top-level keys are frozen; preflight-only
+        # keys (data_root, inputs, agents) are intentionally not copied
         eff_path = run_dir / "effective_config.yaml"
         eff_path.write_text(yaml.safe_dump(
             arm_cfg, sort_keys=False), encoding="utf-8")

@@ -89,6 +89,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import random
 import threading
 from collections import deque
@@ -154,6 +155,8 @@ from fastembed import SparseTextEmbedding
 from fastembed.sparse.sparse_embedding_base import SparseEmbedding
 from openai import NOT_GIVEN
 from qdrant_client.http import models as _qmodels
+
+log = logging.getLogger("urban_energy.behavior.llm.as1_runtime")
 
 
 # ---------------------------------------------------------------------------
@@ -824,7 +827,6 @@ class AS1ResidentPolicy:
     ) -> None:
         self.config = config or AS1PolicyConfig()
         self.run_id = run_id
-        self._loop = _AgentLoop()
         self.llm = llm or ScriptedAS1LLM()
         self.environment = environment or SimClockEnvironment()
         self._embedding = embedding or DeterministicSparseEmbedding()
@@ -840,6 +842,10 @@ class AS1ResidentPolicy:
             if self.config.persona is not None
             else {}
         )
+        # spawn the private loop LAST: anything above may raise, and the
+        # caller can only close a policy this constructor actually returned
+        # (R3-07 residual — a ctor failure must not leak the agent thread)
+        self._loop = _AgentLoop()
         self._agents: dict[str, EnergyAgent] = {}
         self._persons: dict[str, _PersonState] = {}
         self._last_obs: dict[str, PersonObservation] = {}
@@ -1945,6 +1951,9 @@ class AS1ResidentPolicy:
                 "replicate_id": self._replicate_id,
                 "base_seed": self._base_seed,
             },
+            # surfaced (and warned on) during the last restore() — notes
+            # never silently vanish (R3 residual)
+            "rng_restore_notes": list(self._rng_restore_notes),
         }
 
     def restore(self, state: dict) -> None:
@@ -2066,6 +2075,12 @@ class AS1ResidentPolicy:
                     f"{pid}: no agent entry in snapshot; fresh derived "
                     "activity stream kept"
                 )
+        if self._rng_restore_notes:
+            # surface, never silent: notes also travel inside snapshot()
+            log.warning(
+                "as1 rng restore: %d note(s): %s",
+                len(self._rng_restore_notes),
+                "; ".join(self._rng_restore_notes))
 
     # -- lifecycle ------------------------------------------------------------
 
