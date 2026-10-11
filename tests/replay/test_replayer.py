@@ -93,3 +93,34 @@ def test_replayer_checkpoint_restore(synth) -> None:
     rp2 = Replayer(src2, ReplayConfig(run_id="r4", dt_s=600))
     rp2.restore(snap)
     assert run(rp2.produce()) == []
+
+
+def test_collector_restore_semantics(synth) -> None:
+    """Committed ticks stay sealed and audit state survives restore, while
+    uncommitted lines may be re-delivered without duplicate rejection."""
+    from urban_energy.replay import FrameCollector, IngestStatus
+
+    src = _source(synth)
+    col = FrameCollector("r")
+    f0, e0 = make_frame_lines("r", 0, asyncio.run(src.frame(0, 600)))
+    f1, e1 = make_frame_lines("r", 1, asyncio.run(src.frame(600, 600)))
+    f2, e2 = make_frame_lines("r", 2, asyncio.run(src.frame(1200, 600)))
+    assert col.ingest(f0) == IngestStatus.BUFFERED
+    assert col.ingest(e0) == IngestStatus.COMMITTED
+    assert col.ingest(f1) == IngestStatus.BUFFERED   # uncommitted pending tick
+
+    snap = col.snapshot()
+    col2 = FrameCollector("r")
+    col2.restore(snap)
+    assert col2.committed_tick == 0
+    assert col2.n_commits_total == 1
+
+    # writes to the sealed tick are rejected (tick check, not dedup set)
+    assert col2.ingest(f0) == IngestStatus.REJECTED_COMMITTED
+    # an uncommitted frame may be re-delivered and buffered again
+    assert col2.ingest(f1) == IngestStatus.BUFFERED
+    # and the tick can still commit after redelivery
+    assert col2.ingest(e1) == IngestStatus.COMMITTED
+    assert col2.n_commits_total == 2
+    # rejected history was preserved by the snapshot
+    assert any(r["event_id"] == f0.event_id for r in col2.rejected)

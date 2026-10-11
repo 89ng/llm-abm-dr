@@ -122,7 +122,7 @@ class Replayer:
             "id_namespace": cfg.id_namespace,
             "sim_seconds_per_wall_second": cfg.sim_seconds_per_wall_second,
             "lines_emitted": lines_emitted,
-            "ticks_committed": len(self.collector.commits),
+            "ticks_committed": self.collector.n_commits_total,
             "duplicates_seen": self.collector.duplicates,
             "rejected_writes": list(self.collector.rejected),
             "fault_log": self.fault_log,

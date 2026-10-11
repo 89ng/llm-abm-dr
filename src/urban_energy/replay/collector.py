@@ -60,6 +60,13 @@ class FrameCollector:
         self._seen: set[str] = set()
         self.rejected: list[dict] = []
         self.duplicates = 0
+        # commits older than the tail kept in self.commits (post-restore)
+        self._restored_commit_count = 0
+
+    @property
+    def n_commits_total(self) -> int:
+        """Total committed ticks including pre-restore history."""
+        return self._restored_commit_count + len(self.commits)
 
     def ingest(self, line: TransportLine) -> IngestStatus:
         if line.event_id in self._seen:
@@ -134,12 +141,40 @@ class FrameCollector:
         return IngestStatus.COMMITTED
 
     def snapshot(self) -> dict:
+        last = self.commits[-1] if self.commits else None
         return {"committed_tick": self.committed_tick,
                 "n_commits": len(self.commits),
                 "pending_ticks": sorted(self._pending),
                 "duplicates": self.duplicates,
-                "rejected": len(self.rejected)}
+                "rejected": list(self.rejected),
+                "last_commit": (
+                    {"tick_id": last.tick_id, "elapsed_s": last.elapsed_s,
+                     "dt_s": last.dt_s,
+                     "frame": last.frame.model_dump(mode="json")}
+                    if last is not None else None)}
 
     def restore(self, state: dict) -> None:
+        """Restore audit/ordering state. Uncommitted buffers are NOT
+        restored: lines for ticks > committed_tick must be re-delivered
+        after resume, and _seen stays empty so they are not mistaken for
+        duplicates (committed ticks are rejected via the tick check, not
+        the dedup set)."""
         self.committed_tick = int(state.get("committed_tick", -1))
         self.duplicates = int(state.get("duplicates", 0))
+        self.rejected = list(state.get("rejected") or [])
+        self._seen = set()
+        self._pending = {}
+        last = state.get("last_commit")
+        n = int(state.get("n_commits", 0))
+        if last is not None:
+            frame = BehaviorFrame.model_validate(last["frame"])
+            # keep only the tail commit so commits[-1] stays valid; the
+            # earlier (n-1) commits are counted via _restored_commit_count
+            self.commits = [Commit(
+                tick_id=int(last["tick_id"]),
+                elapsed_s=int(last["elapsed_s"]),
+                dt_s=int(last["dt_s"]), frame=frame)]
+            self._restored_commit_count = max(0, n - 1)
+        else:
+            self.commits = []
+            self._restored_commit_count = n
