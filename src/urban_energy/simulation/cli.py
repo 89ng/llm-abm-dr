@@ -176,6 +176,106 @@ def replay_offline(config_path: str, mode: str = "fast",
     return 0 if status["status"] == "completed" else 1
 
 
+def benchmark_offline(config_path: str) -> int:
+    """Paired comparison: run the identical closed loop under each policy in
+    ``closed_loop.benchmark.policies`` (same scenario, source, seed) and emit
+    a side-by-side metrics comparison. This is the fairness harness for the
+    LLM-vs-survey comparison (D11: same observations/permissions/physics)."""
+    import yaml
+    from ..config import resolve_path
+
+    cfg = Path(config_path).resolve()
+    root = _repo_root(cfg)
+    try:
+        scenario, wiring = load_wiring(cfg)
+    except Exception as e:
+        print(f"config error: {e}", file=sys.stderr)
+        return 2
+
+    bspec = dict(wiring.get("benchmark") or {})
+    policies = bspec.get("policies") or ["survey_feedback_v0"]
+    if isinstance(policies, str):
+        policies = [policies]
+
+    raw = yaml.safe_load(cfg.read_text(encoding="utf-8")) or {}
+    out_base = resolve_path(raw.get("outputs_dir", "@root/outputs"),
+                            cfg.parent, root)
+
+    runs: list[dict] = []
+    for i, pspec in enumerate(policies):
+        arm = wiring | {"policy": pspec}
+        arm_name = (pspec if isinstance(pspec, str)
+                    else str(pspec.get("kind", f"arm{i}")))
+        run_dir = out_base / f"{scenario.run_id}-bench-{i}-{arm_name}"
+        run_dir.mkdir(parents=True, exist_ok=True)
+        _write_manifest(run_dir, cfg, scenario, arm)
+        try:
+            status = asyncio.run(run_closed_loop(
+                scenario=scenario, wiring=arm, run_dir=run_dir,
+                config_dir=cfg.parent, repo_root=root))
+        except Exception as e:
+            print(f"benchmark arm {arm_name!r} failed: {e}", file=sys.stderr)
+            return 1
+        runs.append({"arm": arm_name, "policy": pspec,
+                     "status": status, "run_dir": run_dir})
+
+    comparison = {"run_id": scenario.run_id, "arms": []}
+    for r in runs:
+        trace = Path(r["run_dir"]) / "trace"
+        metrics: dict[str, Any] = {
+            "policy": r["arm"],
+            "status": r["status"].get("status"),
+            "steps": r["status"].get("steps"),
+            "completed_s": r["status"].get("completed_s"),
+            "first_failure": r["status"].get("first_failure"),
+            "energy_balance_violations":
+                r["status"].get("energy_balance_violations"),
+        }
+        energy = 0.0
+        unmet: dict[str, float] = {}
+        step_f = trace / "step_results.jsonl"
+        if step_f.exists():
+            for line in step_f.read_text().splitlines():
+                rec = json.loads(line)
+                for hh in rec.get("households", []):
+                    e = hh.get("hvac_final_energy_kWh") or {}
+                    energy += float(e.get("total_kWh")
+                                    or sum(float(v) for v in e.values()
+                                           if isinstance(v, (int, float))))
+                    for k, v in hh.items():
+                        if k.startswith("unmet_") and isinstance(v, (int, float)):
+                            unmet[k] = unmet.get(k, 0.0) + float(v)
+        metrics["hvac_total_kWh"] = round(energy, 6)
+        metrics["unmet_totals_K"] = {k: round(v, 6) for k, v in unmet.items()}
+        degree_hours: dict[str, float] = {}
+        outcome_counts: dict[str, int] = {}
+        fb_f = trace / "feedback.jsonl"
+        if fb_f.exists():
+            last = fb_f.read_text().splitlines()
+            if last:
+                for p in json.loads(last[-1]).get("persons", []):
+                    cs = p.get("comfort_state") or {}
+                    degree_hours[p["person_id"]] = cs.get(
+                        "occupied_degree_hours")
+        oc_f = trace / "validated_controls.jsonl"
+        if oc_f.exists():
+            for line in oc_f.read_text().splitlines():
+                for o in json.loads(line).get("outcomes", []):
+                    outcome_counts[o["status"]] = \
+                        outcome_counts.get(o["status"], 0) + 1
+        metrics["final_occupied_degree_hours"] = degree_hours
+        metrics["action_outcome_counts"] = outcome_counts
+        comparison["arms"].append(metrics)
+
+    out = out_base / f"{scenario.run_id}-benchmark"
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "comparison.json").write_text(
+        json.dumps(comparison, indent=2, sort_keys=True), encoding="utf-8")
+    print(json.dumps(comparison, indent=2, sort_keys=True))
+    failed = [r for r in runs if r["status"].get("status") != "completed"]
+    return 1 if failed else 0
+
+
 def resume_offline(run_dir_str: str) -> int:
     run_dir = Path(run_dir_str).resolve()
     ckpt_path = run_dir / "checkpoint.json"

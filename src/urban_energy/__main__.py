@@ -67,9 +67,8 @@ def main(argv: list[str] | None = None) -> int:
             sim_rate=args.sim_seconds_per_wall_second)
 
     if args.command == "benchmark":
-        print("'benchmark' (paired LLM vs survey comparison) is pending; "
-              "not available yet", file=sys.stderr)
-        return 2
+        from .simulation.cli import benchmark_offline
+        return benchmark_offline(args.config)
 
     return 2
 
