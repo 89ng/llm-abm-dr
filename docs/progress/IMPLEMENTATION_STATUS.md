@@ -8,12 +8,14 @@ ready_for_codex_review / codex_approved / blocked。
 | 工作流 | 负责人 | 状态 | 接口版本 | 分支/提交 | 测试 | 阻塞 | 下一步 |
 |---|---|---|---|---|---|---|---|
 | M0 环境基线 | 协调者 | ready_for_codex_review | 0.1 | main e7e73ae | 21 passed; preflight 17/0 | 无 | Codex 验收 |
-| M1 LLM 运行链 | 子智能体 d8e189fb | in_progress | 0.1 | worktree llm_abm-m1 / m1-wt | — | 无 | API 层+community 接线+mock 测试 |
-| M2 热物理 | 子智能体 782800a3 | in_progress | 0.1 | worktree llm_abm-m2 / m2-wt | — | 无 | 1R1C+四模式+舒适评价 |
-| M3 数据回放 | 子智能体 05a241a5 | in_progress | 0.1 | worktree llm_abm-m3 / m3-wt | — | 无 | crosswalk+adapter+transport |
-| M4 问卷策略 | 子智能体 d92bdf63 | in_progress | 0.1 | worktree llm_abm-m4 / m4-wt | — | 无 | survey_feedback_v0 |
-| M5 集成 | 协调者 | in_progress（骨架） | 0.1 | main 8e1d3f4 | resolver 5 测试 | 等 M1–M4 | 骨架已提交供联调 |
-| 数据审计 | 只读子智能体 898c4729 | in_progress | — | — | — | — | 供 M3/M4 引用 |
+| M1 LLM 运行链 | 子智能体 d8e189fb | ready_for_codex_review | 0.1 | merged main 292f0ba | 61 tests | 无（mock-only） | 真实 API 需用户提供端点/预算 |
+| M2 热物理 | 子智能体 782800a3 | ready_for_codex_review | 0.1 | merged main 52a1694 | 100 tests (含 JAX parity) | GPU 未执行 | GPU 可选验证 |
+| M3 数据回放 | 子智能体 05a241a5 | ready_for_codex_review | 0.1 | merged main 97cb0ce | 69 tests | 无 | — |
+| M4 问卷策略 | 子智能体 d92bdf63 | ready_for_codex_review | 0.1 | merged main f29f6b0 | 67 tests | 无 | — |
+| M5 集成 | 协调者 | in_progress | 0.1 | main 76192c8 | 4 integration + 全量 309 passed | 验证报告待收 | WCC 模式接线、archived_trace 闭环、LLM 策略接线、replay/benchmark CLI |
+| 数据审计 | 只读子智能体 898c4729 | completed | — | docs/progress/DATA_AUDIT.md | — | — | 已供 M3/M4 引用 |
+| 验证·接口/异步 | 只读子智能体 cea37b5b | in_progress | — | worktree llm_abm-v1 | — | — | 报告后并入决策 |
+| 验证·物理/舒适 | 只读子智能体 174c5368 | in_progress | — | worktree llm_abm-v2 | — | — | 报告后并入决策 |
 
 ## 目录所有权（防冲突）
 

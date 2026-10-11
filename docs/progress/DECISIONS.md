@@ -9,3 +9,5 @@
 | D05 | 2026-10-11 | `run --mode offline` 暂路由到 mock_loop；replay/resume/benchmark 保留参数但返回未实现 | 参数名按 M5 目标 CLI 先冻结，避免后续接口漂移。 |
 | D06 | 2026-10-11 | 阶段一各实现工作流共享同一工作树 + 独立分支，按目录所有权隔离，Git 操作由协调者统一执行 | 平台为共享工作树；目录所有权（M1 behavior/llm+telemetry、M2 thermal+controls+comfort+parameters/thermal、M3 adapters+replay、M4 survey_feedback+parameters/behavior、M5 simulation）互不重叠，冲突窗口小。补充：实际采用 git worktree（llm_abm-m1..m4，分支 m1-wt..m4-wt），共享 venv/vendor/data 以 symlink 接线，工作者用 PYTHONPATH=<wt>/src 运行。 |
 | D07 | 2026-10-11 | 数据审计修正若干交接事实（见 data/local/derived/data_audit_2026-10-11.md）：result48h 仅约 40h；survey/agents ID 稀疏 1–1027；weekday_occupied_blocks2 垃圾值；hh44/554 实际不缺热参数；15min 无 day/t 列 | 影响 M3 适配器与 D03/D06 验收解释；M3 据此构建 crosswalk 并以程序复核补齐统计。 |
+| D08 | 2026-10-11 | M5 运行级接线（policy/source/DR 事件/emitter·wcc 覆盖）放在配置顶层 `closed_loop:` 键，契约 `scenario:` 保持 v0.1 冻结 | 接线参数是运行编排而非契约字段；emitter/wcc/terminal 等 M2 扩展参数经 `closed_loop.household_overrides/buildings` 注入 params_from_scenario，不改冻结 schema。 |
+| D09 | 2026-10-11 | M5 stage-1 每 tick 原子 checkpoint（tmp+rename 全量快照），trace JSONL 在非恢复运行时截断、恢复运行时追加 | 恢复等价以“已完成区间全量快照”最简单可靠；`run --mode offline` 现路由到真实闭环，`offline-mock` 保留 M0 占位物理。 |
