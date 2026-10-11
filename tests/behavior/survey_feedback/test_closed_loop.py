@@ -19,6 +19,7 @@ from helpers import (
     make_person_obs,
     make_traits,
     run_loop,
+    set_prop,
 )
 from urban_energy.contracts import DRSpec
 from urban_energy.behavior.survey_feedback import (
@@ -201,9 +202,9 @@ class TestDRClosedLoopScenario:
         dr_plan = {k: event for k in range(2, 55)}  # offered 600s..16200s
         pol = _survey_policy(dr_withdraw_min_discomfort_s=1500,
                              dr_reduce_before_withdraw=False)
-        pol.reset([make_traits(dr_accept_propensity=1.0,
-                               dr_delta_interval_K=(2.0, 2.0))],
-                  {"replicate_id": "r0", "base_seed": 3})
+        pol.reset([make_traits()], {"replicate_id": "r0", "base_seed": 3})
+        set_prop(pol, "p1", dr_accept_propensity=1.0,
+                 dr_delta_interval_K=(2.0, 2.0))
         res = run_loop(pol, T0=20.5, target0=20.0, ticks=60, dt=300, C=5e5,
                        low=19.0, high=22.0, capacity_W=5000.0,
                        dr_plan=dr_plan)

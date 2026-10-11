@@ -59,17 +59,86 @@ def legacy_participation_prob(category: str | None) -> float:
     return LEGACY_PARTICIPATION_MAP.get(category.strip().lower(), 0.0)
 
 
+class ProfilePriors(ContractModel):
+    """Declared priors used when building the SHARED household profile for
+    unknown / unanswered categories.
+
+    These belong to the profile-construction layer: the same ProfilePriors
+    must be passed to every policy family (survey_feedback_v0 and the LLM
+    fixture) so both consume the identical drawn categories. Unknown answers
+    fall back to these priors with a quality flag — never to an implicit
+    refusal (docs/handoff/09).
+    """
+
+    prior_dr_willingness: dict[str, float] = Field(
+        default_factory=lambda: {"always": 0.10, "sometimes": 0.40, "rarely_never": 0.50}
+    )
+    prior_period_willingness: dict[str, float] = Field(
+        default_factory=lambda: {"mostly": 0.30, "sometime": 0.40, "rarely": 0.20, "never": 0.10}
+    )
+    prior_dr_delta_class: dict[str, float] = Field(
+        default_factory=lambda: {"0": 0.25, "1_2": 0.45, "3_4": 0.20, "gt_4": 0.10}
+    )
+    prior_adjust_frequency: dict[str, float] = Field(
+        default_factory=lambda: {"always": 0.15, "sometimes": 0.45, "rarely": 0.25, "never": 0.15}
+    )
+    unknown_period_propensity: float = 0.3
+
+
+# Param groups that may be keyed per season inside ``seasonal_overrides``.
+# Only the response-hazard subset is season-aware in v0; comfort reference
+# stays per-person in the shared profile.
+SEASONAL_PARAM_KEYS = (
+    "lambda0_by_activity",
+    "lambda0_default_per_h",
+    "absent_lambda_multiplier",
+    "sleeping_lambda_multiplier",
+    "g_k_cold_per_K",
+    "g_k_hot_per_K",
+    "g_k_discomfort_per_h",
+    "propensity_lambda_min_factor",
+)
+
+KNOWN_SEASONS = ("winter", "summer")
+KNOWN_DR_DIRECTIONS = ("heating", "cooling")
+
+
+class ComfortDefaults(ContractModel):
+    """Fallback comfort reference used while building the SHARED profile when
+    a record carries no explicit T_pref/band. Scenario priors, not per-household
+    measurements."""
+
+    T_pref_C: float = 20.0
+    comfort_low_C: float = 19.0
+    comfort_high_C: float = 24.0
+    comfort_reference_source: str = "engineering_prior_declared"
+
+    @model_validator(mode="after")
+    def _band_ok(self) -> "ComfortDefaults":
+        if self.comfort_low_C >= self.comfort_high_C:
+            raise ValueError("comfort_low_C must be < comfort_high_C")
+        return self
+
+
+class SharedProfileConfig(ContractModel):
+    """Everything needed to build the shared ResidentTraits record (D11).
+
+    Passed identically to every policy family so the same raw/predicted input
+    yields the same drawn categories and comfort reference."""
+
+    priors: ProfilePriors = Field(default_factory=ProfilePriors)
+    comfort_defaults: ComfortDefaults = Field(default_factory=ComfortDefaults)
+
+
 class SurveyFeedbackV0Params(ContractModel):
     """Fixed parameters of survey_feedback_v0; all values are configurable and
     source-tagged. See DEFAULTS_DOC before treating defaults as facts."""
 
     policy_name: str = "survey_feedback_v0"
 
-    # --- Comfort reference prior (per-person profile values may override) ---
-    T_pref_C: float = 20.0
-    comfort_low_C: float = 19.0
-    comfort_high_C: float = 24.0
-    comfort_reference_source: str = "engineering_prior_declared"
+    # --- Shared profile construction block (D11): identical block must be
+    #     handed to every policy family consuming this profile ---
+    profile: SharedProfileConfig = Field(default_factory=SharedProfileConfig)
 
     # --- Allowed request envelope (device/scenario engineering bounds) ---
     request_min_C: float = 15.0
@@ -155,20 +224,21 @@ class SurveyFeedbackV0Params(ContractModel):
     # How trait propensity and period propensity combine into per-event p_accept
     dr_combine_rule: str = "product"  # product | min | geometric_mean
 
-    # --- Declared priors for unknown / unanswered categories ---
-    prior_dr_willingness: dict[str, float] = Field(
-        default_factory=lambda: {"always": 0.10, "sometimes": 0.40, "rarely_never": 0.50}
-    )
-    prior_period_willingness: dict[str, float] = Field(
-        default_factory=lambda: {"mostly": 0.30, "sometime": 0.40, "rarely": 0.20, "never": 0.10}
-    )
-    prior_dr_delta_class: dict[str, float] = Field(
-        default_factory=lambda: {"0": 0.25, "1_2": 0.45, "3_4": 0.20, "gt_4": 0.10}
-    )
-    prior_adjust_frequency: dict[str, float] = Field(
-        default_factory=lambda: {"always": 0.15, "sometimes": 0.45, "rarely": 0.25, "never": 0.15}
-    )
-    unknown_period_propensity: float = 0.3
+    # --- Season structure (D12). Winter is the only closed loop in this
+    #     phase; summer params are a declared channel, not an implemented
+    #     behavior. seasonal_overrides[season] may override any
+    #     SEASONAL_PARAM_KEYS entry; missing keys fall back to the flat
+    #     (winter) values. ---
+    active_season: str = "winter"  # winter | summer
+    seasonal_overrides: dict[str, dict] = Field(default_factory=dict)
+
+    # --- DR direction semantics (D12/D13). offered_delta_K in a DRSpec is a
+    #     NON-NEGATIVE magnitude of requested load reduction. The setpoint
+    #     direction comes from dr_direction: "heating" lowers the heating
+    #     target by delta, "cooling" raises the cooling target by delta.
+    #     A per-event "direction" extra on DRSpec (or payload["direction"])
+    #     overrides this default. ---
+    dr_direction: str = "heating"  # heating | cooling
 
     # --- DR tolerance intervals in K. The survey category
     # temperature_range_set_point_change is a DR tolerance class, NOT the daily
@@ -228,10 +298,50 @@ class SurveyFeedbackV0Params(ContractModel):
         }
     )
 
+    @model_validator(mode="before")
+    @classmethod
+    def _migrate_legacy_profile_fields(cls, data):
+        """Backward-compat: pre-D11 flat keys are folded into ``profile``.
+
+        Old configs may set T_pref_C / comfort_low_C / comfort_high_C /
+        comfort_reference_source / prior_* / unknown_period_propensity /
+        profile_priors at top level. Nested ``profile:`` values take
+        precedence; flat keys are consumed, not stored (extra=forbid)."""
+        if not isinstance(data, dict):
+            return data
+        data = dict(data)
+        legacy = {}
+        for k in (
+            "T_pref_C", "comfort_low_C", "comfort_high_C",
+            "comfort_reference_source",
+            "prior_dr_willingness", "prior_period_willingness",
+            "prior_dr_delta_class", "prior_adjust_frequency",
+            "unknown_period_propensity", "profile_priors",
+        ):
+            if k in data:
+                legacy[k] = data.pop(k)
+        if not legacy:
+            return data
+        prof = dict(data.get("profile") or {})
+        cd = dict(prof.get("comfort_defaults") or {})
+        pri = dict(prof.get("priors") or {})
+        for k in ("T_pref_C", "comfort_low_C", "comfort_high_C",
+                  "comfort_reference_source"):
+            if k in legacy:
+                cd.setdefault(k, legacy.pop(k))
+        pp = legacy.pop("profile_priors", None)
+        if pp is not None:
+            pri.update(pp.model_dump() if hasattr(pp, "model_dump") else dict(pp))
+        pri.update(legacy)  # remaining keys are priors fields
+        if cd:
+            prof["comfort_defaults"] = cd
+        if pri:
+            prof["priors"] = pri
+        data["profile"] = prof
+        return data
+
     @model_validator(mode="after")
     def _sanity(self) -> "SurveyFeedbackV0Params":
-        if self.comfort_low_C >= self.comfort_high_C:
-            raise ValueError("comfort_low_C must be < comfort_high_C")
         if self.request_min_C >= self.request_max_C:
             raise ValueError("request_min_C must be < request_max_C")
         if self.step_K <= 0 or self.max_single_adjust_K <= 0:
@@ -246,7 +356,39 @@ class SurveyFeedbackV0Params(ContractModel):
             raise ValueError("unknown comfort_label_scenario")
         if self.dr_delta_cap_K <= 0:
             raise ValueError("dr_delta_cap_K must be positive")
+        if self.active_season not in KNOWN_SEASONS:
+            raise ValueError(f"active_season must be one of {KNOWN_SEASONS}")
+        if self.dr_direction not in KNOWN_DR_DIRECTIONS:
+            raise ValueError(f"dr_direction must be one of {KNOWN_DR_DIRECTIONS}")
+        for season, over in self.seasonal_overrides.items():
+            if season not in KNOWN_SEASONS:
+                raise ValueError(f"unknown season {season!r} in seasonal_overrides")
+            unknown = set(over) - set(SEASONAL_PARAM_KEYS)
+            if unknown:
+                raise ValueError(
+                    f"seasonal_overrides[{season}] keys {sorted(unknown)} "
+                    f"not in SEASONAL_PARAM_KEYS"
+                )
         return self
+
+    def seasonal_value(self, key: str):
+        """Effective value of a SEASONAL_PARAM_KEYS entry for the active
+        season (override if present, else the flat field)."""
+        if key not in SEASONAL_PARAM_KEYS:
+            raise KeyError(f"{key!r} is not a seasonal param key")
+        over = self.seasonal_overrides.get(self.active_season, {})
+        if key in over:
+            return over[key]
+        return getattr(self, key)
+
+    def dr_direction_sign(self, direction: str | None = None) -> float:
+        """+1.0 raises the target (cooling DR), -1.0 lowers it (heating DR)."""
+        d = direction or self.dr_direction
+        if d == "heating":
+            return -1.0
+        if d == "cooling":
+            return 1.0
+        raise ValueError(f"unknown dr_direction {d!r}")
 
     def dr_interval(self, delta_class: str) -> tuple[float, float]:
         """Declared [lo, hi] interval (K) for a normalized tolerance class,

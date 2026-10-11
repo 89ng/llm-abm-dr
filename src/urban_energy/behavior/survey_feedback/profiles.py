@@ -7,10 +7,17 @@ Two input shapes are supported (docs/handoff/09):
   (heating_dr_willingness, set_point_willingness per window,
   temperature_set_point_change).
 
-Both produce ``ResidentTraits``: persistent per-person traits drawn once per
-(replicate, entity) on the dedicated ``traits`` RNG stream, before any event
-propensity mapping is applied. Unknown/unanswered fields fall back to declared
-priors with a quality flag — never to an implicit refusal.
+Both produce ``ResidentTraits`` — the SHARED per-household profile record
+(D11): persistent categorical traits + explicit comfort reference + flags +
+provenance, drawn once per (replicate, entity) on the ``traits`` RNG stream
+using declared ``ProfilePriors``. This record is policy-agnostic and is the
+single source of truth the LLM fixture also consumes (it only takes the
+biographical/categorical expression).
+
+``PolicyTraits`` is the survey_feedback_v0-PRIVATE numeric layer
+(propensities, intervals, multipliers) derived from the shared traits via the
+named category maps in ``SurveyFeedbackV0Params``. The LLM policy must not
+need it.
 
 M3's standardized schema is not yet delivered; these models are the adapter
 surface. When M3 lands, add a thin ``from_m3_record`` converter here rather
@@ -26,6 +33,9 @@ from pydantic import Field, model_validator
 from ...contracts.base import ContractModel
 from ...parameters.behavior.survey_feedback import (
     TIME_WINDOW_NAMES,
+    ComfortDefaults,
+    ProfilePriors,
+    SharedProfileConfig,
     SurveyFeedbackV0Params,
 )
 from .rng import PURPOSE_TRAITS, RngRegistry
@@ -176,7 +186,9 @@ class PredictedHouseholdProfile(ContractModel):
 
 
 class ResidentTraits(ContractModel):
-    """Persistent per-person traits. Sampled once per (replicate, entity)."""
+    """SHARED per-person profile record (D11). Categorical traits + comfort
+    reference + evidence fields + provenance; NO policy-private numerics.
+    Sampled once per (replicate, entity) on the traits RNG stream."""
 
     person_id: str
     household_id: str
@@ -187,29 +199,39 @@ class ResidentTraits(ContractModel):
     comfort_high_C: float
     comfort_source: str
 
-    adjust_propensity: float = 0.5
-    adjust_category: str | None = None
+    adjust_category: str | None = None  # setpoint-adjust frequency category
 
     dr_willingness_category: str | None = None
-    dr_accept_propensity: float = 0.0
-    dr_delta_class: str = "0"
-    dr_delta_interval_K: tuple[float, float] = (0.0, 0.0)
+    dr_delta_class: str = "0"  # DR tolerance class (0 | 1_2 | 3_4 | gt_4 | 3plus)
 
     period_classes: dict[str, str | None] = Field(default_factory=dict)
-    period_propensities: dict[str, float] = Field(default_factory=dict)
 
     heating_habit_flags: list[str] = Field(default_factory=list)
-    habit_multiplier: float = 1.0
     delegation: str | None = None  # informational only, grants no permission
     heating_control_context: str | None = None
 
-    comfort_winter_label: str | None = None
-    comfort_summer_label: str | None = None
+    comfort_winter_label: str | None = None  # seasonal labels kept separate
+    comfort_summer_label: str | None = None  # (D12: winter/summer preserved)
     willingness_dr_label: str | None = None
-    label_lambda_multiplier: float = 1.0
 
     trait_source: dict[str, str] = Field(default_factory=dict)
     quality_flags: list[str] = Field(default_factory=list)
+
+
+class PolicyTraits(ContractModel):
+    """survey_feedback_v0-PRIVATE numerics derived from shared traits via the
+    named category maps in SurveyFeedbackV0Params. Deterministic (no RNG) —
+    recomputed from traits+params, never a second source of truth."""
+
+    person_id: str
+
+    adjust_propensity: float = 0.5  # scales the comfort-response hazard
+    dr_accept_propensity: float = 0.0  # base per-event acceptance propensity
+    dr_delta_interval_K: tuple[float, float] = (0.0, 0.0)  # held-delta draw range
+    period_propensities: dict[str, float] = Field(default_factory=dict)
+
+    habit_multiplier: float = 1.0
+    label_lambda_multiplier: float = 1.0  # optional comfort-label scenario
 
 
 def _map_propensity(
@@ -227,14 +249,14 @@ def _resolve_comfort(
     low: float | None,
     high: float | None,
     source: str | None,
-    params: SurveyFeedbackV0Params,
+    defaults: ComfortDefaults,
 ) -> tuple[float, float, float, str]:
-    tp = t_pref if t_pref is not None else params.T_pref_C
-    lo = low if low is not None else params.comfort_low_C
-    hi = high if high is not None else params.comfort_high_C
+    tp = t_pref if t_pref is not None else defaults.T_pref_C
+    lo = low if low is not None else defaults.comfort_low_C
+    hi = high if high is not None else defaults.comfort_high_C
     src = source or (
         "fixture_explicit" if t_pref is not None or low is not None
-        else params.comfort_reference_source
+        else defaults.comfort_reference_source
     )
     if not (lo < hi):
         raise ValueError("comfort_low_C must be < comfort_high_C")
@@ -244,7 +266,7 @@ def _resolve_comfort(
 def _label_multiplier(
     winter_label: str | None, params: SurveyFeedbackV0Params
 ) -> float:
-    """Optional comfort-label scenario effect on response speed.
+    """Optional comfort-label scenario effect on response speed (policy-private).
 
     Off unless ``params.comfort_label_scenario`` names the scenario. The label
     is never turned into a temperature offset.
@@ -259,15 +281,25 @@ def _label_multiplier(
 
 def derive_traits(
     profile: RawSurveyProfile | PredictedHouseholdProfile | ResidentTraits | dict,
-    params: SurveyFeedbackV0Params,
+    profile_cfg: SharedProfileConfig | SurveyFeedbackV0Params,
     rng: RngRegistry,
 ) -> ResidentTraits:
-    """Derive persistent traits from a supported profile.
+    """Derive the SHARED trait record from a supported profile (D11).
 
-    Persistent classes are drawn exactly once on the ``traits`` stream keyed by
-    person_id; event-level propensities are mapped deterministically from the
-    trait afterwards (one draw per trait, not per event).
+    ``profile_cfg`` may be a ``SharedProfileConfig`` directly (preferred —
+    it is the single source shared across policy families) or a full
+    ``SurveyFeedbackV0Params``, in which case ``params.profile`` is used.
+
+    Persistent classes are drawn exactly once on the ``traits`` stream keyed
+    by person_id; unknown/unanswered fields fall back to the declared priors
+    with quality flags — never to an implicit refusal. Propensity numerics
+    are NOT produced here; see :func:`derive_propensities`.
     """
+    cfg = (
+        profile_cfg.profile
+        if isinstance(profile_cfg, SurveyFeedbackV0Params)
+        else profile_cfg
+    )
     if isinstance(profile, ResidentTraits):
         return profile
     if isinstance(profile, dict):
@@ -289,18 +321,45 @@ def derive_traits(
                 profile = RawSurveyProfile.model_validate(profile)
 
     if isinstance(profile, RawSurveyProfile):
-        return _traits_from_raw(profile, params, rng)
+        return _traits_from_raw(profile, cfg, rng)
     if isinstance(profile, PredictedHouseholdProfile):
-        return _traits_from_predicted(profile, params, rng)
+        return _traits_from_predicted(profile, cfg, rng)
     raise TypeError(f"unsupported profile type {type(profile)!r}")
 
 
+def derive_propensities(
+    traits: ResidentTraits, params: SurveyFeedbackV0Params
+) -> PolicyTraits:
+    """survey_feedback_v0-private numeric propensities, derived
+    deterministically from shared traits via the named category maps."""
+    fallback = params.profile.priors.unknown_period_propensity
+    habit_mult = 1.0
+    for h in traits.heating_habit_flags:
+        habit_mult *= float(params.habit_multipliers.get(h, 1.0))
+    return PolicyTraits(
+        person_id=traits.person_id,
+        adjust_propensity=_map_propensity(
+            traits.adjust_category, params.adjust_frequency_map, fallback),
+        dr_accept_propensity=_map_propensity(
+            traits.dr_willingness_category, params.dr_acceptance_map, fallback),
+        dr_delta_interval_K=params.dr_interval(traits.dr_delta_class),
+        period_propensities={
+            w: _map_propensity(c, params.period_willingness_map, fallback)
+            for w, c in traits.period_classes.items()
+        },
+        habit_multiplier=habit_mult,
+        label_lambda_multiplier=_label_multiplier(
+            traits.comfort_winter_label, params),
+    )
+
+
 def _traits_from_raw(
-    p: RawSurveyProfile, params: SurveyFeedbackV0Params, rng: RngRegistry
+    p: RawSurveyProfile, cfg: SharedProfileConfig, rng: RngRegistry
 ) -> ResidentTraits:
     flags = list(p.quality_flags)
     src: dict[str, str] = {}
     entity = p.person_id
+    priors = cfg.priors
 
     def _cat_or_prior(
         raw: Any, prior: dict[str, float], field: str
@@ -312,61 +371,54 @@ def _traits_from_raw(
             return drawn, "prior"
         return cat, "survey"
 
-    # daily-adjust propensity (frequency of touching the setpoint)
+    # daily-adjust category (frequency of touching the setpoint)
     adj_cat, adj_src = _cat_or_prior(
-        p.heating_system_set_point, params.prior_adjust_frequency,
+        p.heating_system_set_point, priors.prior_adjust_frequency,
         "heating_system_set_point")
-    adjust_propensity = _map_propensity(
-        adj_cat, params.adjust_frequency_map, params.unknown_period_propensity)
-    src["adjust_propensity"] = adj_src + f"({params.adjust_frequency_map_name})"
+    src["adjust_category"] = adj_src
 
     # DR willingness (willingness_DR is the only overall DR field in the raw
     # survey; it is used once here and NOT combined again with period answers)
     dr_cat, dr_src = _cat_or_prior(
-        p.willingness_DR, params.prior_dr_willingness, "willingness_DR")
-    dr_prop = _map_propensity(
-        dr_cat, params.dr_acceptance_map, params.unknown_period_propensity)
-    src["dr_acceptance"] = dr_src + f"({params.dr_acceptance_map_name})"
+        p.willingness_DR, priors.prior_dr_willingness, "willingness_DR")
+    src["dr_willingness"] = dr_src
 
     # DR tolerance class (category != comfort band, != daily step)
     tol_cat, tol_src = _cat_or_prior(
-        p.temperature_range_set_point_change, params.prior_dr_delta_class,
+        p.temperature_range_set_point_change, priors.prior_dr_delta_class,
         "temperature_range_set_point_change")
     tol_cat = tol_cat or "0"
     src["dr_tolerance"] = tol_src
 
-    # per-window willingness
+    # per-window willingness classes
     period_classes: dict[str, str | None] = {}
-    period_props: dict[str, float] = {}
     raw_by_window = {
         "morning": p.willingness_change_set_point_morning,
         "afternoon": p.willingness_change_set_point_afternoon,
         "evening": p.willingness_change_set_point_evening,
         "night": p.willingness_change_set_point_night,
     }
+    period_src = "survey"
     for w, raw in raw_by_window.items():
-        cat, csrc = _cat_or_prior(raw, params.prior_period_willingness,
+        cat, csrc = _cat_or_prior(raw, priors.prior_period_willingness,
                                   f"willingness_change_set_point_{w}")
         period_classes[w] = cat
-        period_props[w] = _map_propensity(
-            cat, params.period_willingness_map, params.unknown_period_propensity)
-    src["period_propensity"] = csrc + f"({params.period_willingness_map_name})"
+        if csrc != "survey":
+            period_src = csrc
+    src["period_classes"] = period_src
 
     habits = sorted({canon_category(h) or str(h) for h in p.heating_habit_flags})
-    habit_mult = 1.0
-    for h in habits:
-        habit_mult *= float(params.habit_multipliers.get(h, 1.0))
+    src["heating_habit_flags"] = "survey" if habits else "not_available"
 
     tp, lo, hi, csrc2 = _resolve_comfort(
-        p.T_pref_C, p.comfort_low_C, p.comfort_high_C, p.comfort_source, params)
+        p.T_pref_C, p.comfort_low_C, p.comfort_high_C, p.comfort_source,
+        cfg.comfort_defaults)
     src["comfort_reference"] = csrc2
 
-    # Optional comfort-label scenario (off by default); label kept as evidence.
-    label_mult = _label_multiplier(p.comfort_winter, params)
-    src["comfort_label"] = (
-        "survey(assumption_layer)" if params.comfort_label_scenario
-        else "survey_evidence_only"
-    )
+    # Comfort labels kept as seasonal evidence only (D12 winter/summer split
+    # preserved); any label->response mapping is the policy-private scenario
+    # layer, not part of this shared record.
+    src["comfort_label"] = "survey_evidence_only"
 
     delegation = canon_category(p.heating_system_set_point_control)
     src["delegation"] = "survey_informational"
@@ -375,56 +427,50 @@ def _traits_from_raw(
         person_id=p.person_id, household_id=p.household_id,
         building_id=p.building_id,
         T_pref_C=tp, comfort_low_C=lo, comfort_high_C=hi, comfort_source=csrc2,
-        adjust_propensity=adjust_propensity, adjust_category=adj_cat,
-        dr_willingness_category=dr_cat, dr_accept_propensity=dr_prop,
-        dr_delta_class=tol_cat, dr_delta_interval_K=params.dr_interval(tol_cat),
-        period_classes=period_classes, period_propensities=period_props,
-        heating_habit_flags=habits, habit_multiplier=habit_mult,
+        adjust_category=adj_cat,
+        dr_willingness_category=dr_cat,
+        dr_delta_class=tol_cat,
+        period_classes=period_classes,
+        heating_habit_flags=habits,
         delegation=delegation,
         heating_control_context=canon_category(p.heating_control),
         comfort_winter_label=p.comfort_winter,
         comfort_summer_label=p.comfort_summer,
         willingness_dr_label=p.willingness_DR,
-        label_lambda_multiplier=label_mult,
         trait_source=src, quality_flags=flags,
     )
 
 
 def _traits_from_predicted(
-    p: PredictedHouseholdProfile, params: SurveyFeedbackV0Params, rng: RngRegistry
+    p: PredictedHouseholdProfile, cfg: SharedProfileConfig, rng: RngRegistry
 ) -> ResidentTraits:
     flags = list(p.quality_flags)
     src: dict[str, str] = {}
     entity = p.person_id or p.household_id
     person_id = p.person_id or f"{p.household_id}:person0"
+    priors = cfg.priors
 
-    # daily-adjust propensity: optional predicted frequency table
+    # daily-adjust category: optional predicted frequency table
     adj_dist = validate_distribution(
-        p.heating_system_set_point, params.prior_adjust_frequency,
+        p.heating_system_set_point, priors.prior_adjust_frequency,
         "heating_system_set_point", flags)
     adj_cat = rng.draw_category(entity, PURPOSE_TRAITS, adj_dist,
                                 extra="heating_system_set_point")
-    adjust_propensity = _map_propensity(
-        adj_cat, params.adjust_frequency_map, params.unknown_period_propensity)
-    src["adjust_propensity"] = (
-        "prediction" if p.heating_system_set_point else "prior"
-    ) + f"({params.adjust_frequency_map_name})"
+    src["adjust_category"] = (
+        "prediction" if p.heating_system_set_point else "prior")
 
     # DR willingness persistent trait
     dr_dist = validate_distribution(
-        p.heating_dr_willingness, params.prior_dr_willingness,
+        p.heating_dr_willingness, priors.prior_dr_willingness,
         "heating_dr_willingness", flags)
     dr_cat = rng.draw_category(entity, PURPOSE_TRAITS, dr_dist,
                                extra="heating_dr_willingness")
-    dr_prop = _map_propensity(
-        dr_cat, params.dr_acceptance_map, params.unknown_period_propensity)
-    src["dr_acceptance"] = (
-        "prediction" if p.heating_dr_willingness else "prior"
-    ) + f"({params.dr_acceptance_map_name})"
+    src["dr_willingness"] = (
+        "prediction" if p.heating_dr_willingness else "prior")
 
     # DR tolerance persistent class
     tol_dist = validate_distribution(
-        p.temperature_set_point_change, params.prior_dr_delta_class,
+        p.temperature_set_point_change, priors.prior_dr_delta_class,
         "temperature_set_point_change", flags)
     tol_cat = rng.draw_category(entity, PURPOSE_TRAITS, tol_dist,
                                 extra="temperature_set_point_change")
@@ -432,39 +478,36 @@ def _traits_from_predicted(
 
     # per-window willingness persistent classes
     period_classes: dict[str, str | None] = {}
-    period_props: dict[str, float] = {}
     for w in TIME_WINDOW_NAMES:
         raw = (p.set_point_willingness or {}).get(w)
         dist = validate_distribution(
-            raw, params.prior_period_willingness,
+            raw, priors.prior_period_willingness,
             f"set_point_willingness_{w}", flags)
         cat = rng.draw_category(entity, PURPOSE_TRAITS, dist,
                                 extra=f"set_point_willingness_{w}")
         period_classes[w] = cat
-        period_props[w] = _map_propensity(
-            cat, params.period_willingness_map, params.unknown_period_propensity)
-    src["period_propensity"] = (
-        "prediction" if p.set_point_willingness else "prior"
-    ) + f"({params.period_willingness_map_name})"
+    src["period_classes"] = (
+        "prediction" if p.set_point_willingness else "prior")
 
     tp, lo, hi, csrc2 = _resolve_comfort(
-        p.T_pref_C, p.comfort_low_C, p.comfort_high_C, p.comfort_source, params)
+        p.T_pref_C, p.comfort_low_C, p.comfort_high_C, p.comfort_source,
+        cfg.comfort_defaults)
     src["comfort_reference"] = csrc2
     src["comfort_label"] = "not_available_in_prediction"
     src["delegation"] = "not_available_in_prediction"
+    src["heating_habit_flags"] = "not_available_in_prediction"
 
     return ResidentTraits(
         person_id=person_id, household_id=p.household_id,
         building_id=p.building_id,
         T_pref_C=tp, comfort_low_C=lo, comfort_high_C=hi, comfort_source=csrc2,
-        adjust_propensity=adjust_propensity, adjust_category=adj_cat,
-        dr_willingness_category=dr_cat, dr_accept_propensity=dr_prop,
-        dr_delta_class=tol_cat, dr_delta_interval_K=params.dr_interval(tol_cat),
-        period_classes=period_classes, period_propensities=period_props,
-        heating_habit_flags=[], habit_multiplier=1.0,
+        adjust_category=adj_cat,
+        dr_willingness_category=dr_cat,
+        dr_delta_class=tol_cat,
+        period_classes=period_classes,
+        heating_habit_flags=[],
         delegation=None, heating_control_context=None,
         comfort_winter_label=None, comfort_summer_label=None,
         willingness_dr_label=None,
-        label_lambda_multiplier=1.0,
         trait_source=src, quality_flags=flags,
     )

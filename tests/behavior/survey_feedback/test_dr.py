@@ -12,6 +12,7 @@ from helpers import (
     make_obs,
     make_person_obs,
     make_traits,
+    set_prop,
 )
 from urban_energy.behavior.survey_feedback import SurveyFeedbackPolicy
 from urban_energy.contracts import ActionType, DRSpec, OutcomeStatus
@@ -51,9 +52,9 @@ class TestAcceptanceDrawnOnce:
         """B02: an offered event is evaluated once; re-observing it does not
         re-sample acceptance or change the held magnitude."""
         pol = make_policy()
-        pol.reset([make_traits(dr_accept_propensity=1.0,
-                               dr_delta_interval_K=(1.0, 2.0))],
-                  {"replicate_id": "r0", "base_seed": 9})
+        pol.reset([make_traits()], {"replicate_id": "r0", "base_seed": 9})
+        set_prop(pol, "p1", dr_accept_propensity=1.0,
+                 dr_delta_interval_K=(1.0, 2.0))
         obs = _obs(0, EVENT)
         dec1 = _decide(pol, obs)
         accepts = [d for d in dec1 if d.action_type == ActionType.ACCEPT_DR]
@@ -71,8 +72,8 @@ class TestAcceptanceDrawnOnce:
 
     def test_decline_also_drawn_once(self) -> None:
         pol = make_policy()
-        pol.reset([make_traits(dr_accept_propensity=0.0)],
-                  {"replicate_id": "r0", "base_seed": 9})
+        pol.reset([make_traits()], {"replicate_id": "r0", "base_seed": 9})
+        set_prop(pol, "p1", dr_accept_propensity=0.0)
         dec = _decide(pol, _obs(0, EVENT))
         declines = [d for d in dec if d.action_type == ActionType.DECLINE_DR]
         assert len(declines) == 1
@@ -85,6 +86,7 @@ class TestAcceptanceDrawnOnce:
     def test_acceptance_outcome_marks_event_accepted(self) -> None:
         pol = make_policy()
         pol.reset([make_traits()], {"replicate_id": "r0", "base_seed": 9})
+        set_prop(pol, "p1", dr_accept_propensity=1.0)
         dec = _decide(pol, _obs(0, EVENT))
         accept = next(d for d in dec if d.action_type == ActionType.ACCEPT_DR)
         setpoint = next(d for d in dec
@@ -103,9 +105,9 @@ class TestAcceptanceDrawnOnce:
         """A 0C tolerance trait can accept but requests no reduction; daily
         comfort control is unaffected (B04 companion case)."""
         pol = make_policy()
-        pol.reset([make_traits(dr_accept_propensity=1.0,
-                               dr_delta_interval_K=(0.0, 0.0))],
-                  {"replicate_id": "r0", "base_seed": 9})
+        pol.reset([make_traits()], {"replicate_id": "r0", "base_seed": 9})
+        set_prop(pol, "p1", dr_accept_propensity=1.0,
+                 dr_delta_interval_K=(0.0, 0.0))
         dec = _decide(pol, _obs(0, EVENT))
         assert any(d.action_type == ActionType.ACCEPT_DR for d in dec)
         assert not any(d.action_type == ActionType.REQUEST_LOCAL_SETPOINT
@@ -115,9 +117,9 @@ class TestAcceptanceDrawnOnce:
 class TestWithdrawAndRecovery:
     def _accepted_policy(self) -> SurveyFeedbackPolicy:
         pol = make_policy()
-        pol.reset([make_traits(dr_accept_propensity=1.0,
-                               dr_delta_interval_K=(2.0, 2.0))],
-                  {"replicate_id": "r0", "base_seed": 9})
+        pol.reset([make_traits()], {"replicate_id": "r0", "base_seed": 9})
+        set_prop(pol, "p1", dr_accept_propensity=1.0,
+                 dr_delta_interval_K=(2.0, 2.0))
         dec = _decide(pol, _obs(0, EVENT))
         for d in dec:
             pol.ingest_feedback(make_feedback(
@@ -183,9 +185,9 @@ class TestWithdrawAndRecovery:
     def test_rate_limited_recovery_steps(self) -> None:
         pol = make_policy(dr_recovery="rate_limited", rate_limit_K_per_h=4.0,
                           step_K=0.5, max_single_adjust_K=1.0)
-        pol.reset([make_traits(dr_accept_propensity=1.0,
-                               dr_delta_interval_K=(2.0, 2.0))],
-                  {"replicate_id": "r0", "base_seed": 9})
+        pol.reset([make_traits()], {"replicate_id": "r0", "base_seed": 9})
+        set_prop(pol, "p1", dr_accept_propensity=1.0,
+                 dr_delta_interval_K=(2.0, 2.0))
         dec = _decide(pol, _obs(0, EVENT))
         for d in dec:
             pol.ingest_feedback(make_feedback(
@@ -220,9 +222,9 @@ class TestWithdrawAndRecovery:
         """A rejected/deferred emit retries with the SAME drawn decision —
         the acceptance itself is never re-sampled (B02 transport retry)."""
         pol = make_policy()
-        pol.reset([make_traits(dr_accept_propensity=1.0,
-                               dr_delta_interval_K=(1.5, 1.5))],
-                  {"replicate_id": "r0", "base_seed": 9})
+        pol.reset([make_traits()], {"replicate_id": "r0", "base_seed": 9})
+        set_prop(pol, "p1", dr_accept_propensity=1.0,
+                 dr_delta_interval_K=(1.5, 1.5))
         dec = _decide(pol, _obs(0, EVENT))
         accept = next(d for d in dec if d.action_type == ActionType.ACCEPT_DR)
         pol.ingest_feedback(make_feedback(

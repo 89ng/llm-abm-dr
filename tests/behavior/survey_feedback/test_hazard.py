@@ -5,7 +5,7 @@ import math
 
 import pytest
 
-from helpers import make_obs, make_person_obs, make_traits
+from helpers import make_obs, make_person_obs, make_traits, set_prop
 from urban_energy.behavior.survey_feedback import SurveyFeedbackPolicy
 from urban_energy.parameters.behavior.survey_feedback import (
     SurveyFeedbackV0Params,
@@ -31,8 +31,8 @@ def _params(dt_hint: int = 300) -> SurveyFeedbackV0Params:
 
 def _policy(seed: int) -> SurveyFeedbackPolicy:
     pol = SurveyFeedbackPolicy(_params())
-    pol.reset([make_traits(adjust_propensity=1.0)],
-              {"replicate_id": "r0", "base_seed": seed})
+    pol.reset([make_traits()], {"replicate_id": "r0", "base_seed": seed})
+    set_prop(pol, "p1", adjust_propensity=1.0)
     return pol
 
 
