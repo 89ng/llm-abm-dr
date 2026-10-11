@@ -8,11 +8,11 @@ ready_for_codex_review / codex_approved / blocked。
 | 工作流 | 负责人 | 状态 | 接口版本 | 分支/提交 | 测试 | 阻塞 | 下一步 |
 |---|---|---|---|---|---|---|---|
 | M0 环境基线 | 协调者 | ready_for_codex_review | 0.1 | main e7e73ae | 21 passed; preflight 17/0 | 无 | Codex 验收 |
-| M1 LLM 运行链 | 子智能体 d8e189fb | ready_for_codex_review | 0.1 | merged main 292f0ba | 61 tests | 无（mock-only） | 真实 API 需用户提供端点/预算 |
-| M2 热物理 | 子智能体 782800a3 | ready_for_codex_review | 0.1 | merged main 52a1694 | 100 tests (含 JAX parity) | GPU 未执行 | GPU 可选验证 |
+| M1 LLM 运行链 | 子智能体 d8e189fb | ready_for_codex_review | 0.1 | merged main 3674bfd (含 D10/D13/D15 persona 修正) | 90 tests | 真实 API 需端点/预算 | 原版小传链路已验证；revised 暂停待专项修订 |
+| M2 热物理 | 子智能体 782800a3 | ready_for_codex_review | 0.1 | merged main 3ad5312 (含 D12/D13 冷热分通道) | 113 tests | GPU 未执行 | cooling_target_C 暂走 extra 通道，v0.2 契约化待定 |
 | M3 数据回放 | 子智能体 05a241a5 | ready_for_codex_review | 0.1 | merged main 97cb0ce | 69 tests | 无 | — |
-| M4 问卷策略 | 子智能体 d92bdf63 | ready_for_codex_review | 0.1 | merged main f29f6b0 | 67 tests | 无 | — |
-| M5 集成 | 协调者 | in_progress | 0.1 | main 76192c8 | 4 integration + 全量 309 passed | 验证报告待收 | WCC 模式接线、archived_trace 闭环、LLM 策略接线、replay/benchmark CLI |
+| M4 问卷策略 | 子智能体 d92bdf63 | ready_for_codex_review | 0.1 | merged main db4b59a (含 D11–D13 共享画像分层) | 82 tests | 无 | 共享画像可上移共享层（D11，待定） |
+| M5 集成 | 协调者 | in_progress | 0.1 | main e6a5309 | 全量 369 passed | 验证报告待收 | WCC 模式接线、archived_trace 闭环、replay/benchmark CLI |
 | 数据审计 | 只读子智能体 898c4729 | completed | — | docs/progress/DATA_AUDIT.md | — | — | 已供 M3/M4 引用 |
 | 验证·接口/异步 | 只读子智能体 cea37b5b | in_progress | — | worktree llm_abm-v1 | — | — | 报告后并入决策 |
 | 验证·物理/舒适 | 只读子智能体 174c5368 | in_progress | — | worktree llm_abm-v2 | — | — | 报告后并入决策 |
