@@ -305,6 +305,14 @@ class TestPersonaConsistencyAtReset:
             None,
         )
 
+    def test_blank_biography_fails_at_reset(self):
+        """An existing record whose biography text is empty/blank is NOT a
+        resolved persona — strict mode rejects it at reset(), never a
+        silent default story (review R2 support item)."""
+        policy = self._policy({"p1": "   \n\t "})
+        with pytest.raises(PromptRenderError, match="persona"):
+            policy.reset({"persons": [{"person_id": "p1"}]}, None)
+
     def test_skip_ablation_tolerates_missing(self):
         """on_missing='skip' is only for named no-persona ablations."""
         policy = self._policy({"p1": BIO}, on_missing="skip")

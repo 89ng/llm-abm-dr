@@ -32,6 +32,16 @@ DOUBLED (injectable, offline-only):
     producing token-hash sparse vectors so the real in-memory Qdrant store
     works without downloading the fastembed model. Embedding quality is not
     the object of integration evidence.
+  - ``_CompatVectorStore`` / ``_StreamCompatVectorStore``: subclasses of the
+    vendor ``VectorStore`` installed in place of the default instances at
+    agent build time. They only adapt the query call to the installed
+    qdrant-client (``models.NamedSparseVector`` + ``client.search`` were
+    removed in qdrant-client >= 1.16; the subclass detects the API and uses
+    ``client.query_points(query=SparseVector, using="text-sparse")``) and,
+    for the stream store only, tag indexed docs with ``type: "stream"`` —
+    the tag ``StreamMemory.search`` filters on but ``StreamMemory.add``
+    never writes (latent vendor mismatch; without it the type filter
+    excludes every stream doc). No vendor file is edited.
 
 Persona channel: agents are built from real ``agentsV3.json`` records
 (id/name/gender/age/education/occupation/income/background_story); the
@@ -40,13 +50,39 @@ biography is written into ``memory.status["background_story"]`` verbatim
 its outbound LLM dialog, so captured requests prove per-resident persona
 routing (D15).
 
+Tick structure (review R2-01): ``advance()`` is invoked by the coordinator
+once per sim tick. It (a) captures the pre-forward activity view that
+:meth:`as1_frame` serves, (b) runs every agent's real ``run()``/``forward()``
+— plan check/update, step execution, needs/cognition — unconditionally, and
+(c) computes the cheap comfort/DR due schedule. The due flag now gates only
+the EXPENSIVE comfort dialog inside the vendor ``comfort_dr_checkpoint``
+(``comfort_decision_due``/``comfort_trigger_flags``), never whether
+``forward()`` runs: ``step_count`` advances every sim tick regardless of
+comfort state. ``decide()`` is the harvest path: it converts each due
+person's ``pending_control_request`` into a contract Decision — it never
+re-runs ``forward()``.
+
+Failed one-shot events (review R2-03): when a due-reason source (one-shot
+event, DR offer, trigger) yields a failed comfort call — timeout, error or
+no well-formed decision — the offer is NOT consumed. It persists in
+``_PersonState.pending_offer`` with a stable ``request_id`` (reused on every
+retry, giving resolver-level idempotence), a ``retry_after_s`` backoff
+(``ComfortPolicyConfig.retry_backoff_s``) and an attempt counter capped by
+``ComfortPolicyConfig.max_attempts``. Exhausted offers are reported via
+``policy.coordinator_failures`` and their trigger events consumed so the
+run can terminate; the runner is expected to mark the run degraded.
+Pending (not yet exhausted) offers survive ``snapshot()``/``restore()``
+so a resumed run keeps retrying.
+
 Snapshot boundary: ``snapshot()``/``restore()`` round-trip the full
 ``memory.status`` data dict, ``step_count``, ``NeedsBlock``/``PlanBlock``
-scalar cursors and the stream-memory nodes + id counter. The Qdrant ANN
-index and the agent ``context`` DotDict are NOT serialized — they are
-re-derived (context is rebuilt by ``before_forward`` every forward; ANN
-search degrades to "Nothing" until new documents are embedded). Non-JSON
-values (e.g. ``deque``) are tagged; anything else degrades to a repr string.
+scalar cursors, the stream-memory nodes + id counter, per-person
+``_PersonState`` (incl. pending offers) and ``coordinator_failures``. The
+agent ``context`` DotDict is NOT serialized (rebuilt by ``before_forward``
+every forward); the Qdrant ANN index is NOT serialized but IS rebuilt on
+restore by re-embedding every restored stream node's description with the
+same tags ``StreamMemory.add`` writes. Non-JSON values (e.g. ``deque``) are
+tagged; anything else degrades to a repr string.
 """
 from __future__ import annotations
 
@@ -69,11 +105,16 @@ from ...contracts import (
     DecisionSchedule,
     DecisionStatus,
     FeedbackBatch,
+    BehaviorFrame,
+    HouseholdBehavior,
     ObservationBatch,
+    OccupancySemantics,
     OutcomeStatus,
     PersonObservation,
     PolicyKind,
+    SourceKind,
 )
+from ..adapters.activity_map import PRESENCE, ActivityMapper
 from .as1_bridge import (
     observation_to_status_fields,
     pending_request_to_decision,
@@ -98,6 +139,8 @@ from agentsociety.environment import Environment, EnvironmentConfig
 from agentsociety.llm.llm import LLM
 from agentsociety.memory import Memory
 from agentsociety.memory.memory import MemoryNode
+from agentsociety.utils.decorators import lock_decorator
+from agentsociety.vectorstore import VectorStore
 from agentsociety_community.agents.citizens.cityagent.energyagent import (
     EnergyAgent,
 )
@@ -107,11 +150,25 @@ from agentsociety_community.agents.citizens.cityagent.sharing_params import (
 from fastembed import SparseTextEmbedding
 from fastembed.sparse.sparse_embedding_base import SparseEmbedding
 from openai import NOT_GIVEN
+from qdrant_client.http import models as _qmodels
 
 
 # ---------------------------------------------------------------------------
 # scripted offline doubles (LLM service, environment clock, embedding model)
 # ---------------------------------------------------------------------------
+
+
+async def _kv(status, key: str, default=None):
+    """KVMemory.get tolerating absent keys.
+
+    Vendor ``KVMemory.get(key, None)`` raises ``KeyError`` when the key is
+    missing (only non-None defaults are honored). Optional reads must go
+    through this helper instead.
+    """
+    try:
+        return await status.get(key, default)
+    except KeyError:
+        return default
 
 
 class DeterministicSparseEmbedding(SparseTextEmbedding):
@@ -153,6 +210,112 @@ class DeterministicSparseEmbedding(SparseTextEmbedding):
 
     def passage_embed(self, texts, **kwargs):
         return iter([self._embed_one(t) for t in texts])
+
+
+class _CompatVectorStore(VectorStore):
+    """qdrant-client compatibility shim (vendor files untouched).
+
+    The vendor ``VectorStore.similarity_search`` builds
+    ``models.NamedSparseVector`` and calls ``client.search`` — both removed
+    in qdrant-client >= 1.16 (installed: 1.19.x), where sparse queries use
+    ``client.query_points(query=SparseVector, using=<sparse-name>)``. This
+    subclass keeps every other vendor behavior (in-memory client,
+    collection schema, ``add_documents``/``delete_documents``) and only
+    re-implements the query call behind an API-detection branch. The
+    ``@lock_decorator`` contract is preserved; the method is re-implemented
+    rather than delegating to ``super()`` because the vendor lock is not
+    reentrant.
+    """
+
+    @lock_decorator
+    async def similarity_search(
+        self,
+        query: str,
+        k: int = 4,
+        filter: Optional[dict] = None,
+    ) -> list[tuple[str, float, dict]]:
+        query_embedding = list(self._embeddings.query_embed(query))[0]
+        sparse = _qmodels.SparseVector(
+            indices=query_embedding.indices.tolist(),
+            values=query_embedding.values.tolist(),
+        )
+        must_conditions = []
+        for key, value in (filter or {}).items():
+            if isinstance(value, dict):
+                must_conditions.append(
+                    _qmodels.FieldCondition(
+                        key=key,
+                        range=_qmodels.Range(
+                            gte=value.get("gte"),
+                            lte=value.get("lte"),
+                            gt=value.get("gt"),
+                            lt=value.get("lt"),
+                        ),
+                    )
+                )
+            else:
+                must_conditions.append(
+                    _qmodels.FieldCondition(
+                        key=key,
+                        match=_qmodels.MatchValue(value=value),
+                    )
+                )
+        if hasattr(_qmodels, "NamedSparseVector") and hasattr(
+            self._client, "search"
+        ):
+            # legacy qdrant-client (vendor's original target)
+            named_vector = _qmodels.NamedSparseVector(
+                name="text-sparse", vector=sparse
+            )
+            hits = self._client.search(
+                collection_name=self._collection_name,
+                query_vector=named_vector,
+                limit=k,
+                query_filter=_qmodels.Filter(must=must_conditions),
+            )
+        else:
+            resp = self._client.query_points(
+                collection_name=self._collection_name,
+                query=sparse,
+                using="text-sparse",
+                query_filter=_qmodels.Filter(must=must_conditions),
+                limit=k,
+            )
+            hits = resp.points
+        results = []
+        for hit in hits:
+            if hit.payload is None:
+                continue
+            results.append(
+                (
+                    hit.payload.get("content", ""),
+                    hit.score,
+                    {
+                        k_: v
+                        for k_, v in hit.payload.items()
+                        if k_ != "content"
+                    },
+                )
+            )
+        return results
+
+
+class _StreamCompatVectorStore(_CompatVectorStore):
+    """Stream-memory store: additionally tags docs ``type: "stream"``.
+
+    ``StreamMemory.search`` filters on ``type == "stream"`` but the vendor
+    ``StreamMemory.add`` only tags ``topic``/``day``/``time`` — on this
+    qdrant-client version a missing payload key fails the ``must``
+    condition, so un-tagged docs are unsearchable. The stream store only
+    ever holds stream docs, so injecting the tag is a truthful fix of the
+    latent vendor mismatch, not a semantic change.
+    """
+
+    async def add_documents(self, documents, extra_tags=None):
+        tags = {"type": "stream"}
+        if extra_tags:
+            tags.update(extra_tags)
+        return await super().add_documents(documents, extra_tags=tags)
 
 
 class _NullEconomyClient:
@@ -233,6 +396,63 @@ DEFAULT_AS1_PLAN = {
         {"intention": "Rest at home", "type": "other"},
         {"intention": "Quiet leisure activity", "type": "other"},
     ],
+}
+
+# ---------------------------------------------------------------------------
+# AS1 plan state -> canonical activity code mapping (as1_frame, R2-01)
+# ---------------------------------------------------------------------------
+#
+# Canonical vocabulary: the codes of ``behavior/adapters/activity_map.py``
+# (``PRESENCE`` keys: sleep, personal_care, cook, eat_home, dishwashing,
+# laundry, cleaning, leisure_home, work_home, at_home_other, work_away,
+# commute, eat_out, shopping, errands, social, leisure_out, exercise_out,
+# travel, away_other, unknown). The AS1 intention text (current_plan step
+# ``intention`` or plan ``target``) is mapped through the shared, declared
+# ``ActivityMapper`` rule table — deterministic, conservative, no LLM:
+# unmapped intentions yield "unknown", never fabricated precision.
+#
+# Position reconciliation: physical position (``memory.status["position"]``
+# vs ``["home"]``, plus the "moving" status) is presence truth and wins over
+# the code's declared presence prior:
+#
+#   | is_at_home | mapped code's prior | emitted code     |
+#   |------------|---------------------|------------------|
+#   | True       | away                | at_home_other    |
+#   | False      | home / unknown      | away_other       |
+#   | None       | any                 | mapped code      |
+#
+# A recoded row carries the ``position_override`` quality flag. The generic
+# ``*_other`` codes record only the observed location — they fabricate no
+# activity detail, and they keep ``person_activity`` consistent with the
+# canonical presence vocabulary so away persons are never counted present.
+
+# Declared non-HVAC load model (ASSUMPTION, not an appliance model):
+# per-person average power by canonical activity code, applied only while
+# the person is present. Away codes draw nothing at the home. ``unknown``
+# falls back to ``default_activity_power_W``; the household row is computed
+# ONCE here (never once per appliance).
+DEFAULT_ACTIVITY_POWER_W: dict[str, float] = {
+    "sleep": 40.0,
+    "personal_care": 150.0,
+    "cook": 1200.0,
+    "eat_home": 150.0,
+    "dishwashing": 800.0,
+    "laundry": 800.0,
+    "cleaning": 300.0,
+    "leisure_home": 150.0,
+    "work_home": 200.0,
+    "at_home_other": 120.0,
+    "work_away": 0.0,
+    "commute": 0.0,
+    "eat_out": 0.0,
+    "shopping": 0.0,
+    "errands": 0.0,
+    "social": 0.0,
+    "leisure_out": 0.0,
+    "exercise_out": 0.0,
+    "travel": 0.0,
+    "away_other": 0.0,
+    "unknown": 100.0,
 }
 
 
@@ -386,8 +606,22 @@ class _AgentLoop:
         )
 
     def close(self) -> None:
+        """Stop the loop, join the daemon thread, close the loop.
+
+        Idempotent and safe from any thread except the loop's own; called
+        from ``AS1ResidentPolicy.close`` on both normal and exception paths
+        (runner ``finally``) so no private thread outlives the run.
+        """
         try:
             self._loop.call_soon_threadsafe(self._loop.stop)
+        except Exception:
+            pass
+        if self._thread.is_alive() and (
+            threading.current_thread() is not self._thread
+        ):
+            self._thread.join(timeout=10.0)
+        try:
+            self._loop.close()
         except Exception:
             pass
 
@@ -522,6 +756,15 @@ class AS1PolicyConfig:
     # AOI ids used for the offline sim environment
     home_aoi_base: int = 1000
     work_aoi_base: int = 2000
+    # R2-01 as1_frame: declared non-HVAC load model (ASSUMPTION — tagged in
+    # quality_flags, NOT a fabricated appliance model). Per-present-person
+    # average power by canonical activity code, plus a standby baseline per
+    # household; ``unknown``/unlisted codes use default_activity_power_W.
+    activity_power_W: dict[str, float] = field(
+        default_factory=lambda: dict(DEFAULT_ACTIVITY_POWER_W)
+    )
+    base_load_W: float = 60.0
+    default_activity_power_W: float = 100.0
 
 
 class AS1PersonaError(ValueError):
@@ -540,12 +783,29 @@ class AS1ResidentPolicy:
     The contract gives the policy the obs -> Decision path and the behavior
     source the frame path; keeping the AS1 agents inside the policy mirrors
     ``LLMResidentPolicy`` one-for-one so ``make_policy``/``run_closed_loop``
-    treat it as a drop-in. The agents' own activity planning still advances
-    in parallel (``forward()`` runs the real Needs/Plan blocks) and is
-    exposed via :meth:`as1_activity` + ``memory.status["as1_activity"]`` /
-    ``["is_at_home"]``; BehaviorFrames still come from the configured source
-    this round (documented limitation — occupancy truth for physics stays
-    with the archived/configured source).
+    treat it as a drop-in.
+
+    Activity surface (R2-01): every ``advance()`` runs each agent's real
+    ``forward()`` — the AS1 plan/needs/cognition chain advances every sim
+    tick whether or not a comfort decision is due. The live plan/position
+    state is exposed two ways: the observational :meth:`as1_activity`, and
+    :meth:`as1_frame` which emits a contract ``BehaviorFrame`` for the
+    interval ``[elapsed_s, elapsed_s + dt_s)`` built from the activity in
+    effect at interval start (the pre-forward state — no lookahead). The
+    frame carries canonical activity codes (``activity_map.py`` PRESENCE
+    vocabulary), count-semantics occupancy and a declared non-HVAC load
+    model; the coordinator may source BehaviorFrames from it when the
+    wiring selects online-AS1 activity. Fixed-activity replay
+    (synthetic/archived sources) remains a first-class control mode —
+    ``as1_frame`` is an additional surface, not a replacement.
+
+    Failure surface (R2-03): ``coordinator_failures`` is a cumulative list
+    of ``{person_id, reason_code, event_id, attempts}`` records — one per
+    comfort offer that exhausted ``ComfortPolicyConfig.max_attempts``
+    retries (or hit an unrecoverable error). The runner reads it after
+    ``decide()``; a non-empty list means the run should not be reported
+    clean. ``forward()``-level agent errors are recorded the same way
+    with ``event_id=None``.
     """
 
     policy_kind = PolicyKind.LLM  # contract kind for LLM-driven residents
@@ -583,6 +843,16 @@ class AS1ResidentPolicy:
         self._last_schedule: DecisionSchedule | None = None
         self._calendar_synced = False
         self._closed = False
+        # R2-01: activity/frame surfaces. _pre_forward_activity caches the
+        # activity view captured at the START of each advance() (before
+        # that tick's forward) so as1_frame() reports the activity in
+        # effect at interval start regardless of coordinator call order.
+        self._activity_mapper = ActivityMapper()
+        self._pre_forward_activity: dict[int, dict[str, dict]] = {}
+        self._household_of: dict[str, str] = {}
+        self._building_of: dict[str, str | None] = {}
+        # R2-03: coordinator-visible failure records (see class docstring)
+        self.coordinator_failures: list[dict[str, Any]] = []
 
     # -- construction ------------------------------------------------------
 
@@ -609,14 +879,48 @@ class AS1ResidentPolicy:
                     f"match profiles id_namespace {profile_ns!r}"
                 )
             missing = sorted(set(ids) - set(self._persona_records))
-            if missing and pcfg.on_missing == "error":
+            # strict persona coverage also rejects an EXISTING record whose
+            # biography text is empty/blank — otherwise the agent silently
+            # falls back to a default story (review R2 support item)
+            empty = sorted(
+                pid
+                for pid in set(ids) - set(missing)
+                if not (
+                    isinstance(
+                        self._persona_records.get(pid, {}).get(
+                            pcfg.text_field
+                        ),
+                        str,
+                    )
+                    and str(
+                        self._persona_records[pid][pcfg.text_field]
+                    ).strip()
+                )
+            )
+            if (missing or empty) and pcfg.on_missing == "error":
+                detail = []
+                if missing:
+                    detail.append(
+                        f"profiles reference {missing} with no record "
+                        "in the persona source"
+                    )
+                if empty:
+                    detail.append(
+                        f"persona records {empty} carry an empty/blank "
+                        f"{pcfg.text_field!r} text"
+                    )
                 raise AS1PersonaError(
-                    f"persona id mismatch: profiles reference {missing} "
-                    "with no record in the persona source "
-                    "(on_missing='error')"
+                    "persona coverage failure: "
+                    + "; ".join(detail)
+                    + " (on_missing='error')"
                 )
         self._persons = {}
         self._agents = {}
+        self._pre_forward_activity = {}
+        self._household_of = {}
+        self._building_of = {}
+        self.coordinator_failures = []
+        self._calendar_synced = False
         for pid in sorted(ids):
             self._loop.run(self._build_agent(pid))
 
@@ -647,6 +951,14 @@ class AS1ResidentPolicy:
             embedding=self._embedding,
             memory_config=memory_config,
         )
+        # qdrant-client compat shim: replace the vendor vector stores with
+        # subclasses that speak the installed query API (no vendor edits).
+        # The stream store additionally tags docs ``type: "stream"`` so the
+        # vendor search filter can match them (see _StreamCompatVectorStore).
+        memory.stream._vectorstore = _StreamCompatVectorStore(
+            self._embedding
+        )
+        memory.status._vectorstore = _CompatVectorStore(self._embedding)
         params = SocietyAgentConfig.model_validate(
             dict(self.config.agent_params)
         )
@@ -710,16 +1022,59 @@ class AS1ResidentPolicy:
 
         async def hook(agent) -> dict | None:
             status = agent.memory.status
+            st = self._persons.setdefault(person_id, _PersonState())
+            now = int(self.environment._tick)
+            cfg = self.config.comfort
+
+            # A stored-but-unconsumed request is replayed verbatim: the
+            # checkpoint re-stores it and clears the flags, keeping the
+            # logical request idempotent until decide() harvests it.
+            existing = (
+                await status.get("pending_control_request", {}) or {}
+            )
+            if existing:
+                return existing
+
+            offer = st.pending_offer
+            if offer is not None and offer.get("exhausted"):
+                # terminal: never retry; make sure the checkpoint flags
+                # are cleared so the hook is not re-entered
+                await status.update("comfort_trigger_flags", [])
+                await status.update("comfort_decision_due", False)
+                return None
+            if offer is None:
+                # hook fired without a policy-created offer (edge: flags
+                # restored from memory, plan_finished triggers, ...)
+                offer = self._new_offer(
+                    st, person_id, now, "due_flag", []
+                )
+                st.pending_offer = offer
+            retry_after = offer.get("retry_after_s")
+            if retry_after is not None and now < int(retry_after):
+                return None  # backoff: flags stay set, no LLM call
+
             story = await status.get("background_story", "")
-            indoor = await status.get("indoor_temperature_C", None)
-            low = await status.get("comfort_low_C", None)
-            high = await status.get("comfort_high_C", None)
+            indoor = await _kv(status, "indoor_temperature_C")
+            low = await _kv(status, "comfort_low_C")
+            high = await _kv(status, "comfort_high_C")
             sensation = await status.get("thermal_sensation", "neutral")
             discomfort = await status.get("discomfort_duration_s", 0)
-            setpoint = await status.get("requested_setpoint_C", None)
+            setpoint = await _kv(status, "requested_setpoint_C")
             perms = await status.get("control_permissions", [])
             dr_event = await status.get("dr_event", {})
             flags = await status.get("comfort_trigger_flags", [])
+            # R2-03/feedback: the next prompt must carry the resolver's
+            # verdict on the last action and the currently applied control
+            outcome = await status.get("last_action_outcome", {}) or {}
+            applied = (
+                await status.get("current_applied_control", {}) or {}
+            )
+            outcome_str = (
+                f"{outcome.get('status', '?')} "
+                f"({outcome.get('reason_code') or 'no reason'})"
+                if outcome
+                else "none yet"
+            )
             allowed = self._allowed_actions_status(perms)
             day, t = self.environment.get_datetime(format_time=True)
             user = (
@@ -731,6 +1086,9 @@ class AS1ResidentPolicy:
                 f"- Thermal sensation: {sensation}\n"
                 f"- Continuous discomfort: {discomfort} s\n"
                 f"- Requested setpoint: {setpoint} degC\n"
+                f"- Result of your last action request: {outcome_str}\n"
+                f"- Currently applied control: "
+                f"{json.dumps(applied, default=str)}\n"
                 f"- DR event: {json.dumps(dr_event, default=str)}\n"
                 f"- Trigger flags: {', '.join(map(str, flags))}\n"
                 f"- Permitted actions: {', '.join(allowed)}\n\n"
@@ -740,20 +1098,33 @@ class AS1ResidentPolicy:
                 '"reason": "too cold"} '
                 'or {"action_type": "hold", "reason": "comfortable"}.'
             )
-            resp = await agent.llm.atext_request(
-                [{"role": "user", "content": user}],
-                response_format={"type": "json_object"},
-            )
-            parsed = _extract_json_object(str(resp))
-            if not parsed:
+            offer["attempts"] = int(offer.get("attempts", 0)) + 1
+            try:
+                resp = await agent.llm.atext_request(
+                    [{"role": "user", "content": user}],
+                    response_format={"type": "json_object"},
+                )
+            except Exception as e:  # noqa: BLE001 - offer retry, see below
+                await self._offer_attempt_failed(
+                    st, offer, now, type(e).__name__, status
+                )
                 return None
-            action = parsed.get("action_type")
+            parsed = _extract_json_object(str(resp))
+            action = parsed.get("action_type") if parsed else None
             if action not in allowed:
-                return None  # out-of-scope answer: due flag stays, retry later
+                # malformed/unpermitted answer: a failed attempt, retried
+                # on the same schedule as transport errors
+                await self._offer_attempt_failed(
+                    st, offer, now, "malformed_decision", status
+                )
+                return None
             req: dict[str, Any] = {
                 "action_type": action,
                 "reason_code": "as1_comfort_decision",
                 "note": str(parsed.get("reason", ""))[:240] or None,
+                # the SAME logical request id is reused on every retry —
+                # resolver dedup makes the eventual application idempotent
+                "request_id": offer["request_id"],
             }
             if parsed.get("requested_value") is not None:
                 req["requested_value"] = float(parsed["requested_value"])
@@ -761,17 +1132,106 @@ class AS1ResidentPolicy:
                 req["unit"] = str(parsed["unit"])
             elif action == ActionType.REQUEST_LOCAL_SETPOINT.value:
                 req["unit"] = "degC"
+            st.pending_offer = None
+            st.retry_not_before_elapsed_s = None
             return req
 
         return hook
 
+    def _new_offer(
+        self,
+        st: _PersonState,
+        person_id: str,
+        now: int,
+        reason: str,
+        event_ids: list[str],
+        offer_id: str | None = None,
+    ) -> dict:
+        """Create a pending comfort offer with a stable logical request id."""
+        st.offer_seq += 1
+        if offer_id is None:
+            offer_id = (
+                f"evt:{','.join(sorted(event_ids))}"
+                if event_ids
+                else f"chk:{reason}:o{st.offer_seq}"
+            )
+        return {
+            "offer_id": offer_id,
+            "person_id": person_id,
+            "reason": reason,
+            "event_ids": list(event_ids),
+            "request_id": f"{self.run_id}:{person_id}:{offer_id}",
+            "attempts": 0,
+            "created_at_s": int(now),
+            "failed_at_s": None,
+            "retry_after_s": None,
+            "last_error": None,
+            "exhausted": False,
+        }
+
+    async def _offer_attempt_failed(
+        self,
+        st: _PersonState,
+        offer: dict,
+        now: int,
+        error: str,
+        status,
+    ) -> None:
+        """Book a failed comfort attempt: schedule retry or exhaust.
+
+        The one-shot trigger is NOT consumed on failure — the same offer
+        (and request_id) is retried at ``retry_after_s``; the shared due
+        machinery re-flags the person once ``elapsed_s`` reaches it. At
+        ``max_attempts`` the offer is exhausted: a coordinator-visible
+        failure is recorded, the trigger events are consumed (terminal —
+        the run must be able to end) and the checkpoint flags cleared.
+        """
+        cfg = self.config.comfort
+        offer["failed_at_s"] = int(now)
+        offer["last_error"] = error
+        offer["retry_after_s"] = int(now) + int(cfg.retry_backoff_s)
+        st.retry_not_before_elapsed_s = int(offer["retry_after_s"])
+        if int(offer.get("attempts", 0)) >= int(cfg.max_attempts):
+            offer["exhausted"] = True
+            self._record_coordinator_failure(
+                str(offer.get("person_id") or ""),
+                f"as1_offer_exhausted:{offer.get('last_error')}",
+                offer,
+            )
+            st.seen_events.update(offer.get("event_ids") or [])
+            await status.update("comfort_trigger_flags", [])
+            await status.update("comfort_decision_due", False)
+
+    def _record_coordinator_failure(
+        self, person_id: str, reason_code: str, offer: dict | None
+    ) -> None:
+        """Append a coordinator-visible failure record (cumulative)."""
+        self.coordinator_failures.append(
+            {
+                "person_id": person_id,
+                "reason_code": reason_code,
+                "event_id": (
+                    ",".join(offer.get("event_ids") or [])
+                    if offer
+                    else None
+                ),
+                "attempts": int((offer or {}).get("attempts", 0)),
+            }
+        )
+
     # -- protocol: advance ---------------------------------------------------
 
     def advance(self, observations: ObservationBatch) -> DecisionSchedule:
-        """Write obs into agent memory + comfort flags; return due schedule.
+        """Write obs + run every agent's real forward; return due schedule.
 
-        Cheap per-checkpoint update (no agent forward, no LLM). Runs on the
-        private agent loop because ``memory.status`` writes are async.
+        Per-tick structure (R2-01): (1) the frozen observation is written
+        into ``memory.status`` and the pre-forward activity view is
+        captured for :meth:`as1_frame`; (2) the cheap shared due logic
+        flags persons for the *comfort decision only*; (3) EVERY agent
+        runs its real ``run()``/``forward()`` — plan check/update, step
+        execution, needs/cognition — so ``step_count`` advances every sim
+        tick regardless of comfort state; the expensive comfort dialog
+        fires only inside ``comfort_dr_checkpoint`` for flagged persons.
         """
         schedule = self._loop.run(self._advance_async(observations))
         self._last_schedule = schedule
@@ -792,10 +1252,42 @@ class AS1ResidentPolicy:
             for k, v in fields.items():
                 await agent.memory.status.update(k, v)
             self._last_obs[p.person_id] = p
+            self._household_of[p.person_id] = p.household_id
+            self._building_of[p.person_id] = p.building_id
+
+        # frozen interval input: the activity in effect at interval start
+        # — captured BEFORE this tick's forward (as1_frame must not see
+        # the plan/position changes this forward makes).
+        self._pre_forward_activity[observations.elapsed_s] = (
+            await self._capture_activity_views()
+        )
+        for stale in sorted(self._pre_forward_activity)[:-4]:
+            del self._pre_forward_activity[stale]
 
         due, reasons_by, next_due = _compute_due_schedule(
             self._persons, self.config.comfort, observations
         )
+        # R2-03: a live pending offer IS a due reason at/after its
+        # retry_after_s. One-shot triggers appear in the obs only once —
+        # the offer itself re-surfaces the person through the same due
+        # mechanism so decide() is invoked to harvest the request the
+        # (possibly successful) retry stored in memory.
+        observed_ids = {p.person_id for p in observations.persons}
+        for pid, st in self._persons.items():
+            if pid in due or pid not in observed_ids:
+                continue
+            offer = st.pending_offer
+            if (
+                offer is not None
+                and not offer.get("exhausted")
+                and (
+                    offer.get("retry_after_s") is None
+                    or observations.elapsed_s
+                    >= int(offer["retry_after_s"])
+                )
+            ):
+                due.append(pid)
+                reasons_by[pid] = ["offer_retry"]
         # coordinator flags: merge (do not clobber flags the agent is
         # already carrying, e.g. an unconsumed plan_finished).
         for pid in due:
@@ -807,11 +1299,85 @@ class AS1ResidentPolicy:
             merged = list(dict.fromkeys(list(existing) + reasons_by[pid]))
             await status.update("comfort_trigger_flags", merged)
             await status.update("comfort_decision_due", True)
+            # R2-03: bind a pending offer to the due-reason source so a
+            # failed attempt retries the SAME logical request. An offer
+            # already in flight keeps its identity — new due sources queue
+            # behind it (their flags stay merged above); replacing it
+            # would reset the attempt counter and lose request_id
+            # continuity. Only a settled (None) or exhausted offer makes
+            # room for a fresh one.
+            st = self._persons[pid]
+            offer_id, reason, event_ids = self._offer_identity(
+                pid, reasons_by[pid], observations, st
+            )
+            if (
+                st.pending_offer is None
+                or st.pending_offer.get("exhausted")
+            ):
+                st.pending_offer = self._new_offer(
+                    st,
+                    pid,
+                    observations.elapsed_s,
+                    reason,
+                    event_ids,
+                    offer_id=offer_id,
+                )
+
+        # every agent's real forward, EVERY sim tick — the due flags only
+        # gate the comfort dialog inside comfort_dr_checkpoint
+        for pid, agent in self._agents.items():
+            self.llm.current_agent = pid
+            try:
+                await agent.run()
+            except Exception as e:  # noqa: BLE001 - visible, not fatal
+                self._record_coordinator_failure(
+                    pid, f"as1_forward_error:{type(e).__name__}", None
+                )
+            await self._reflect_activity(agent)
         return DecisionSchedule(
             due_person_ids=due,
             next_due_s=next_due,
             reason_codes=reasons_by,
         )
+
+    def _offer_identity(
+        self,
+        person_id: str,
+        reasons: list[str],
+        observations: ObservationBatch,
+        st: _PersonState,
+    ) -> tuple[str, str, list[str]]:
+        """Stable identity for the offer behind this due checkpoint.
+
+        One-shot sim events dominate: the offer is keyed by their
+        event_ids so a retry addresses the SAME logical request. DR offers
+        key on the DR event id; other reasons (discomfort, action_rejected,
+        cooldown) get a checkpoint-scoped id — they re-trigger via the
+        cooldown anyway, so per-offer uniqueness is all that is needed.
+        """
+        cfg = self.config.comfort
+        events = [
+            ev
+            for ev in observations.events
+            if ev.person_id == person_id
+            and ev.event_type in cfg.trigger_event_types
+            and ev.event_id not in st.seen_events
+        ]
+        if events:
+            ids = sorted(ev.event_id for ev in events)
+            return f"evt:{','.join(ids)}", ";".join(reasons), ids
+        obs = next(
+            (p for p in observations.persons if p.person_id == person_id),
+            None,
+        )
+        if obs is not None and obs.dr_event is not None:
+            return (
+                f"dr:{obs.dr_event.event_id}",
+                ";".join(reasons),
+                [],
+            )
+        primary = reasons[0] if reasons else "due"
+        return f"chk:{primary}:o{st.offer_seq + 1}", ";".join(reasons), []
 
     def _sync_clock(self, observations: ObservationBatch) -> None:
         """One authoritative clock: M5 elapsed_s + scenario.calendar_start."""
@@ -831,7 +1397,19 @@ class AS1ResidentPolicy:
     # -- protocol: decide ----------------------------------------------------
 
     async def decide(self, observations: ObservationBatch) -> DecisionBatch:
-        """Run each due agent's real forward(); harvest pending requests."""
+        """Harvest each due person's pending request into a Decision.
+
+        ``decide`` never re-runs ``forward()`` — the agent already
+        advanced during this tick's ``advance()``. It reads the
+        ``pending_control_request`` the vendor ``comfort_dr_checkpoint``
+        stored (the injected hook ran inside that forward for due
+        persons), converts it via the contract bridge and consumes the
+        one-shot triggers. A due person with no stored request means the
+        attempt failed inside the hook — a DEFERRED decision carrying the
+        offer's stable ``request_id`` keeps the failure visible in the
+        decision trace without consuming resolver dedup (DEFERRED never
+        marks a request_id seen, so the retry can still succeed).
+        """
         return await self._loop.arun(self._decide_async(observations))
 
     async def _decide_async(
@@ -844,33 +1422,41 @@ class AS1ResidentPolicy:
             if agent is None:
                 continue
             st = self._persons.setdefault(p.person_id, _PersonState())
-            request_id = (
+            offer = st.pending_offer or {}
+            request_id = offer.get("request_id") or (
                 f"{observations.run_id}:{p.person_id}:"
                 f"{observations.snapshot_id}"
             )
-            self.llm.current_agent = p.person_id
-            try:
-                # real path: before_forward (context + motion sync) ->
-                # forward (reflection -> comfort_dr_checkpoint -> needs ->
-                # plan -> step execution -> cognition) -> status_summary.
-                await agent.run()
-                await self._reflect_activity(agent)
-                request = (
-                    await agent.memory.status.get(
-                        "pending_control_request", {}
-                    )
-                    or {}
-                )
-                if not request:
-                    # no pending request: triggers stay pending; short
-                    # retry backoff mirrors the LLM policy's failure path.
-                    st.retry_not_before_elapsed_s = (
-                        observations.elapsed_s + cfg.retry_backoff_s
-                    )
-                    continue
-                await agent.memory.status.update(
+            request = (
+                await agent.memory.status.get(
                     "pending_control_request", {}
                 )
+                or {}
+            )
+            if not request:
+                # the comfort attempt failed (or is suppressed by the
+                # retry backoff): keep triggers pending and surface the
+                # failure deterministically — retry is scheduled through
+                # offer.retry_after_s / retry_not_before_elapsed_s
+                reason = (
+                    f"as1_error:{offer.get('last_error')}"
+                    if offer.get("last_error")
+                    else "as1_no_request"
+                )
+                decisions.append(
+                    self._deferred(p, observations, request_id, reason)
+                )
+                # the resolver's "decision_not_ready" rejection of this
+                # DEFERRED is bookkeeping, not a resident-facing action
+                # rejection — pre-mark it responded so the action_rejected
+                # due reason does not spawn a parallel retry loop (the
+                # offer mechanism owns retries)
+                st.responded_outcomes.add(request_id)
+                continue
+            await agent.memory.status.update(
+                "pending_control_request", {}
+            )
+            try:
                 decision = pending_request_to_decision(
                     request, obs=observations, person=p,
                     policy_kind=self.policy_kind,
@@ -879,17 +1465,19 @@ class AS1ResidentPolicy:
                 decisions.append(
                     self._deferred(
                         p, observations, request_id,
-                        f"as1_error:{type(e).__name__}",
+                        f"as1_invalid_request:{type(e).__name__}",
                     )
-                )
-                st.retry_not_before_elapsed_s = (
-                    observations.elapsed_s + cfg.retry_backoff_s
                 )
                 continue
             decisions.append(decision)
             _consume_decision_triggers(
                 st, decision.action_type, p, observations, cfg
             )
+            # the produced decision resolves all triggers presented this
+            # checkpoint — any in-flight offer is settled, and the events
+            # bound to it (which may predate this obs) are consumed
+            st.seen_events.update(offer.get("event_ids") or [])
+            st.pending_offer = None
         return DecisionBatch(
             schema_version=CONTRACT_VERSION,
             run_id=observations.run_id,
@@ -955,10 +1543,188 @@ class AS1ResidentPolicy:
                 or plan.get("target")
                 or "idle",
                 "plan_target": plan.get("target"),
-                "is_at_home": await status.get("is_at_home", False),
-                "presence": await status.get("presence", None),
+                "is_at_home": await _kv(status, "is_at_home", False),
+                "presence": await _kv(status, "presence"),
             }
         return out
+
+    # -- behavior frame surface (spec item f, R2-01) -------------------------
+
+    async def _capture_activity_views(self) -> dict[str, dict[str, Any]]:
+        """Raw per-person activity view at the CURRENT memory state."""
+        return {
+            pid: await self._activity_view(agent)
+            for pid, agent in self._agents.items()
+        }
+
+    async def _activity_view(self, agent) -> dict[str, Any]:
+        """Plan intention + physical presence for one agent.
+
+        Reads the real plan state (``current_plan`` step ``intention`` /
+        ``target``) and the real position (``position`` vs ``home`` status,
+        plus vendor ``status == 2`` "moving"). ``is_at_home`` is
+        three-valued: True/False on position evidence, None when neither
+        position nor home is recorded — the obs-derived ``presence`` key
+        is the fallback.
+        """
+        status = agent.memory.status
+        plan = await status.get("current_plan", {}) or {}
+        steps = plan.get("steps", []) or []
+        idx = int(plan.get("index", 0) or 0)
+        current = steps[idx] if 0 <= idx < len(steps) else {}
+        intention = current.get("intention") or plan.get("target") or None
+        position = await status.get("position", {}) or {}
+        home = await status.get("home", {}) or {}
+        # KVMemory.get raises KeyError when the default is None — use a
+        # sentinel int (vendor status 2 means "moving")
+        motion_status = await status.get("status", 0)
+        pos_aoi = position.get("aoi_position")
+        home_aoi = home.get("aoi_position")
+        if motion_status == 2:
+            is_home: bool | None = False  # in transit: not at home
+        elif pos_aoi is not None and home_aoi is not None:
+            is_home = pos_aoi == home_aoi
+        else:
+            is_home = None
+        return {
+            "intention": str(intention) if intention else None,
+            "plan_target": plan.get("target"),
+            "is_at_home": is_home,
+            "presence": await _kv(status, "presence"),
+        }
+
+    def _map_activity(
+        self, intention: str | None, is_home: bool | None
+    ) -> tuple[str, bool]:
+        """Intention + position -> canonical activity code (declared table).
+
+        The shared ``ActivityMapper`` maps intention text onto the
+        canonical vocabulary; physical position then reconciles codes
+        whose declared presence prior contradicts it (see module table).
+        Returns ``(code, position_override)``.
+        """
+        res = self._activity_mapper.map(intention)
+        code, prior = res.code, res.presence
+        if is_home is True and prior == "away":
+            return "at_home_other", True
+        if is_home is False and prior != "away":
+            return "away_other", True
+        return code, False
+
+    async def as1_frame(self, elapsed_s: int, dt_s: int) -> BehaviorFrame:
+        """BehaviorFrame over [elapsed_s, elapsed_s + dt_s) from AS1 state.
+
+        The frame is built from the activity in effect at interval start:
+        the pre-forward view captured during ``advance(elapsed_s)``. If the
+        coordinator calls this before that advance, the live memory state
+        is used — identical, since memory only changes inside a forward.
+        Unknown intentions map to ``"unknown"`` (never fabricated); away
+        persons are never counted present; the non-HVAC load is the
+        declared config assumption (``activity_power_W`` +
+        ``base_load_W``), tagged in ``quality_flags``.
+        """
+        views = self._pre_forward_activity.get(int(elapsed_s))
+        if views is None:
+            views = await self._loop.arun(self._capture_activity_views())
+        return self._build_frame(views, int(elapsed_s), int(dt_s))
+
+    def _build_frame(
+        self,
+        views: dict[str, dict[str, Any]],
+        elapsed_s: int,
+        dt_s: int,
+    ) -> BehaviorFrame:
+        cfg = self.config
+        # group persons by household (membership learned from obs; a
+        # person never seen in an observation is bucketed under its own
+        # id — flagged, since fabrication is worse than a marker)
+        members: dict[str, list[str]] = {}
+        flags_extra: dict[str, set[str]] = {}
+        for pid in views:
+            hid = self._household_of.get(pid)
+            if hid is None:
+                hid = str(pid)
+                flags_extra.setdefault(hid, set()).add(
+                    "household_unresolved"
+                )
+            members.setdefault(hid, []).append(pid)
+
+        rows: list[HouseholdBehavior] = []
+        for hid in sorted(members):
+            person_activity: dict[str, str] = {}
+            present = 0
+            sleeping = 0
+            power = float(cfg.base_load_W)
+            overridden = False
+            for pid in sorted(members[hid]):
+                v = views[pid]
+                code, ovr = self._map_activity(
+                    v.get("intention"), v.get("is_at_home")
+                )
+                overridden = overridden or ovr
+                person_activity[pid] = code
+                # presence: position truth, else obs-derived presence,
+                # else the canonical prior of the emitted code
+                is_home = v.get("is_at_home")
+                if is_home is None:
+                    is_home = v.get("presence")
+                if is_home is None:
+                    is_home = PRESENCE.get(code) != "away"
+                if is_home:
+                    present += 1
+                    if code == "sleep":
+                        sleeping += 1
+                    power += float(
+                        cfg.activity_power_W.get(
+                            code, cfg.default_activity_power_W
+                        )
+                    )
+            flags = [
+                "as1_activity",
+                f"activity_map:{self._activity_mapper.version}",
+                "as1_declared_load_model",
+            ]
+            if overridden:
+                flags.append("position_override")
+            flags.extend(sorted(flags_extra.get(hid, ())))
+            rows.append(
+                HouseholdBehavior(
+                    household_id=hid,
+                    building_id=next(
+                        (
+                            self._building_of.get(pid)
+                            for pid in members[hid]
+                            if self._building_of.get(pid)
+                        ),
+                        None,
+                    ),
+                    occupants_present=present,
+                    occupants_sleeping=sleeping,
+                    household_occupied=present > 0,
+                    household_sleeping=present > 0
+                    and sleeping == present,
+                    occupancy_semantics=OccupancySemantics.COUNT,
+                    non_hvac_electric_power_W=power,
+                    authoritative_power="aggregate",
+                    person_activity=person_activity,
+                    quality_flags=flags,
+                    mapping_provenance=(
+                        "as1_runtime: real EnergyAgent plan/position -> "
+                        "canonical activity_map codes; position reconciles "
+                        "presence priors; declared per-activity load model"
+                    ),
+                )
+            )
+        return BehaviorFrame(
+            schema_version=CONTRACT_VERSION,
+            run_id=self.run_id,
+            tick_id=elapsed_s // dt_s,
+            elapsed_s=elapsed_s,
+            dt_s=dt_s,
+            source_kind=SourceKind.GENERATED_REALTIME,
+            source_run_id="as1_policy",
+            households=rows,
+        )
 
     # -- protocol: feedback --------------------------------------------------
 
@@ -1061,9 +1827,20 @@ class AS1ResidentPolicy:
                     "retry_not_before_elapsed_s": (
                         st.retry_not_before_elapsed_s
                     ),
+                    # R2-03: pending offers + attempts survive round-trip —
+                    # a resumed run keeps retrying with the same request_id
+                    "pending_offer": (
+                        _jsonable(st.pending_offer)
+                        if st.pending_offer is not None
+                        else None
+                    ),
+                    "offer_seq": st.offer_seq,
                 }
                 for pid, st in self._persons.items()
             },
+            "coordinator_failures": [
+                dict(f) for f in self.coordinator_failures
+            ],
             "agents": agents,
             "environment": {
                 "tick": self.environment._tick,
@@ -1079,6 +1856,7 @@ class AS1ResidentPolicy:
         persons = state.get("persons", {})
         self._persons = {}
         for pid, raw in persons.items():
+            offer_raw = raw.get("pending_offer")
             self._persons[pid] = _PersonState(
                 last_decision_elapsed_s=raw.get("last_decision_elapsed_s"),
                 responded_dr=dict(raw.get("responded_dr", {})),
@@ -1088,7 +1866,18 @@ class AS1ResidentPolicy:
                 retry_not_before_elapsed_s=raw.get(
                     "retry_not_before_elapsed_s"
                 ),
+                pending_offer=(
+                    _from_jsonable(offer_raw)
+                    if offer_raw is not None
+                    else None
+                ),
+                offer_seq=int(raw.get("offer_seq", 0) or 0),
             )
+        self.coordinator_failures = [
+            dict(f) for f in state.get("coordinator_failures", [])
+        ]
+        # frame caches are re-derived at the next advance()
+        self._pre_forward_activity = {}
         env = state.get("environment") or {}
         if env.get("start_tick") is not None:
             self.environment._environment_config.start_tick = int(
@@ -1125,10 +1914,27 @@ class AS1ResidentPolicy:
             stream = raw.get("stream") or {}
             nodes = stream.get("nodes")
             if nodes is not None:
-                agent.memory.stream._memories = deque(
+                stream_mem = agent.memory.stream
+                stream_mem._memories = deque(
                     [MemoryNode(**n) for n in nodes],
-                    maxlen=agent.memory.stream._memories.maxlen,
+                    maxlen=stream_mem._memories.maxlen,
                 )
+                # rebuild the ANN index: the Qdrant collection is runtime
+                # state, not serialized — re-embed every restored node
+                # with the same tags StreamMemory.add() writes so
+                # stream.search can find them again (review R2 support).
+                stream_mem._vectorstore = _StreamCompatVectorStore(
+                    self._embedding
+                )
+                for n in stream_mem._memories:
+                    await stream_mem._vectorstore.add_documents(
+                        documents=[n.description],
+                        extra_tags={
+                            "topic": n.topic,
+                            "day": n.day,
+                            "time": n.t,
+                        },
+                    )
             if stream.get("counter") is not None:
                 agent.memory.stream._memory_id_counter = int(
                     stream["counter"]
@@ -1137,6 +1943,20 @@ class AS1ResidentPolicy:
     # -- lifecycle ------------------------------------------------------------
 
     def close(self) -> None:
+        """Idempotent shutdown of the private agent loop + thread.
+
+        Safe to call twice, on exception paths (runner ``finally``), and
+        before ``reset()`` was ever called — no live private thread may
+        outlive the policy. ``ScriptedAS1LLM`` holds no resources of its
+        own (recorded dialogs only); its owning loop is what is closed.
+        """
         if not self._closed:
             self._closed = True
-            self._loop.close()
+            try:
+                self._loop.close()
+            except Exception:  # noqa: BLE001 - close must never raise
+                pass
+
+    async def aclose(self) -> None:
+        """Async alias for :meth:`close` (runner finally-path friendly)."""
+        self.close()

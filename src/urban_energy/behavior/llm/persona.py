@@ -102,7 +102,16 @@ def load_personas(cfg: PersonaConfig) -> PersonaLibrary:
     if cfg.texts is not None and cfg.path is not None:
         raise ValueError("persona config takes either `texts` or `path`")
     if cfg.texts is not None:
-        return PersonaLibrary(texts={str(k): v for k, v in cfg.texts.items()})
+        # empty/blank biographies do not resolve a persona (strict-mode
+        # coverage then fails loudly instead of silently injecting a
+        # default story — review R2 support item)
+        return PersonaLibrary(
+            texts={
+                str(k): v
+                for k, v in cfg.texts.items()
+                if isinstance(v, str) and v.strip()
+            }
+        )
     if cfg.path is None:
         return PersonaLibrary()
     records = json.loads(Path(cfg.path).read_text(encoding="utf-8"))
@@ -195,7 +204,9 @@ def render_persona_block(
     with the future dedicated revision.
     """
     text = lib.get(person_id)
-    if text is None:
+    if text is None or not text.strip():
+        # blank biography behaves as "no biography" — the caller applies
+        # on_missing (error -> raise, never a silent default story)
         return None
     if variant == "revised":
         return text  # D15: verbatim placeholder, no uniform rewrite
