@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 
 import pytest
 
@@ -11,8 +12,13 @@ from helpers import (
     make_obs,
     make_person_obs,
     make_traits,
+    set_prop,
 )
-from urban_energy.behavior.survey_feedback import SurveyFeedbackPolicy
+from urban_energy.behavior.survey_feedback import (
+    DeterministicThresholdPolicy,
+    SurveyFeedbackPolicy,
+)
+from urban_energy.behavior.survey_feedback.rng import RngRegistry
 from urban_energy.contracts import ActionType, DRSpec
 from urban_energy.parameters.behavior.survey_feedback import (
     SurveyFeedbackV0Params,
@@ -158,3 +164,151 @@ class TestSnapshotRestore:
         derive_traits(other, params, reg)
         second = derive_traits(p, params, reg)
         assert first.dr_willingness_category == second.dr_willingness_category
+
+
+def _accept_all(decisions):
+    """Accept every decision at its requested value (setpoints applied)."""
+    return [
+        accept_outcome(d, applied_C=d.requested_value)
+        for d in decisions
+        if d.action_type != ActionType.HOLD
+    ]
+
+
+class TestRoundTripResume:
+    """M5 checkpoint contract: snapshot() every tick, restore() into a fresh
+    instance, resume -> the decision sequence must be identical to the
+    uninterrupted run."""
+
+    SEED = {"replicate_id": "rt", "base_seed": 11}
+    _WINDOWS = ("morning", "afternoon", "evening", "night")
+
+    def _obs(self, tick, dr=None, discomfort=0):
+        return make_obs(
+            [make_person_obs(temperature=17.5, requested=20.0,
+                             discomfort_s=discomfort, dr_event=dr)],
+            elapsed_s=tick * 300, delta_s=0 if tick == 0 else 300, tick=tick)
+
+    def _feedback(self, decisions, tick, dr=None, discomfort=0):
+        return make_feedback(
+            _accept_all(decisions), elapsed_s=(tick + 1) * 300, tick=tick + 1,
+            persons_comfort={"p1": {
+                "temperature": 17.5, "cold": 1.5, "hot": 0.0,
+                "discomfort_s": discomfort, "applied": 20.0,
+                "dr_event": dr}})
+
+    @staticmethod
+    def _dr_plan(tick):
+        # evening-window DR event offered on ticks 3..13, gone afterwards
+        if 3 <= tick <= 13:
+            return DRSpec(event_id="dr-rt", start_s=900, end_s=4200,
+                          offered_delta_K=2.0, status="offered")
+        return None
+
+    def _drive(self, policy, ticks):
+        """advance -> decide -> accept-all feedback for each tick."""
+        out = []
+        for t in ticks:
+            dr = self._dr_plan(t)
+            discomfort = t * 300  # rising sustained discomfort
+            obs = self._obs(t, dr=dr, discomfort=discomfort)
+            policy.advance(obs)
+            dec = asyncio.run(policy.decide(obs)).decisions
+            out.append(dec)
+            policy.ingest_feedback(
+                self._feedback(dec, t, dr=dr, discomfort=discomfort + 300))
+        return out
+
+    @staticmethod
+    def _ser(batches):
+        return [[d.model_dump(mode="json") for d in b] for b in batches]
+
+    def _scenario_policy(self):
+        # hazard comfort path + deterministic DR acceptance + rate-limited
+        # recovery exercise pending/DR/cooldown state across the checkpoint
+        pol = make_policy(dr_combine_rule="product",
+                          dr_recovery="rate_limited",
+                          dr_reduce_step_K=0.25)
+        pol.reset([make_traits()], self.SEED)
+        set_prop(pol, "p1", dr_accept_propensity=1.0,
+                 period_propensities={w: 1.0 for w in self._WINDOWS})
+        return pol
+
+    def test_resume_matches_uninterrupted_run(self) -> None:
+        """Run K ticks -> JSON snapshot -> fresh instance (no reset) ->
+        restore -> continue to N: identical decisions AND identical
+        post-run snapshots (full-state equivalence, catches any missed
+        attribute)."""
+        K, N = 12, 30
+        pol = self._scenario_policy()
+        pre = self._drive(pol, range(K))
+        snap = json.loads(json.dumps(pol.snapshot()))
+
+        restored = SurveyFeedbackPolicy()  # fresh instance, no reset()
+        restored.restore(snap)
+
+        want = self._drive(pol, range(K, N))
+        got = self._drive(restored, range(K, N))
+        assert self._ser(got) == self._ser(want)
+        # the scenario must have exercised the interesting paths
+        actions = {d.action_type for b in (pre + want) for d in b}
+        assert ActionType.ACCEPT_DR in actions
+        assert ActionType.WITHDRAW_DR in actions
+        assert ActionType.REQUEST_LOCAL_SETPOINT in actions
+        # every captured field equal after an identical continuation
+        assert restored.snapshot() == pol.snapshot()
+
+    def test_deterministic_policy_roundtrip(self) -> None:
+        """Same round-trip for DeterministicThresholdPolicy (the second
+        ResidentPolicy in this package)."""
+        seed = {"replicate_id": "rt", "base_seed": 11}
+        pol = DeterministicThresholdPolicy(
+            SurveyFeedbackV0Params(reaction_delay_s=0, cooldown_s=300,
+                                   step_K=0.5))
+        pol.reset([make_traits()], seed)
+        K, N = 8, 20
+        self._drive(pol, range(K))
+        snap = json.loads(json.dumps(pol.snapshot()))
+
+        restored = DeterministicThresholdPolicy()
+        restored.restore(snap)
+        want = self._drive(pol, range(K, N))
+        got = self._drive(restored, range(K, N))
+        assert self._ser(got) == self._ser(want)
+        assert restored.snapshot() == pol.snapshot()
+
+    def test_due_reasons_survive_mid_tick_snapshot(self) -> None:
+        """Checkpoint taken between advance() and decide(): the due-reason
+        cache is policy state — losing it drops the tick's emissions."""
+        pol = self._scenario_policy()
+        obs = self._obs(3, dr=self._dr_plan(3), discomfort=900)
+        pol.advance(obs)
+        snap = json.loads(json.dumps(pol.snapshot()))
+
+        restored = SurveyFeedbackPolicy()  # fresh instance, no reset()
+        restored.restore(snap)
+        got = asyncio.run(restored.decide(obs)).decisions
+        want = asyncio.run(pol.decide(obs)).decisions
+        assert [d.model_dump(mode="json") for d in got] == \
+               [d.model_dump(mode="json") for d in want]
+        assert any(d.action_type == ActionType.ACCEPT_DR for d in got)
+
+    def test_rng_snapshot_keys_delimiter_safe(self) -> None:
+        """'|' inside entity ids / extras and extra='' must not corrupt the
+        stream map on restore (legacy key format was lossy)."""
+        reg = RngRegistry(base_seed=9, replicate_id="r9")
+        reg.draw_uniform("p|1", "comfort_hazard")
+        reg.draw_uniform("p1", "dr_event", extra="e|x")
+        reg.draw_uniform("p1", "dr_event", extra="")
+        reg.draw_uniform("p1", "dr_event")  # extra=None
+        snap = json.loads(json.dumps(reg.snapshot_state()))
+
+        reg2 = RngRegistry(base_seed=9, replicate_id="r9")
+        reg2.restore_state(snap)
+        for entity, purpose, extra in [
+                ("p|1", "comfort_hazard", None),
+                ("p1", "dr_event", "e|x"),
+                ("p1", "dr_event", ""),
+                ("p1", "dr_event", None)]:
+            assert reg2.draw_uniform(entity, purpose, extra) == \
+                   reg.draw_uniform(entity, purpose, extra)
