@@ -43,7 +43,11 @@ from ...contracts import (
     PersonObservation,
     PolicyKind,
 )
-from .client import LLMClient
+from .client import (
+    LLMClient,
+    LLMDeadlineExceededError,
+    LLMQueueTimeoutError,
+)
 from .persona import (
     PersonaConfig,
     PersonaLibrary,
@@ -190,6 +194,11 @@ class ComfortPolicyConfig:
     temperature: float = 0.7
     max_tokens: int | None = 256
     deadline_s: float | None = None
+    # After a failed LLM call (no Decision produced) the one-shot
+    # triggers stay pending and the decision cooldown does NOT start;
+    # only this short retry backoff (sim seconds) suppresses an immediate
+    # re-call at the next checkpoint. Audit finding A-2.
+    retry_backoff_s: int = 60
     # D10/D15: persona wiring. None disables the channel; otherwise
     # PersonaConfig(path= or texts=, variant="original" (verbatim; the
     # "revised" slot is a no-rewrite placeholder pending a dedicated
@@ -208,6 +217,9 @@ class _PersonState:
     seen_events: set[str] = field(default_factory=set)
     responded_outcomes: set[str] = field(default_factory=set)  # request_ids
     last_outcome_status: str | None = None
+    # earliest elapsed_s at which a failed call may be retried; triggers
+    # stay pending in the meantime (one-shots are NOT consumed on failure)
+    retry_not_before_elapsed_s: int | None = None
 
 
 def _person_due_reasons(
@@ -215,6 +227,13 @@ def _person_due_reasons(
     elapsed_s: int, person_events: list[str],
 ) -> list[str]:
     """Cheap (no-LLM) trigger evaluation for one person."""
+    # A failed LLM call leaves every trigger pending; only the short
+    # retry backoff (not the decision cooldown) suppresses re-evaluation.
+    if (
+        st.retry_not_before_elapsed_s is not None
+        and elapsed_s < st.retry_not_before_elapsed_s
+    ):
+        return []
     reasons: list[str] = []
     cooldown_ok = (
         st.last_decision_elapsed_s is None
@@ -572,12 +591,24 @@ class LLMResidentPolicy:
             if reasons:
                 due.append(p.person_id)
                 reasons_by[p.person_id] = reasons
-            elif st.last_decision_elapsed_s is not None:
-                remaining = cfg.decision_cooldown_s - (
-                    observations.elapsed_s - st.last_decision_elapsed_s
-                )
-                if remaining > 0:
-                    cand = observations.elapsed_s + remaining
+            else:
+                # not due now — report the earliest pending wake-up: the
+                # retry backoff after a failed call, or the cooldown
+                # boundary after a produced decision.
+                cands: list[int] = []
+                if (
+                    st.retry_not_before_elapsed_s is not None
+                    and st.retry_not_before_elapsed_s > observations.elapsed_s
+                ):
+                    cands.append(st.retry_not_before_elapsed_s)
+                if st.last_decision_elapsed_s is not None:
+                    remaining = cfg.decision_cooldown_s - (
+                        observations.elapsed_s - st.last_decision_elapsed_s
+                    )
+                    if remaining > 0:
+                        cands.append(observations.elapsed_s + remaining)
+                if cands:
+                    cand = min(cands)
                     next_due = cand if next_due is None else min(next_due, cand)
         return DecisionSchedule(
             due_person_ids=due,
@@ -586,7 +617,17 @@ class LLMResidentPolicy:
         )
 
     async def decide(self, observations: ObservationBatch) -> DecisionBatch:
-        """Call the LLM once per due person; emit contract Decisions."""
+        """Call the LLM once per due person; emit contract Decisions.
+
+        One-shot semantics (audit finding A-2): cooldown and trigger
+        consumption are tied to a Decision actually being produced —
+        whether READY or a well-formed DEFERRED (``missing_value``). A
+        call that fails before that point emits a DEFERRED hold with a
+        deterministic ``reason_code``, leaves seen_events /
+        responded_dr / responded_outcomes untouched and does NOT start
+        ``decision_cooldown_s``; only ``retry_backoff_s`` separates the
+        retry from the failure.
+        """
         cfg = self.config
         schedule = self.advance(observations)
         due_ids = set(schedule.due_person_ids)
@@ -597,7 +638,6 @@ class LLMResidentPolicy:
             st = self._state(p.person_id)
             reasons = schedule.reason_codes.get(p.person_id, [])
             request_id = f"{observations.run_id}:{p.person_id}:{observations.snapshot_id}"
-            st.last_decision_elapsed_s = observations.elapsed_s
             try:
                 messages = build_decision_prompt(
                     p,
@@ -629,37 +669,23 @@ class LLMResidentPolicy:
                             f"missing_value:{unit}",
                         )
                     )
-                    continue
-                decisions.append(
-                    Decision(
-                        request_id=request_id,
-                        person_id=p.person_id,
-                        household_id=p.household_id,
-                        action_type=action,
-                        requested_value=value,
-                        unit=unit,
-                        effective_from_s=observations.elapsed_s,
-                        valid_until_s=observations.elapsed_s
-                        + cfg.decision_validity_s,
-                        reason_code=reasons[0] if reasons else "checkpoint",
-                        note=str(args.get("reason", ""))[:240] or None,
-                        policy_kind=self.policy_kind,
-                        decision_status=DecisionStatus.READY,
-                    )
-                )
-                if action in (
-                    ActionType.ACCEPT_DR,
-                    ActionType.DECLINE_DR,
-                    ActionType.WITHDRAW_DR,
-                ) and p.dr_event is not None:
-                    st.responded_dr[p.dr_event.event_id] = action.value
-                if (
-                    p.previous_action_outcome is not None
-                    and p.previous_action_outcome.status
-                    == OutcomeStatus.REJECTED
-                ):
-                    st.responded_outcomes.add(
-                        p.previous_action_outcome.request_id
+                else:
+                    decisions.append(
+                        Decision(
+                            request_id=request_id,
+                            person_id=p.person_id,
+                            household_id=p.household_id,
+                            action_type=action,
+                            requested_value=value,
+                            unit=unit,
+                            effective_from_s=observations.elapsed_s,
+                            valid_until_s=observations.elapsed_s
+                            + cfg.decision_validity_s,
+                            reason_code=reasons[0] if reasons else "checkpoint",
+                            note=str(args.get("reason", ""))[:240] or None,
+                            policy_kind=self.policy_kind,
+                            decision_status=DecisionStatus.READY,
+                        )
                     )
             except PromptRenderError:
                 raise
@@ -670,10 +696,35 @@ class LLMResidentPolicy:
                         observations,
                         request_id,
                         ActionType.HOLD,
-                        f"llm_error:{type(e).__name__}",
+                        self._failure_reason(e),
                     )
                 )
-            # this checkpoint's trigger events are consumed by the decision
+                # no Decision was produced: keep the one-shot triggers
+                # pending and do NOT start the decision cooldown — only
+                # a short retry backoff applies.
+                st.retry_not_before_elapsed_s = (
+                    observations.elapsed_s + cfg.retry_backoff_s
+                )
+                continue
+            # a Decision was produced this checkpoint: start the cooldown,
+            # clear any retry backoff and consume the one-shot triggers
+            # that were presented in the prompt.
+            st.last_decision_elapsed_s = observations.elapsed_s
+            st.retry_not_before_elapsed_s = None
+            if action in (
+                ActionType.ACCEPT_DR,
+                ActionType.DECLINE_DR,
+                ActionType.WITHDRAW_DR,
+            ) and p.dr_event is not None:
+                st.responded_dr[p.dr_event.event_id] = action.value
+            if (
+                p.previous_action_outcome is not None
+                and p.previous_action_outcome.status
+                == OutcomeStatus.REJECTED
+            ):
+                st.responded_outcomes.add(
+                    p.previous_action_outcome.request_id
+                )
             for ev in observations.events:
                 if (
                     ev.person_id == p.person_id
@@ -688,6 +739,16 @@ class LLMResidentPolicy:
             snapshot_id=observations.snapshot_id,
             decisions=decisions,
         )
+
+    @staticmethod
+    def _failure_reason(e: BaseException) -> str:
+        """Deterministic reason_code for a call that produced no Decision."""
+        if isinstance(e, LLMQueueTimeoutError):
+            # kind is set by the client: deadline_permit_wait | queue_timeout
+            return getattr(e, "kind", None) or "deadline_permit_wait"
+        if isinstance(e, LLMDeadlineExceededError):
+            return "deadline_exceeded"
+        return f"llm_error:{type(e).__name__}"
 
     def _deferred(
         self,
@@ -724,6 +785,7 @@ class LLMResidentPolicy:
                     "seen_events": sorted(st.seen_events),
                     "responded_outcomes": sorted(st.responded_outcomes),
                     "last_outcome_status": st.last_outcome_status,
+                    "retry_not_before_elapsed_s": st.retry_not_before_elapsed_s,
                 }
                 for pid, st in self._persons.items()
             },
@@ -739,4 +801,7 @@ class LLMResidentPolicy:
                 seen_events=set(raw.get("seen_events", [])),
                 responded_outcomes=set(raw.get("responded_outcomes", [])),
                 last_outcome_status=raw.get("last_outcome_status"),
+                retry_not_before_elapsed_s=raw.get(
+                    "retry_not_before_elapsed_s"
+                ),
             )

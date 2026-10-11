@@ -19,6 +19,7 @@ from urban_energy.behavior.llm.client import (
     LLMClient,
     LLMClientConfig,
     LLMDeadlineExceededError,
+    LLMMissingAPIKeyError,
     LLMQueueTimeoutError,
     LLMProviderParamError,
     RetryPolicy,
@@ -35,6 +36,18 @@ def make_client(endpoint: ScriptedEndpoint, **cfg_kwargs) -> LLMClient:
     )
     http = httpx.AsyncClient(transport=endpoint.transport())
     return LLMClient(cfg, http_client=http)
+
+
+async def release(client: LLMClient) -> None:
+    """Close the client AND the test-owned transport injected into it.
+
+    Ownership rule: whoever creates a transport closes it. The tests
+    create the httpx client, so they close it; LLMClient.aclose() alone
+    intentionally leaves caller-owned transports open.
+    """
+    await client.aclose()
+    if not client._http.is_closed:
+        await client._http.aclose()
 
 
 DIALOG = [{"role": "user", "content": "ping"}]
@@ -331,6 +344,7 @@ async def test_account_level_hard_cap_across_clients():
     finally:
         await c1.aclose()
         await c2.aclose()
+        await http.aclose()  # the test created and shares this transport
 
 
 # ------------------------------------------------------------- params / stats
@@ -403,3 +417,199 @@ def test_classify_error_sync():
     resp2 = httpx.Response(404, request=req)
     err2 = APIStatusError("nf", response=resp2, body=None)
     assert classify_error(err2) == (False, "http_404")
+
+
+# ---------------------------------------------------- audit fix A-1: deadline
+# covers permit acquisition, not just the HTTP attempts
+@pytest.mark.anyio
+async def test_deadline_bounds_permit_wait():
+    """With the only permit held, a second request must fail fast on its
+    deadline — not block on the permit past the deadline."""
+    gate = asyncio.Event()
+
+    async def handler(body, req):
+        await gate.wait()
+        return chat_response()
+
+    ep = ScriptedEndpoint(handler)
+    client = make_client(ep, max_in_flight=1, deadline_s=0.1)
+    try:
+        first = asyncio.create_task(client.complete(DIALOG, deadline_s=30.0))
+        await asyncio.sleep(0.02)  # let the first take the single permit
+        t0 = time.monotonic()
+        with pytest.raises(LLMQueueTimeoutError) as ei:
+            await client.complete(DIALOG)
+        # failed on the ~0.1s deadline, not on the (never-set) gate
+        assert time.monotonic() - t0 < 1.0
+        assert ei.value.kind == "deadline_permit_wait"
+        gate.set()
+        await first
+        assert client._group_limiter.in_flight == 0  # no leaked permit
+    finally:
+        gate.set()
+        await release(client)
+
+
+@pytest.mark.anyio
+async def test_deadline_wins_over_configured_queue_timeout():
+    """A generous queue_timeout_s must not widen the request deadline."""
+    gate = asyncio.Event()
+
+    async def handler(body, req):
+        await gate.wait()
+        return chat_response()
+
+    ep = ScriptedEndpoint(handler)
+    client = make_client(
+        ep, max_in_flight=1, queue_timeout_s=60.0, deadline_s=0.08
+    )
+    try:
+        first = asyncio.create_task(client.complete(DIALOG, deadline_s=30.0))
+        await asyncio.sleep(0.02)
+        t0 = time.monotonic()
+        with pytest.raises(LLMQueueTimeoutError) as ei:
+            await client.complete(DIALOG)
+        assert time.monotonic() - t0 < 1.0  # deadline, not 60s queue cap
+        assert ei.value.kind == "deadline_permit_wait"
+        gate.set()
+        await first
+    finally:
+        gate.set()
+        await release(client)
+
+
+@pytest.mark.anyio
+async def test_queue_timeout_kind_is_deterministic():
+    """The configured permit-wait cap reports kind='queue_timeout'."""
+    gate = asyncio.Event()
+
+    async def handler(body, req):
+        await gate.wait()
+        return chat_response()
+
+    ep = ScriptedEndpoint(handler)
+    client = make_client(ep, max_in_flight=1, queue_timeout_s=0.05)
+    try:
+        first = asyncio.create_task(client.complete(DIALOG, deadline_s=30.0))
+        await asyncio.sleep(0.02)
+        with pytest.raises(LLMQueueTimeoutError) as ei:
+            await client.complete(DIALOG)
+        assert ei.value.kind == "queue_timeout"
+        gate.set()
+        await first
+    finally:
+        gate.set()
+        await release(client)
+
+
+@pytest.mark.anyio
+async def test_permit_wait_failure_records_failed_status():
+    """A queue-phase failure must emit a failed (not 'success') record."""
+    gate = asyncio.Event()
+
+    async def handler(body, req):
+        await gate.wait()
+        return chat_response()
+
+    ep = ScriptedEndpoint(handler)
+    metrics = LLMMetrics()
+    client = make_client(ep, max_in_flight=1, deadline_s=0.08,
+                         metrics=metrics)
+    try:
+        first = asyncio.create_task(client.complete(DIALOG, deadline_s=30.0))
+        await asyncio.sleep(0.02)
+        with pytest.raises(LLMQueueTimeoutError):
+            await client.complete(DIALOG)
+        gate.set()
+        await first
+    finally:
+        gate.set()
+        await release(client)
+    recs = metrics.records
+    statuses = {r.status for r in recs}
+    assert statuses == {"success", "failed"}
+    failed = [r for r in recs if r.status == "failed"][0]
+    assert failed.error_kind == "deadline_permit_wait"
+    assert failed.attempts == 0  # never reached the provider
+
+
+# ------------------------------------------------ audit fix A-3: ownership
+@pytest.mark.anyio
+async def test_aclose_idempotent_and_keeps_injected_transport_open():
+    """aclose() is idempotent and never closes a caller-injected
+    transport — whoever creates the transport closes it."""
+    ep = ScriptedEndpoint()
+    http = httpx.AsyncClient(transport=ep.transport())
+    client = LLMClient(
+        LLMClientConfig(model="m", base_url="http://mock.local/v1"),
+        http_client=http,
+    )
+    try:
+        await client.complete(DIALOG)
+        await client.aclose()
+        assert not http.is_closed  # caller-owned transport untouched
+        await client.aclose()  # idempotent: no error, still open
+        assert not http.is_closed
+        assert ep.requests
+    finally:
+        await http.aclose()
+        assert http.is_closed
+
+
+@pytest.mark.anyio
+async def test_aclose_closes_client_owned_transport():
+    """A client that created its own transport closes it on aclose()."""
+    client = LLMClient(
+        LLMClientConfig(
+            model="m", base_url="http://x/v1", api_key="sk-test"
+        )
+    )
+    assert client._owns_http
+    await client.aclose()
+    assert client._http.is_closed
+    await client.aclose()  # idempotent
+
+
+# --------------------------------------------- audit fix A-4: EMPTY endpoint
+@pytest.mark.anyio
+async def test_empty_endpoint_mode_fails_fast_naming_env_var(monkeypatch):
+    """No key + managed transport -> construction fails, naming the env
+    var. Injected mock transport or offline=True declares the exception."""
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    with pytest.raises(LLMMissingAPIKeyError, match="OPENAI_API_KEY"):
+        LLMClient(LLMClientConfig(model="m", base_url="http://x/v1"))
+
+    # custom env var names are reported verbatim
+    monkeypatch.delenv("MY_LLM_KEY", raising=False)
+    with pytest.raises(LLMMissingAPIKeyError, match="MY_LLM_KEY"):
+        LLMClient(
+            LLMClientConfig(
+                model="m", base_url="http://x/v1", api_key_env="MY_LLM_KEY"
+            )
+        )
+
+    # declared offline endpoint: no key needed (e.g. auth-free local)
+    c_offline = LLMClient(
+        LLMClientConfig(model="m", base_url="http://x/v1", offline=True)
+    )
+    await c_offline.aclose()
+
+    # caller-injected (mock) transport: explicitly caller-owned, exempt
+    ep = ScriptedEndpoint()
+    http = httpx.AsyncClient(transport=ep.transport())
+    c_mock = LLMClient(
+        LLMClientConfig(model="m", base_url="http://mock.local/v1"),
+        http_client=http,
+    )
+    result = await c_mock.complete(DIALOG)
+    assert result.content == "hello"
+    await c_mock.aclose()
+    await http.aclose()
+
+    # env var provides the key for a managed transport
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    c_env = LLMClient(
+        LLMClientConfig(model="m", base_url="http://x/v1")
+    )
+    assert c_env.config.resolved_api_key() == "sk-test"
+    await c_env.aclose()

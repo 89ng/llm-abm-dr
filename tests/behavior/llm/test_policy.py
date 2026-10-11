@@ -44,7 +44,12 @@ from urban_energy.contracts import (
     AppliedAction,
 )
 
-from .mock_openai import ScriptedEndpoint, chat_response, tool_call
+from .mock_openai import (
+    ScriptedEndpoint,
+    chat_response,
+    error_response,
+    tool_call,
+)
 
 RUN = "test-run"
 
@@ -110,6 +115,14 @@ def make_policy(
         ep,
         client,
     )
+
+
+async def release(client: LLMClient) -> None:
+    """Close the client and the test-owned transport injected into it
+    (whoever creates a transport closes it)."""
+    await client.aclose()
+    if not client._http.is_closed:
+        await client._http.aclose()
 
 
 # ------------------------------------------------------------------- B06
@@ -415,3 +428,205 @@ def test_pending_request_to_decision_validates_permissions():
             {"action_type": "request_wcc_offset", "requested_value": -2},
             obs=obs, person=person,
         )  # not in this person's permissions
+
+
+# ----------------------------------------------------- audit fixes A-1/A-2
+def make_failing_policy(handler, *, cfg=None, **client_kw):
+    """Policy over a mock endpoint with single-attempt retries (fast)."""
+    ep = ScriptedEndpoint(handler)
+    client = LLMClient(
+        LLMClientConfig(
+            model="mock-model",
+            base_url="http://mock.local/v1",
+            retry=RetryPolicy(max_attempts=1),
+            **client_kw,
+        ),
+        http_client=httpx.AsyncClient(transport=ep.transport()),
+    )
+    policy = LLMResidentPolicy(
+        client, cfg or ComfortPolicyConfig(), run_id=RUN
+    )
+    return policy, ep, client
+
+
+@pytest.mark.anyio
+async def test_permit_wait_deadline_yields_deterministic_deferred():
+    """A-1: the request deadline bounds the permit wait — a call that
+    cannot get a permit inside it becomes a DEFERRED decision with the
+    deterministic reason_code 'deadline_permit_wait'."""
+    policy, ep, client = make_failing_policy(
+        lambda b, r: chat_response(),
+        cfg=ComfortPolicyConfig(deadline_s=0.05, retry_backoff_s=60),
+        max_in_flight=1,
+    )
+    try:
+        await client._group_limiter.acquire()  # hold the only permit
+        person = make_person(
+            dr_event=DRSpec(event_id="dr-1", status="offered")
+        )
+        obs = make_obs([person])
+        batch = await policy.decide(obs)
+        d = batch.decisions[0]
+        assert d.decision_status == DecisionStatus.DEFERRED
+        assert d.action_type == ActionType.HOLD
+        assert d.reason_code == "deadline_permit_wait"
+        assert not ep.requests  # never reached the provider
+        # A-2 also holds on this path: trigger pending, no cooldown
+        st = policy._state("p1")
+        assert st.last_decision_elapsed_s is None
+        assert "dr-1" not in st.responded_dr
+        sched = policy.advance(
+            make_obs([person], tick=1, elapsed=60, snapshot="s1")
+        )
+        assert sched.due_person_ids == ["p1"]
+        assert "dr_offered" in sched.reason_codes["p1"]
+    finally:
+        await client._group_limiter.release()
+        await release(client)
+
+
+@pytest.mark.anyio
+async def test_failed_call_keeps_triggers_pending_and_no_cooldown():
+    """A-2: a failed LLM call consumes nothing — the one-shot event stays
+    pending and the decision cooldown does NOT start; only the short
+    retry_backoff_s gates the retry, after which success consumes."""
+    calls = {"n": 0}
+
+    def handler(body, req):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return error_response(503, "down")
+        tc = tool_call(
+            "report_resident_control",
+            {"action_type": "hold", "reason": "ok now"},
+        )
+        return chat_response(None, tool_calls=[tc])
+
+    policy, ep, client = make_failing_policy(
+        handler,
+        cfg=ComfortPolicyConfig(retry_backoff_s=60, decision_cooldown_s=900),
+    )
+    try:
+        person = make_person()  # discomfort trigger present (2400s >= 1800s)
+        ev = SimEvent(
+            event_id="ev-9", event_type="comfort_breach",
+            effective_sim_s=0, person_id="p1",
+        )
+        batch = await policy.decide(make_obs([person], events=[ev]))
+        d = batch.decisions[0]
+        assert d.decision_status == DecisionStatus.DEFERRED
+        assert d.reason_code.startswith("llm_error")
+        st = policy._state("p1")
+        assert st.last_decision_elapsed_s is None  # cooldown NOT started
+        assert "ev-9" not in st.seen_events  # one-shot still pending
+        assert st.retry_not_before_elapsed_s == 60
+
+        # inside the retry backoff: suppressed, but wake-up is scheduled
+        s1 = policy.advance(
+            make_obs([person], events=[ev], tick=1, elapsed=30,
+                     snapshot="s1")
+        )
+        assert s1.due_person_ids == []
+        assert s1.next_due_s == 60
+
+        # after the backoff the SAME triggers fire again (discomfort was
+        # never cooldown-suppressed and the event was never consumed)
+        obs2 = make_obs([person], events=[ev], tick=2, elapsed=60,
+                        snapshot="s2")
+        s2 = policy.advance(obs2)
+        assert s2.due_person_ids == ["p1"]
+        assert "event:comfort_breach" in s2.reason_codes["p1"]
+        assert "discomfort" in s2.reason_codes["p1"]
+        batch2 = await policy.decide(obs2)
+        assert batch2.decisions[0].decision_status == DecisionStatus.READY
+        assert st.last_decision_elapsed_s == 60  # cooldown starts now
+        assert "ev-9" in st.seen_events  # consumed by the produced decision
+
+        # the consumed one-shot does not re-trigger; cooldown suppresses
+        s3 = policy.advance(
+            make_obs([person], events=[ev], tick=3, elapsed=120,
+                     snapshot="s3")
+        )
+        assert s3.due_person_ids == []
+        assert calls["n"] == 2  # exactly one retry hit the endpoint
+    finally:
+        await release(client)
+
+
+@pytest.mark.anyio
+async def test_failed_call_keeps_dr_offer_pending_for_retry():
+    """A-2 (DR one-shot): failure does not mark responded_dr — the offer
+    is re-presented after the retry backoff and consumed exactly once."""
+    calls = {"n": 0}
+
+    def handler(body, req):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return error_response(503, "down")
+        tc = tool_call(
+            "report_resident_control",
+            {"action_type": "accept_dr", "reason": "fine"},
+        )
+        return chat_response(None, tool_calls=[tc])
+
+    policy, ep, client = make_failing_policy(
+        handler, cfg=ComfortPolicyConfig(retry_backoff_s=30)
+    )
+    try:
+        person = make_person(
+            dr_event=DRSpec(
+                event_id="dr-7", status="offered", start_s=0, end_s=3600
+            )
+        )
+        b0 = await policy.decide(make_obs([person]))
+        assert b0.decisions[0].decision_status == DecisionStatus.DEFERRED
+        assert policy._state("p1").responded_dr == {}
+
+        obs2 = make_obs([person], tick=2, elapsed=30, snapshot="s2")
+        s2 = policy.advance(obs2)
+        assert "dr_offered" in s2.reason_codes["p1"]
+        b1 = await policy.decide(obs2)
+        assert b1.decisions[0].decision_status == DecisionStatus.READY
+        assert b1.decisions[0].action_type == ActionType.ACCEPT_DR
+        assert policy._state("p1").responded_dr == {"dr-7": "accept_dr"}
+
+        # consumed: the offer is not presented again
+        s3 = policy.advance(
+            make_obs([person], tick=3, elapsed=40, snapshot="s3")
+        )
+        assert "dr_offered" not in s3.reason_codes.get("p1", [])
+    finally:
+        await release(client)
+
+
+def test_snapshot_restore_includes_retry_backoff_state():
+    """The retry marker survives snapshot/restore (older snapshots
+    without the field restore as None)."""
+    policy = LLMResidentPolicy(
+        LLMClient(
+            LLMClientConfig(model="m", base_url="http://x/v1"),
+            http_client=httpx.AsyncClient(),
+        )
+    )
+    st = policy._state("p1")
+    st.retry_not_before_elapsed_s = 60
+    snap = policy.snapshot()
+    policy2 = LLMResidentPolicy(
+        LLMClient(
+            LLMClientConfig(model="m", base_url="http://x/v1"),
+            http_client=httpx.AsyncClient(),
+        )
+    )
+    policy2.restore(snap)
+    assert policy2._state("p1").retry_not_before_elapsed_s == 60
+    # legacy snapshot without the field
+    policy3 = LLMResidentPolicy(
+        LLMClient(
+            LLMClientConfig(model="m", base_url="http://x/v1"),
+            http_client=httpx.AsyncClient(),
+        )
+    )
+    policy3.restore(
+        {"persons": {"p1": {"last_decision_elapsed_s": 300}}}
+    )
+    assert policy3._state("p1").retry_not_before_elapsed_s is None
