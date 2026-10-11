@@ -1,5 +1,5 @@
--e git+https://github.com/HildrRipple/AgentSociety.git@d63b794f75241b1300bc8727f50623177df4c26d#egg=agentsociety&subdirectory=packages/agentsociety
--e git+https://github.com/HildrRipple/AgentSociety.git@d63b794f75241b1300bc8727f50623177df4c26d#egg=agentsociety_community&subdirectory=packages/agentsociety-community
+-e git+https://github.com/HildrRipple/AgentSociety.git@edc20f98bb71ade34e7a6aa24952aa00fe832b4e#egg=agentsociety&subdirectory=packages/agentsociety
+-e git+https://github.com/HildrRipple/AgentSociety.git@edc20f98bb71ade34e7a6aa24952aa00fe832b4e#egg=agentsociety_community&subdirectory=packages/agentsociety-community
 aiodocker==0.27.0
 aiohappyeyeballs==2.7.1
 aiohttp==3.13.5
@@ -45,6 +45,8 @@ huggingface_hub==1.33.0
 hyperframe==6.1.0
 idna==3.20
 iniconfig==2.3.1
+jax==0.4.30
+jaxlib==0.4.30
 jiter==0.17.0
 jmespath==1.1.0
 json_repair==0.64.0
@@ -52,6 +54,7 @@ jsonschema==4.26.0
 jsonschema-specifications==2025.9.1
 kubernetes_asyncio==36.1.0
 loguru==0.7.3
+ml-dtypes==0.4.0
 mmh3==5.3.1
 msgpack==1.2.3
 multidict==6.9.1
@@ -65,6 +68,7 @@ opentelemetry-exporter-prometheus==0.66b1
 opentelemetry-proto==1.27.0
 opentelemetry-sdk==1.45.1
 opentelemetry-semantic-conventions==0.66b1
+opt_einsum==3.4.0
 packaging==26.3
 pillow==12.3.0
 platformdirs==4.13.0
@@ -96,6 +100,7 @@ referencing==0.37.0
 requests==2.33.1
 rpds-py==2026.9.1
 s3transfer==0.19.2
+scipy==1.13.1
 setuptools==84.0.0
 shapely==2.2.0
 six==1.17.0
