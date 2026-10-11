@@ -1,0 +1,474 @@
+%%
+%% This is file `sample-sigconf-authordraft.tex',
+%% generated with the docstrip utility.
+%%
+%% The original source files were:
+%%
+%% samples.dtx  (with options: `all,proceedings,bibtex,authordraft')
+%% 
+%% IMPORTANT NOTICE:
+%% 
+%% For the copyright see the source file.
+%% 
+%% Any modified versions of this file must be renamed
+%% with new filenames distinct from sample-sigconf-authordraft.tex.
+%% 
+%% For distribution of the original source see the terms
+%% for copying and modification in the file samples.dtx.
+%% 
+%% This generated file may be distributed as long as the
+%% original source files, as listed above, are part of the
+%% same distribution. (The sources need not necessarily be
+%% in the same archive or directory.)
+%%
+%%
+%% Commands for TeXCount
+%TC:macro \cite [option:text,text]
+%TC:macro \citep [option:text,text]
+%TC:macro \citet [option:text,text]
+%TC:envir table 0 1
+%TC:envir table* 0 1
+%TC:envir tabular [ignore] word
+%TC:envir displaymath 0 word
+%TC:envir math 0 word
+%TC:envir comment 0 0
+%%
+%% The first command in your LaTeX source must be the \documentclass
+%% command.
+%%
+%% For submission and review of your manuscript please change the
+%% command to \documentclass[manuscript, screen, review]{acmart}.
+%%
+%% When submitting camera ready or to TAPS, please change the command
+%% to \documentclass[sigconf]{acmart} or whichever template is required
+%% for your publication.
+%%
+%%
+\documentclass[sigconf]{acmart}
+\usepackage{subcaption}
+%%
+%% \BibTeX command to typeset BibTeX logo in the docs
+\AtBeginDocument{%
+  \providecommand\BibTeX{{%
+    Bib\TeX}}}
+
+%% Rights management information.  This information is sent to you
+%% when you complete the rights form.  These commands have SAMPLE
+%% values in them; it is your responsibility as an author to replace
+%% the commands and values with those provided to you when you
+%% complete the rights form.
+\copyrightyear{2026}
+\acmYear{2026}
+\setcopyright{cc}
+\setcctype{by}
+\acmConference[ACM Sustainability Week Companion '26]{ACM Sustainability Week 2026}{June 22--25, 2026}{Banff, AB, Canada}
+\acmBooktitle{ACM Sustainability Week 2026 (ACM Sustainability Week Companion '26), June 22--25, 2026, Banff, AB, Canada}
+\acmDOI{10.1145/3765611.3815494}
+\acmISBN{979-8-4007-2199-1/2026/06}
+
+
+%\renewcommand\footnotetextcopyrightpermission[1]{} % removes footnote with conference information in first column
+%\pagestyle{plain} % removes running headers
+\settopmatter{printacmref=True,  printccs=True,  printfolios=True}
+
+%%
+%% Submission ID.
+%% Use this when submitting an article to a sponsored event. You'll
+%% receive a unique submission ID from the organizers
+%% of the event, and this ID should be used as the parameter to this command.
+%%\acmSubmissionID{123-A56-BU3}
+
+%%
+%% For managing citations, it is recommended to use bibliography
+%% files in BibTeX format.
+%%
+%% You can then either use BibTeX with the ACM-Reference-Format style,
+%% or BibLaTeX with the acmnumeric or acmauthoryear sytles, that include
+%% support for advanced citation of software artefact from the
+%% biblatex-software package, also separately available on CTAN.
+%%
+%% Look at the sample-*-biblatex.tex files for templates showcasing
+%% the biblatex styles.
+%%
+
+%%
+%% The majority of ACM publications use numbered citations and
+%% references.  The command \citestyle{authoryear} switches to the
+%% "author year" style.
+%%
+%% If you are preparing content for an event
+%% sponsored by ACM SIGGRAPH, you must use the "author year" style of
+%% citations and references.
+%% Uncommenting
+%% the next command will enable that style.
+%%\citestyle{acmauthoryear}
+
+
+%%
+%% end of the preamble, start of the body of the document source.
+\begin{document}
+
+%%
+%% The "title" command has an optional parameter,
+%% allowing the author to define a "short title" to be used in page headers.
+%\title{From Household Surveys to Demand-Relevant Traces: A Survey-Conditioned LLM-Agent Workflow for Residential Energy Simulation}
+
+\title{From Static Surveys to Living Agents: A Generative LLM-Agent Workflow for Residential Energy Simulation}
+
+%%
+%% The "author" command and its associated commands are used to define
+%% the authors and their affiliations.
+%% Of note is the shared affiliation of the first two authors, and the
+%% "authornote" and "authornotemark" commands
+%% used to denote shared contribution to the research.
+\author{Yang, Hailan}
+% \authornote{All authors contributed equally to this research.}
+\email{hailan.yang@uzh.ch}
+\affiliation{%
+  \institution{University of Zurich}
+  \city{Zurich}
+  \country{Switzerland}
+}
+\author{Zhang, Yufei}
+\email{yufei.zhang@epfl.ch}
+\affiliation{%
+  \institution{EPFL}
+  \city{Fribourg}
+  \country{Switzerland}
+  }
+\author{Vasantha Ramani}
+\email{vasantha.ramani@epfl.ch}
+\affiliation{%
+  \institution{EPFL}
+  \city{Fribourg}
+  \country{Switzerland}
+}
+\author{Stefania Ionescu}
+\email{ionescu@ifi.uzh.ch}
+\affiliation{%
+  \institution{University of Zurich}
+  \city{Zurich}
+  \country{Switzerland}
+}
+\author{Andrew Sonta}
+\email{andrew.sonta@epfl.ch}
+\affiliation{%
+  \institution{EPFL}
+  \city{Fribourg}
+  \country{Switzerland}
+ }
+%%
+%% By default, the full list of authors will be used in the page
+%% headers. Often, this list is too long, and will overlap
+%% other information printed in the page headers. This command allows
+%% the author to define a more concise list
+%% of authors' names for this purpose.
+\renewcommand{\shortauthors}{Yang et al.}
+
+%%
+%% The abstract is a short summary of the work to be presented in the
+%% article.
+\begin{abstract}
+ Occupant behavior fundamentally drives urban energy consumption, yet it remains highly stochastic and challenging to model. Traditional Agent-Based Models (ABMs) rely on rigid, hard-coded rules that fail to capture the nuanced and dynamic nature of human daily life. While Large Language Models (LLMs) offer promising potential for generative social simulation, ensuring robust personality profiling and behavioral consistency—both ex-ante formulation and ex-post verification—remains largely unexplored. To bridge this gap, this paper presents a novel workflow that transforms household questionnaire responses into simulation-ready agent profiles. By leveraging AgentSociety, a large-scale generative-agent simulation framework, we execute multi-day routines and map the resulting outputs to demand-relevant occupancy and activity traces. Using a private household energy survey from the Lausanne area, we simulate separate 48-hour workday and weekend scenarios for 500 agents. We comprehensively evaluate the workflow along three practical axes: contextual differentiation across day types, alignment with survey-derived behavioral anchors, and plausibility of aggregate occupancy and activity patterns. Results show clear workday–weekend distinctions and remain consistent with daily occupancy patterns reflected in both surveys and local standards. At the population level, the simulated traces reproduce structured occupancy rhythms, heterogeneous occupancy regimes, and non-trivial activity timing patterns. Ultimately, these findings establish a foundational framework to incorporate household survey data into executable LLM-driven behavioral simulation. By coupling generative social dynamics with physical energy models, this framework sets the stage for future human-centric energy optimization and the comprehensive assessment of demand-side flexibility in smart grids.
+\end{abstract}
+
+%%
+%% The code below is generated by the tool at http://dl.acm.org/ccs.cfm.
+%% Please copy and paste the code instead of the example below.
+%%
+\begin{CCSXML}
+<ccs2012>
+   <concept>
+       <concept_id>10003456.10003457.10003567.10010990</concept_id>
+       <concept_desc>Social and professional topics~Socio-technical systems</concept_desc>
+       <concept_significance>500</concept_significance>
+       </concept>
+   <concept>
+       <concept_id>10010147.10010341</concept_id>
+       <concept_desc>Computing methodologies~Modeling and simulation</concept_desc>
+       <concept_significance>500</concept_significance>
+       </concept>
+ </ccs2012>
+\end{CCSXML}
+
+\ccsdesc[500]{Social and professional topics~Socio-technical systems}
+\ccsdesc[500]{Computing methodologies~Modeling and simulation}
+
+%%
+%% Keywords. The author(s) should pick words that accurately describe
+%% the work being presented. Separate the keywords with commas.
+\keywords{occupant behavior modeling, large language models (LLM), generative agents, household surveys, agent-based modeling (ABM), urban energy modeling}
+%% A "teaser" image appears between the author and affiliation
+%% information and the body of the document, and typically spans the
+%% page.
+\begin{teaserfigure}
+  \centering
+  \includegraphics[width=0.9\textwidth]{workflow.png}
+  \caption{End-to-end workflow that converts household survey responses into simulation-ready agent profiles, executes them in AgentSociety, and maps the resulting logs to discrete behavioral states and downstream demand-relevant traces.
+}
+  \label{fig:workflow}
+\end{teaserfigure}
+
+% \received{20 February 2007}
+% \received[revised]{12 March 2009}
+% \received[accepted]{5 June 2009}
+
+%%
+%% This command processes the author and affiliation and title
+%% information and builds the first part of the formatted document.
+\maketitle
+
+\section{Introduction}
+The building sector represents a critical leverage point for global energy conservation, carbon emission reduction, and the realization of demand-side flexibility in evolving power grids \citep{gonzalez_torres_2022_energy_info_review}. Within this context, energy demand is shaped not only by building physics and technologies, but also by the complex behaviors of occupants—specifically, when people are present, how they organize daily activities, and how they use appliances \citep{HONG2017518, XU2023113396}. However, mainstream Building Energy Modeling (BEM) and Urban BEM (UBEM) tools historically prioritize mechanical system sizing and fixed control logic over the complex social dynamics of occupants \cite{kongUrban2023}. In recent years, the increasingly available time-use surveys (TUS) and fine-grained sensor datasets (e.g., CASAS \cite{cookCASAS2025}), have provided an essential foundation for generating demand-relevant schedules. Building upon these empirical data, advanced stochastic-physical integrators have successfully coupled random occupant behaviors with detailed energy simulations to capture the impact of human activities on equipment and system loads \citep{RICHARDSON20081560, RICHARDSON20101878}. However, the representation of human behavior in these approaches remains largely statistical and phenomenological. Specifically, by relying on predefined state spaces, fixed transition structures, or standardized schedules, these approaches can under-represent context-conditioned adaptation and the subjective intentions behind daily activities. Critically, homogenizing routines and load profiles can introduce biases and yield findings that do not deliver equitable value to all segments of the population.  \citep{AHMED2023113558,HAPPLE2018276,sia2024_2021}.
+
+
+Agent-based approaches offer a richer alternative by representing occupants as autonomous decision-making units, but they often require substantial model design and calibration effort \citep{gilbert2005simulation, LEE2014407, MALIK2022ABM}. More recently, LLM-based generative agents have introduced a different behavioral mechanism, in which actions can be conditioned on semantic context, memory, and explicit goals rather than rigid transition probabilities \citep{PARK2023}. Among recent LLM-agent simulation platforms \citep{PARK2023, gao2025s3socialnetworksimulationlarge, tang-etal-2025-gensim, piao2025agentsocietylargescalesimulationllmdriven}, AgentSociety is well suited to model for our setting because it combines LLM-driven agents with an explicit societal environment, environment-grounded action execution, and large-scale logging. In the meantime, there have also been emerging calls and early-stage studies that apply LLM to model the demand-side energy behavior, from individual households to large organizations \citep{zhouLarge2026}.
+
+Despite recent studies exploring LLM-based approaches for synthesizing or inferring household energy-related data and occupant-centric energy applications \citep{ALMASH2024, CHETTY2025, sasaki2025llm, takrouri2025knowledgedistillationlargelanguage}, a critical operational gap remains in the grounding and validation of such agents. In practical energy studies, researchers often collect empirical household backgrounds and preferences via surveys to explore energy impacts across diverse demographics in “what-if” scenarios \citep{AHMED2023113558}. However, ensuring that an LLM agent strictly adheres to an assigned persona—including their specific constraints and habits—remains a challenge \citep{xieCan2024}. Current methods often struggle with \textit{ex-ante consistency} (whether the model truly adopts the assigned persona during prompt initialization) and \textit{ex-post inspectability} (whether the generated behaviors accurately reflect the intended demographic and psychological traits) \citep{ALMASH2024,CHETTY2025,sasaki2025llm}. Recent methodological work has underscored the need to assess LLM-generated human-like outputs against explicit consistency criteria rather than narrative plausibility alone \citep{wu2025llmsurvey}. Without addressing this gap, the resulting energy analysis risks becoming a narrative-driven exercise rather than a reliable simulation.
+
+To this end, we introduce a survey-conditioned pipeline that converts household questionnaire responses into simulation-ready agent profiles and executes them in AgentSociety, where daily actions are realized under spatial and temporal constraints \citep{piao2025agentsocietylargescalesimulationllmdriven}. Our focus is on evaluating whether these LLM agents can generate routines that are empirically anchored, context-sensitive, and structurally plausible for joint residential energy simulation.
+
+This study makes three key contributions:
+\begin{itemize}
+\item \textbf{An End-to-End Survey-to-Demand Workflow}: We develop a complete technical pipeline that bridges the gap between empirical social-demographic \& energy usage preference data and physical energy simulation. This includes a robust "Survey-to-Persona" construction process and a regex-based mapping layer that translates open-ended LLM narratives into discrete behavioral states for energy simulation. Figure ~\ref{fig:workflow} illustrates the joint behavior and energy simulation pipeline.
+\item \textbf{Systematic Prompt Engineering for Routine Generation}: We design a modular prompting strategy that prioritizes realism and consistency. By incorporating multi-layered constraints—including day types, historical status, and household appliance lists—our approach ensures that agents generate logical, high-fidelity daily routines that respect their assigned socioeconomic backgrounds.
+\item \textbf{A Multi-Level Behavioral Evaluation Framework}: We propose and implement a comprehensive evaluation scheme along three pragmatic axes: contextual differentiation, empirical alignment, and aggregate plausibility. This framework serves as a rigorous template for validating generative agents, moving beyond simple narrative plausibility to ensure simulation reliability at both the individual and population levels.
+
+\end{itemize}
+
+% Despite these advances, an important operational gap remains. The field still lacks a practical workflow that connects empirical household surveys, executable LLM-driven routines, and demand-relevant behavioral traces in a transparent and inspectable way. Existing studies often emphasize feasibility or application prototypes, while systematic behavioral evaluation remains limited \citep{ALMASH2024,CHETTY2025,sasaki2025llm}. More broadly, recent methodological work has underscored the need to assess LLM-generated human-like outputs against explicit consistency criteria rather than narrative plausibility alone \citep{wu2025llmsurvey}.
+
+
+% To address this gap from an applied workflow perspective, we introduce a survey-conditioned pipeline that converts household questionnaire responses into simulation-ready agent profiles and executes them in AgentSociety, where daily actions are realized under spatial and temporal constraints and recorded as inspectable trajectories \citep{piao2025agentsocietylargescalesimulationllmdriven}. On top of this substrate, we add survey-to-persona construction, prompt customization for routine generation, regex-based state mapping, and a downstream behavior-to-demand logging layer. Rather than proposing universal validation benchmarks or claiming a fully calibrated energy simulation layer, our focus is on whether these LLM agents can generate routines that are empirically anchored, context-sensitive, and structurally plausible for downstream residential energy analysis.
+
+% Our evaluation is driven by three pragmatic validation axes. We examine contextual differentiation to verify that agents produce distinctly different routines for workdays and weekends, alongside empirical alignment to ensure simulated sequences remain tied to survey-derived personas rather than defaulting to generic narratives. Furthermore, we assess aggregate plausibility by testing whether the resulting traces reproduce structured occupancy rhythms, heterogeneous regimes, and interpretable activity timing. By assessing observable behavioral outputs at multiple levels rather than assuming LLM plausibility as self-evident, this framing provides a more grounded basis for evaluation \citep{HONG2017518,wu2025llmsurvey}.
+
+\section{A Survey-Conditioned Generative Simulation Workflow}
+Figure~\ref{fig:workflow} summarizes our end-to-end workflow, which generates demand-relevant behavioral traces from raw household survey responses. We first construct simulation-ready agent profiles from survey data, then generate multi-day routines through prompt-conditioned execution in AgentSociety, and finally operationalize the resulting behaviors into discrete states and downstream demand-relevant traces. This design connects survey-conditioned inputs, constrained routine generation, and behavior-to-demand translation within a single operational pipeline.
+
+\subsection{From Survey to Simulation-Ready Personas}
+\label{preprocess}
+% We begin with a private household energy survey from the Lausanne area (N = 985) covering demographics and dwelling characteristics, appliance ownership and self-reported usage, weekday/weekend occupancy and time-use schedules, and thermal comfort preferences. During preprocessing, we normalize selected categorical fields, recode key attributes such as income proxies, and convert activity and occupancy entries into compact hour-level ranges. 
+
+% Each record is then converted into a hybrid simulation-ready profile that combines structured attributes with a third-person narrative biography used as long-term background memory during simulation. Concretely, a rule-based template first assembles a deterministic structured persona draft from the selected survey fields, and the LLM rewrites this draft into a coherent biography under consistency constraints. For example, a structured draft may read: ``53-year-old male; part-time employment with diploma education; lives alone in a four-room apartment in Lausanne; weekday sleep 00:00--05:00; cooks around 20:00; dishwashing 20:00--21:00; desktop/laptop work at varying times.'' The rewritten biography may then read: ``He is a 53-year-old man living alone in a four-room apartment in Lausanne. With diploma-level education, he works part-time, allowing a degree of flexibility in daily life. On weekdays, he rises early and intersperses laptop-based work with home routines,'' while preserving the same core routine anchors.
+
+We designed a versatile pipeline to process standardized Time-of-Use (ToU) and energy-related household surveys. These instruments typically capture four critical dimensions of demand-side behavior: (1) socio-demographics (e.g., age, employment, and education), (2) dwelling and appliance characteristics (e.g., building type and ownership of high-load appliances), (3) self-reported usage habits, and (4) temporal activity and occupancy schedules. During preprocessing, we normalize categorical fields and recode socioeconomic proxies into standardized features. Temporal data, such as self-reported activity intervals, are parsed into discrete hour-level occupancy ranges that serve as foundational behavioral "anchors" for the simulation.
+
+To ensure ex-ante consistency between empirical data and agent behavior, each survey record is first mapped to a deterministic, rule-based \textit{structured persona draft}. This draft summarizes the hard constraints and schedules derived directly from the survey fields. Subsequently, an LLM rewrites this draft into a coherent, third-person \textit{narrative biography}, which serves as the agent's long-term background memory. This narrative expansion adds semantic richness and life context, enabling the agent to reason during the simulation while strictly preserving the empirical anchors. The following example illustrates this transformation:
+
+\begin{quote}
+\itshape
+\textbf{Structured Persona Draft:} 53-year-old male; part-time employment with diploma education; lives alone in a four-room apartment; weekday sleep 00:00--05:00; cooks around 20:00; dishwashing 20:00--21:00; desktop/ laptop work at varying times.
+
+\vspace{0.5em}
+
+\textbf{Rewritten Narrative Biography:} He is a 53-year-old man living alone in a four-room apartment. With diploma-level education, he works part-time, allowing a degree of flexibility in his daily life. On weekdays, he typically rises early and intersperses his routines with laptop-based work, adhering to a structured evening schedule that includes late-night cooking and cleaning tasks.
+\end{quote}
+
+\subsection{Prompt-Conditioned Routine Generation}
+We execute the generated personas inside AgentSociety, using it as the runtime substrate for agent memory, prompt invocation, environment-grounded action execution, and logging~\citep{piao2025agentsocietylargescalesimulationllmdriven}. In this workflow, the LLM handles high-level planning and textual decision-making, whereas AgentSociety resolves those intentions within the simulated environment and records the realized trajectories. On top of this substrate, we add survey-conditioned personas and customized prompts to steer routine generation toward household-specific daily behavior.
+
+To improve controllability over multi-day routines, we customize both the planning prompt and the need-initialization prompt. The planning prompt is conditioned on dynamic runtime context rather than persona text alone: current time, location, weather, and a workday/weekend flag make generated actions responsive to the local simulation state instead of drifting into generic biography-based routines. We further restrict planning to the next one to three hours, require machine-readable JSON output, and add a small number of temporal realism guards, such as basic meal-time, commuting, and sleep plausibility checks. The need-initialization prompt is kept separate and executed only once at simulation start, which keeps the repeatedly invoked planning step simpler and easier to inspect. Figure ~\ref{fig:prompt_overview} gives an overview of the entire prompt engineering pipeline.
+
+
+\begin{figure*}[h]
+  \centering
+  \includegraphics[width=0.6\linewidth]{plan_prompt.png}
+  \caption{Overview of the prompt engineering pipeline.}
+  \label{fig:prompt_overview}
+\end{figure*}
+
+\subsection{Activity State Mapping and Energy Simulation}
+Generating routines is only the initial phase; we must still transform them into analysis-ready, energy-relevant signals. We therefore introduce two operationalization steps following behavior generation.
+
+Raw action text is first mapped into discrete behavioral states. Since the simulator outputs natural-language action descriptions, these outputs are converted into a finite state vocabulary using rule-based text matching with regular expressions (regex). In practice, each action description is matched against a hierarchical dictionary of patterns associated with predefined behavioral categories. The state dictionary is iteratively refined using combined workday and weekend outputs, adjusting hierarchical matching priorities to reduce semantic conflicts between categories (such as domestic activity versus work/study) and expanding the lexicon with recurring transitional expressions that would otherwise remain uncategorized. This process yields a robust state-labeled sequence suitable for temporal analysis, with the residual unclassified share kept below 10\%.
+
+To connect these behavioral traces to downstream demand analysis, a streamlined energy accounting layer is attached through the \texttt{EnergySimulationBlock}. Once AgentSociety realizes actions in space and time, this module translates the resulting states into demand logs. The {EnergySimulationBlock} is designed referring to the latest building load category analysis and stochastic residential activity \& energy simulation frameworks \citep{barsantiLoadshifting2025, zhangOccuEMBED2026}, where the per-household total energy consumption at each time step is formulated as: $P_{\text{total}}(t)=P_{\text{o}}(t)+P_{\text{w}}(t)$. Here, \(P_{\text{o}}(t)\) represents occupant-driven load directly mapped from the behavioral traces by a factor of appliance-specific capacity, with background demand accounted. This term captures activity-dependent increments triggered under behaviorally, temporally, and spatially plausible conditions, most notably when the agent is at home. whereas \(P_{\text{w}}(t)\) captures the weather-driven space heating and cooling demands based on specified household thermal properties (e.g., heat loss factors and thermal inertia) along with indoor setpoint preferences from the survey (if applicable). This design preserves a clear modeling boundary while linking simulated routines to downstream residential energy analysis.
+
+
+% \texttt{EnergyLoggerBlock}. 
+
+\section{Experimental Setup and Evaluation}
+\subsection{Case Study Setup}
+% We instantiate our workflow on a private household energy survey provided by the ETHOS Lab at EPFL. The survey targets the residential population in the Lausanne area and contains 985 anonymized responses covering demographics, dwelling characteristics, appliance ownership, and schedule information. As described in Section~\ref{preprocess}, we preprocess these records and convert them into simulation-ready agent profiles.
+
+We instantiate our workflow on a private household energy survey from the Lausanne area. The dataset contains 985 anonymized responses, offering a high-resolution snapshot of residential energy life. Specifically, each record covers: (1) detailed socio-demographics and dwelling characteristics; (2) a comprehensive list of appliances with self-reported usage frequencies; (3) structured time-use schedules capturing weekday and weekend occupancy; and (4) subjective thermal comfort thresholds. Following the preprocessing steps in Section~\ref{preprocess}, these empirical records are converted into simulation-ready agent profiles.
+
+To further ground the simulations in building physics, we implement a spatial matching step using the Qbuildings GIS database \citep{lepourQBuildings2023}. By linking the approximate addresses in the survey to building entities in QBuildings, we retrieve localized parameters such as building geometry, construction period, and thermal properties. This allows us to initialize each agent’s energy simulation block with individualized physical attributes, ensuring that the stochastic behavioral traces are executed within a realistic and data-driven urban context.
+
+To evaluate the pipeline, we sample 500 agents from the constructed profiles and deploy them in AgentSociety~\citep{piao2025agentsocietylargescalesimulationllmdriven}. We simulate two distinct temporal contexts, \emph{Workday} and \emph{Weekend}, using the same setup at a 10-minute resolution. Running each context as an independent 48-hour simulation yields two consecutive 24-hour cycles per setting. This segmented design reflects a practical trade-off under external LLM inference: longer continuous runs increase operational risk and can reduce the reliability of time-conditioned behavior, whereas independent 48-hour contexts still capture repeated daily cycles while keeping the simulation horizon manageable. For all runs, we use the \texttt{deepseek-chat} model~\citep{deepseekai2024deepseekv3technicalreport} via the DeepSeek API and retain tick-level state outputs in SQLite logs for downstream behavioral analysis, while the EnergyLoggerBlock also produces demand logs for later coupling to residential energy analysis. 
+
+% \DeepSeek API 
+
+\subsection{Evaluation Design}
+\label{evaluation}
+% The evaluation is organized around three complementary axes: contextual differentiation, survey alignment, and aggregate plausibility. Contextual differentiation asks whether the same agent population produces meaningfully different routines under Workday and Weekend conditions. We summarize this comparison using two sequence-level measures: Identical Share, which measures direct step-by-step overlap, and row-weighted transition Jensen--Shannon divergence (JSD), which compares the corresponding state-transition patterns. Together, these measures distinguish exact temporal overlap from broader structural differences across contexts.
+
+% Survey alignment asks whether generated routines remain tied to survey-informed persona constraints rather than drifting into generic narratives. This aspect is quantified using the Background Coverage Score,
+% \[
+% \text{Coverage} = \frac{|\text{LCS}(S,T)|}{|T|},
+% \]
+% where $\text{LCS}(S,T)$ denotes the length of the longest common subsequence between the generated state sequence $S$ and the ordered target sequence $T$ extracted from the survey profile. Aggregate plausibility concerns whether the resulting traces exhibit realistic population-level structure. Hourly occupancy is therefore compared against both the survey-derived average profile and the SIA 2024 reference using Pearson correlation as a summary measure of hourly profile-shape agreement, while occupancy clustering and cluster-level activity timing are used to assess whether the simulation preserves interpretable heterogeneity beyond a single average schedule.
+
+
+To rigorously assess the reliability of the generated behavioral traces, we structure our evaluation along three axes: \textit{contextual differentiation}, \textit{empirical alignment}, and \textit{aggregate plausibility}. This multi-metric approach ensures that agents actively respond to temporal contexts, adhere to assigned personas, and collectively reproduce realistic societal patterns.
+
+First, at the scenario level, \textit{contextual differentiation} examines whether the agent population demonstrates a "sense of time" by producing meaningfully different routines for Workday versus Weekend conditions. We quantify this context-sensitivity using two complementary metrics: \textit{Identical Share}, which captures strict step-by-step temporal overlaps, and \textit{row-weighted transition Jensen--Shannon Divergence (JSD)}, which compares the underlying state-transition probability matrices. Together, these measures distinguish between exact schedule rigidity and broader, structural shifts in behavioral rhythms across day types.
+
+Moving from temporal context to individual grounding, \textit{survey alignment} asks whether the agents maintain a "sense of self." It verifies that generated routines remain tied to the predefined survey constraints rather than drift into LLM hallucinations. We quantify this constraint adherence using the Background Coverage Score:
+\[
+\text{Coverage} = \frac{|\text{LCS}(S,T)|}{|T|},
+\]
+where $\text{LCS}(S,T)$ denotes the length of the longest common subsequence between the generated state sequence $S$ and the ordered target sequence $T$ extracted from the survey profile. This ensures that the agent sequentially executes empirical anchors.
+
+Finally, at the population level, \textit{aggregate plausibility} evaluates whether these individualized trajectories synthesize into a realistic macroscopic demand structure. We compare the simulated hourly occupancy against both the survey-derived empirical average and the established SIA 2024 standard (Swiss Society of Engineers and Architects standard 2024) \citep{sia2024_2021}, utilizing Pearson correlation as a summary measure of profile-shape agreement. Crucially, beyond examining a single monolithic average, we apply occupancy clustering and analyze cluster-level activity timing. This step verifies that the simulation successfully preserves the interpretable heterogeneity of human behaviors—a vital prerequisite for downstream applications like evaluating targeted demand-side flexibility.
+
+\section{Illustrative Results}
+
+% \begin{figure}[h]
+%   \centering
+%   \includegraphics[width=\linewidth]{JSD_cross_group.pdf}
+%   \caption{Differentiation between Workday and Weekend behaviors over two simulation days by cross-context transition JSD}
+%   \label{fig:cross_jsd}
+% \end{figure}
+
+\begin{figure}[!t]
+    \centering
+
+    \subcaptionbox{Cross-Context Identical Share\label{fig:cross_identical}}[\columnwidth]{%
+        \includegraphics[width=0.7\columnwidth]{identical_cross_group.pdf}
+    }
+
+    \vspace{0.4em}
+
+    \subcaptionbox{Cross-Context Transition JSD\label{fig:cross_jsd}}[\columnwidth]{%
+        \includegraphics[width=0.7\columnwidth]{JSD_cross_group.pdf}
+    }
+
+    \caption{Cross-context differentiation between Workday and Weekend routines over two simulation days, shown by Identical Share in \ref{fig:cross_identical}  and row-weighted transition JSD in \ref{fig:cross_jsd}.}
+    \label{fig:cross_group_comparison}
+    \vspace{-0.7cm}
+\end{figure}
+
+\subsection{Context-Sensitive Routine Dynamics}
+\label{context}
+Contextual differentiation is examined by comparing the same agent population across the Workday and Weekend simulations using the two sequence-level measures introduced in Section~\ref{evaluation}. Figure ~\ref{fig:cross_group_comparison} shows that the two settings become increasingly differentiated over time. On Day 1, the trajectories retain moderate overlap, with a mean Identical Share of 32.2\% and a row-weighted transition JSD of 0.36. By Day 2, the overlap drops to 17.2\%, while the transition-level divergence rises to 0.49.
+
+
+This divergence indicates that the workflow does not simply replay a generic daily script under two different scenario labels. Instead, the prompt-conditioned execution responds to the workday/weekend context, producing distinct temporal organization across the two runs. The workday--weekend condition functions as a meaningful control signal and produces substantive differences in routine organization across the two settings.
+
+\subsection{Alignment with Survey-Informed Anchors}
+Having established cross-context differentiation, we next examine whether the generated routines remain anchored to their survey-informed profiles. Survey alignment is assessed using the Background Coverage Score defined in Section~3.2. For workdays, the mean coverage ranges from 0.74 on Day~1 to 0.77 on Day~2, indicating that the generated routines preserve many explicitly prescribed activities from the survey-informed profiles. Weekend coverage is evaluated only for the subset with non-empty targets ($N=272$, empty-target rate $=0.456$), because the survey contains fewer explicit weekend routine anchors after preprocessing. Within this subset, the results still suggest that when explicit empirical bounds are available, the generated routines remain constrained by them rather than drifting into arbitrary narratives. These weekend values should nevertheless be interpreted cautiously, because shorter and more generic targets can inflate coverage relative to the workday setting.
+
+\begin{figure}[h]
+  \centering
+  \includegraphics[width=0.7\linewidth]{Average_occupancy.pdf}
+  \caption{Average hourly occupancy fraction across 500 agents for the workday and weekend simulations, compared with the survey-derived average profile and the SIA 2024 reference.}
+  \label{fig:avg_occupancy}
+\end{figure}
+
+\subsection{Aggregate Plausibility of Occupancy and Activity Patterns} \label{sec:agg_results}
+At the population level, we next examine whether the generated traces remain plausible in aggregate. Figure~~\ref{fig:avg_occupancy} shows the aggregate hourly occupancy fraction across the 500 simulated agents. Both the workday and weekend profiles exhibit the characteristic diurnal rhythm of residential buildings. In terms of hourly profile shape, agreement is stronger with the survey-derived empirical baseline (\(r \approx 0.90\) for both contexts) than with the standardized SIA 2024 engineering profile (\(r \approx 0.72\)–0.73).
+
+Crucially, a closer inspection of the visual patterns reveals nuanced behavioral dynamics. The SIA standard enforces a rigid, step-like pattern with a dramatic drop during working hours and a sharp spike at noon. The survey baseline also captures this "lunch break at home" trend, albeit more naturally. In our simulation, this midday return is present but temporally dispersed across the afternoon, resulting in a smoother curve and slightly higher overall afternoon occupancy. This observation may indicate a "double-sword" potential of this LLM-agent framework: for one thing, this dispersion reflects the context-conditioned variability of LLM agents, i.e., individual agents make heterogeneous decisions about when to return home or run errands, introducing realistic stochasticity that avoids the unnatural rigidity of rule-based schedules; for another, such population-level discrepancies are typically unwanted, suggesting better harnessing of the LLM role-play to better balance between confirmation and exploration in the future. 
+
+Furthermore, the apparent similarity between the workday and weekend profiles in Figure~\ref{fig:avg_occupancy} requires careful interpretation. This near-overlap at the aggregate level is unlikely to be a failure of the simulation to capture contextual differences (as successfully demonstrated in Section~\ref{context}), but rather a classic artifact of macroscopic averaging. Population-wide means inevitably smooth over heterogeneous household schedules—for instance, an agent sleeping in on a weekend might mathematically cancel out another agent running early morning errands.
+
+Therefore, to uncover the true contextual differentiation and non-trivial within-population heterogeneity masked by a single average schedule, we must shift our focus from monolithic population trends to subgroup routines. Figure~\ref{fig:clusters} shows occupancy clusters derived from the simulated workday and weekend traces ($G=4$ in each setting). On workdays, the clustering separates profiles with pronounced daytime absence from profiles that remain near full occupancy across most hours, with smaller differences in the depth and duration of the daytime reduction. On weekends, the distribution shifts toward higher daytime presence overall, with the largest cluster accounting for 66.0\% of agents, while smaller clusters retain pronounced daytime reductions or broader daytime dispersion. Taken together, these patterns indicate that the simulated population does not collapse into a single average schedule under either context. We interpret the clusters here as descriptive occupancy groupings within the simulated population, rather than as causal or population-representative categories.
+
+\begin{figure}[!t]
+    \centering
+
+    \subcaptionbox{Workday occupancy clusters\label{fig:clusters_workday}}[\columnwidth]{%
+        \includegraphics[width=0.7\columnwidth]{Clustering_workday.pdf}
+    }
+
+    \vspace{0.4em}
+
+    \subcaptionbox{Weekend occupancy clusters\label{fig:clusters_weekend}}[\columnwidth]{%
+        \includegraphics[width=0.7\columnwidth]{Clustering_weekend.pdf}
+    }
+
+    \caption{Workday \ref{fig:clusters_workday} and weekend \ref{fig:clusters_weekend} occupancy clusters ($G=4$ in each setting), showing mean hourly occupancy profiles with $\pm 1$ SD bands and cluster shares.}
+    \label{fig:clusters}
+    \vspace{-0.6cm}
+\end{figure}
+
+To determine whether these occupancy regimes are accompanied by a meaningful behavioral organization, Figure~\ref{fig:activity_workday} reports the probabilities of hourly occurrence of six selected activities in the workday simulation. For compactness, we report the workday setting only. This context also provides the clearest quantitative comparison, because weekend survey activity anchors are substantially sparser and the corresponding survey curves are therefore more informative as qualitative references than as a compact quantitative summary. The activity curves show that the generated traces exhibit structured diurnal timing rather than undifferentiated presence states. This pattern is also reflected quantitatively in their agreement with survey-derived activity profiles. Among the six activities, correlation is highest for \texttt{EntertainmentTVLaptop} ($r=0.820$) and \texttt{WorkLaptopDesktop} ($r=0.795$), moderate for \texttt{Cooking} ($r=0.556$) and \texttt{Laundry} ($r=0.539$), lower for \texttt{Dishwashing} ($r=0.356$), and weak for \texttt{Cleaning} ($r=0.105$). These varying correlations indicate that the workflow captures certain activity categories more faithfully than others, yet still preserves non-trivial temporal organization beyond binary occupancy. A plausible explanation is that activities with clearer temporal anchors and more explicit textual realization, such as \texttt{EntertainmentTVLaptop} and \texttt{WorkLaptopDesktop}, are easier to align with survey-derived profiles than shorter, more flexible, or more operationalization-sensitive domestic tasks such as \texttt{Laundry}, \texttt{Dishwashing}, and \texttt{Cleaning}.
+
+\begin{figure*}[h]
+  \centering  \includegraphics[width=0.65\linewidth]{Activity_workday.pdf}
+  \caption{Hourly occurrence probabilities of six selected workday activities by occupancy cluster, with cluster-level curves, the simulation-wide average, and the survey-derived reference.}
+  \label{fig:activity_workday}
+\end{figure*}
+
+\section{Conclusion and Outlook}
+This paper presents a survey-conditioned workflow that transforms household questionnaire responses into executable LLM-driven routines and demand-relevant behavioral traces. Across the three evaluation axes, the results demonstrate that the workflow effectively differentiates workday and weekend routines, remains firmly anchored to survey-informed personas, and reproduces plausible aggregate occupancy and activity structures.   The workflow successfully bridges the critical gap between empirical sociological data and physical simulation, serving as a foundational behavioral engine for next-generation residential energy analysis.
+
+To intuitively illustrate this joint socio-technical simulation framework, Figure~\ref{fig:interface} presents a prototype of our integrated visualization interface. The upper section leverages the native \textit{AgentSociety} dashboard to visualize the real-time spatial distribution of the simulated population, alongside detailed demographic profiles and chronological activity logs for selected agents. The lower section depicts that the \texttt{EnergySimulationBlock} synchronously translates these generative behavioral traces into energy profiles, clearly distinguishing occupant-driven appliance loads from weather-driven HVAC power consumption. This dual-view interface vividly encapsulates the core vision of our work: making the invisible, complex dynamics of urban human-energy interactions visible, inspectable, and quantifiable. 
+
+
+These findings and demonstrations should, however, be interpreted within the present modeling scope. Specifically, the current \texttt{EnergySimulationBlock} remains focused on simplifying state-to-power mapping rather than a calibrated household load or building-physics model. Future work could further customize the household specific appliance sizing with more stochasticity introduced. The indoor temperature setpoint adjustment could also interact with the generated activities instead of solely based on survey-indicated preferences. Additionally, the behavioral conditioning is inherently constrained by the granularity of the underlying survey data. Coarse occupational descriptors and sparser weekend activity anchors limit how precisely certain routines can be grounded. This is particularly evident for episodic domestic tasks such as laundry and dishwashing (as discussed in Section \ref{sec:agg_results}), which are highly sensitive to survey coding granularity and the limited 48-hour evaluation horizon. These localized variances explain the modest aggregate workday--weekend occupancy contrast, as population-mean curves naturally smooth over the sequence-level differences in daily organization. 
+
+% This also applies to activity-level alignment in Figure~\ref{fig:activity_workday}. Domestic tasks such as Laundry, Dishwashing, and Cleaning are more sensitive to survey coding granularity, rule-based text-to-state mapping, and the limited 48-hour evaluation horizon than activities with clearer temporal anchors. In particular, laundry is relatively episodic within a two-day window, whereas dishwashing can be affected by how broadly dish-related cleanup actions are operationalized in the state-mapping rules. This is particularly relevant when interpreting the modest aggregate workday--weekend occupancy contrast: coarse employment-status descriptors do not fully specify work modality or expected out-of-home obligations, so some differences in daily organization may appear more clearly in sequence structure than in population-mean home occupancy. The contribution of the present paper is therefore not a fully calibrated end-to-end energy simulation system, but an operational and inspectable workflow for generating and assessing survey-conditioned behavioral traces.
+
+% A natural next step is to couple the generated traces to stronger physical validation, for example through calibration against household-level smart meter data or integration with lightweight building energy models. A second direction is scenario-based evaluation under external shocks such as extreme weather, where prompt-conditioned behavioral adaptation may have clearer implications for residential load dynamics. This is especially important for Laundry and Dishwashing, since they are among the more shiftable residential loads in demand-response settings; future work should therefore refine these categories through more explicit appliance-level triggers, tighter activity definitions, or longer evaluation windows. Along these lines, the workflow could be extended into a more robust survey-conditioned behavioral component for future urban-scale energy modeling applications.
+
+The overarching contribution of this paper is to establish an executable and scalable infrastructure for socio-technical integration, instead of another energy simulator with a simple proof-of-concept LLM-Agent workflow included. Moving forward, this framework unlocks several high-impact research directions. First, to bridge the gap between macroscopic activity planning and microscopic execution, our survey-conditioned LLM agents could be coupled with detailed stochastic-physical BEM integrators that is fitted and validated on empirical smart home datasets. Such a hybrid approach would synergize the LLM’s capacity for subjective, context-aware reasoning with the precise, phenomenological appliance modeling of established approaches, enabling truly closed-loop, human-centric energy optimization. Second, the framework is ideally positioned for "what-if" scenario testing—such as simulating grid stress and behavioral adaptation under extreme weather events. Because domestic tasks, such as laundry, dishwashing, and domestic water \& space heating, represent critical shiftable loads in demand-response settings, modeling them through LLM agents with diverse socioeconomic constraints provides a powerful lens to evaluate the equity and effectiveness of direct intervention or dynamic electricity pricing policies. Ultimately, by capturing the profound heterogeneity of human behavior, this survey-conditioned simulation pipeline sets the stage for designing fairer, more resilient, and truly human-centric smart grids in future urban energy systems.
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.85\linewidth]{interface.png}
+  \caption{Prototype of the integrated socio-technical simulation interface. The upper panel visualizes the distribution of the simulated agents, flanked by detailed individual profiles and sequential activity logs for a selected agent. The lower panel translates the agent's behavioral trajectory into dynamic energy consumption profiles, distinguishing between occupant-driven appliance loads (blue) and weather-driven HVAC power demands (red).}
+  \label{fig:interface}
+\end{figure}
+
+\begin{acks}
+This study was funded by the ETH-Domain Joint Initiative program through the UrbanTwin project. This study was also supported as a part of NCCR Automation, a National Center of Competence in Research, funded by the Swiss National Science Foundation (grant number 51NF40\_225155).
+\end{acks}
+%%
+%% The next two lines define the bibliography style to be used, and
+%% the bibliography file.
+
+\bibliographystyle{ACM-Reference-Format}
+\bibliography{references}
+
+
+%%
+%% If your work has an appendix, this is the place to put it.
+% \appendix
+
+% \section{Research Methods}
+
+% \subsection{Part One}
+
+% Lorem ipsum dolor sit amet, consectetur adipiscing elit. Morbi
+% malesuada, quam in pulvinar varius, metus nunc fermentum urna, id
+% sollicitudin purus odio sit amet enim. Aliquam ullamcorper eu ipsum
+% vel mollis. Curabitur quis dictum nisl. Phasellus vel semper risus, et
+% lacinia dolor. Integer ultricies commodo sem nec semper.
+
+% \subsection{Part Two}
+
+% Etiam commodo feugiat nisl pulvinar pellentesque. Etiam auctor sodales
+% ligula, non varius nibh pulvinar semper. Suspendisse nec lectus non
+% ipsum convallis congue hendrerit vitae sapien. Donec at laoreet
+% eros. Vivamus non purus placerat, scelerisque diam eu, cursus
+% ante. Etiam aliquam tortor auctor efficitur mattis.
+
+% \section{Online Resources}
+
+% Nam id fermentum dui. Suspendisse sagittis tortor a nulla mollis, in
+% pulvinar ex pretium. Sed interdum orci quis metus euismod, et sagittis
+% enim maximus. Vestibulum gravida massa ut felis suscipit
+% congue. Quisque mattis elit a risus ultrices commodo venenatis eget
+% dui. Etiam sagittis eleifend elementum.
+
+% Nam interdum magna at lectus dignissim, ac dignissim lorem
+% rhoncus. Maecenas eu arcu ac neque placerat aliquam. Nunc pulvinar
+% massa et mattis lacinia.
+
+\end{document}
+\endinput
+%%
+%% End of file `sample-sigconf-authordraft.tex'.

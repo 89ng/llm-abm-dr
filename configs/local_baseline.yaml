@@ -1,0 +1,43 @@
+# Local-data configuration — exercises data paths, agent selection and
+# pinned-source checks in preflight. Raw data stays in data/local (gitignored).
+
+data_root: "@root/data/local"
+
+inputs:
+  survey_csv: "@root/data/local/raw/households/data_survey_for_llm.csv"
+  household_csv: "@root/data/local/raw/households/hvac_flexibility_household_dataset.csv"
+  trace_15min: "@root/data/local/raw/households/hvac_flexibility_15min_dataset.csv"
+  trace_rand48: "@root/data/local/raw/traces/rand48.csv"
+  trace_result48h: "@root/data/local/raw/traces/result48h.csv"
+  weather_epw: "@root/data/local/raw/weather/CHE_VD_Lausanne.Intl.AP.067100_TMYx.epw"
+  map_pb: "@root/data/local/raw/maps/map_with_poi_fixed2.pb"
+
+agents:
+  # Historical semantics: count=N takes the first N records of the source
+  # file. This is NOT a stratified resample (see M0 task, number=500).
+  source: "@root/data/local/raw/personas/agentsV3.json"
+  count: 500
+
+scenario:
+  schema_version: "0.1"
+  run_id: local-baseline-preflight
+  mode: offline
+  calendar_timezone: Europe/Zurich
+  horizon_s: 3600
+  decision_check_s: 300
+  physics_substep_s: 60
+  thermal_model: rc_1r1c
+  equipment_mode: ideal_room_tracking
+  behavior_source: archived_trace
+  resident_policy: scripted_feedback
+  seed_spec: {replicate_id: r000, base_seed: 1, channels: [traits]}
+  households:
+    - household_id: h001
+      C_J_K: 10000000.0
+      UA_W_K: 100.0
+      initial_temperature_C: 20.0
+      parameter_source: preflight_only_placeholder
+  persons: []
+  weather: {source: epw}
+
+outputs_dir: "@root/outputs"

@@ -1,0 +1,10 @@
+# 决策记录
+
+| # | 日期 | 决策 | 理由 / 影响 |
+|---|---|---|---|
+| D01 | 2026-10-11 | 外部源码用“只读 checkout + docs/SOURCES.md 清单”固定，不用 git submodule | 交接允许“同等可核验 source manifest”；submodule 需远程 fork 托管权，当前无受控远程。checkout 由 preflight 校验 HEAD SHA。 |
+| D02 | 2026-10-11 | 契约实现用 pydantic v2，extra=forbid，schema_version 强校验 == "0.1" | 契约需要严格校验与 JSONL serde；未知字段拒绝比静默吸收更安全。跨版本兼容留待版本演进时处理。 |
+| D03 | 2026-10-11 | M0 mock 闭环只实现 analytic 1R1C + ideal_room_tracking 占位物理，并在 manifest/trace 明确标记 placeholder | 满足 M0“小型 mock 仿真正常退出”验收，不与 M2 的真实后端混淆；M5 集成时替换。 |
+| D04 | 2026-10-11 | 单一共享 .venv 承载 urban_energy + AS1 两包；依赖升级集中由协调者处理 | M1 需要 AS1 与 urban_energy 同环境联调；pydantic 由 2.9.2 升至 >=2.10.4 以满足 agentsociety 依赖，contracts 兼容 pydantic 2.x 全系列。 |
+| D05 | 2026-10-11 | `run --mode offline` 暂路由到 mock_loop；replay/resume/benchmark 保留参数但返回未实现 | 参数名按 M5 目标 CLI 先冻结，避免后续接口漂移。 |
+| D06 | 2026-10-11 | 阶段一各实现工作流共享同一工作树 + 独立分支，按目录所有权隔离，Git 操作由协调者统一执行 | 平台为共享工作树；目录所有权（M1 behavior/llm+telemetry、M2 thermal+controls+comfort+parameters/thermal、M3 adapters+replay、M4 survey_feedback+parameters/behavior、M5 simulation）互不重叠，冲突窗口小。 |

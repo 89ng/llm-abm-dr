@@ -1,0 +1,122 @@
+"""Shared contract v0.1: types, validation and serde.
+
+All cross-component messages carry schema_version / run_id / tick_id /
+elapsed_s. See docs/handoff/03_SHARED_CONTRACT.md.
+"""
+from .base import CONTRACT_VERSION, J_PER_KWH, J_PER_WH, ContractModel, Envelope
+from .behavior_frame import BehaviorFrame, HouseholdBehavior
+from .decisions import (
+    ActionOutcome,
+    AppliedAction,
+    BuildingControl,
+    Decision,
+    DecisionBatch,
+    DecisionSchedule,
+    HouseholdControl,
+    ValidatedAction,
+    ValidatedControls,
+)
+from .enums import (
+    ActionType,
+    CarrierKind,
+    DecisionStatus,
+    EquipmentMode,
+    ObservationMode,
+    OccupancySemantics,
+    OutcomeStatus,
+    PolicyKind,
+    SourceKind,
+    ThermalModel,
+    TransportMessageType,
+)
+from .feedback import FeedbackBatch, FeedbackPerson
+from .observation import (
+    AppliedControl,
+    ComfortReference,
+    ComfortState,
+    DRSpec,
+    ObservationBatch,
+    PersonObservation,
+    SimEvent,
+)
+from .scenario import (
+    ScenarioConfig,
+    ScenarioHousehold,
+    ScenarioPerson,
+    ScenarioWeather,
+    SeedSpec,
+)
+from .serde import (
+    TransportLine,
+    dumps_jsonl,
+    parse_model,
+    parse_transport_line,
+    read_jsonl,
+    to_dict,
+    to_json,
+)
+from .step_result import (
+    BuildingNextState,
+    CarrierEnergy,
+    HouseholdNextState,
+    HouseholdStepResult,
+    NextState,
+    StepResult,
+)
+
+__all__ = [
+    "CONTRACT_VERSION",
+    "J_PER_KWH",
+    "J_PER_WH",
+    "ContractModel",
+    "Envelope",
+    "ActionType",
+    "CarrierKind",
+    "DecisionStatus",
+    "EquipmentMode",
+    "ObservationMode",
+    "OccupancySemantics",
+    "OutcomeStatus",
+    "PolicyKind",
+    "SourceKind",
+    "ThermalModel",
+    "TransportMessageType",
+    "BehaviorFrame",
+    "HouseholdBehavior",
+    "ObservationBatch",
+    "PersonObservation",
+    "SimEvent",
+    "ComfortReference",
+    "ComfortState",
+    "AppliedControl",
+    "DRSpec",
+    "Decision",
+    "DecisionBatch",
+    "DecisionSchedule",
+    "ValidatedAction",
+    "AppliedAction",
+    "ActionOutcome",
+    "ValidatedControls",
+    "HouseholdControl",
+    "BuildingControl",
+    "BuildingNextState",
+    "CarrierEnergy",
+    "HouseholdStepResult",
+    "HouseholdNextState",
+    "NextState",
+    "StepResult",
+    "FeedbackBatch",
+    "FeedbackPerson",
+    "ScenarioConfig",
+    "ScenarioHousehold",
+    "ScenarioPerson",
+    "ScenarioWeather",
+    "SeedSpec",
+    "TransportLine",
+    "dumps_jsonl",
+    "parse_model",
+    "parse_transport_line",
+    "read_jsonl",
+    "to_dict",
+    "to_json",
+]

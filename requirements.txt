@@ -1,0 +1,7 @@
+# Urban-energy runtime dependencies (see requirements-lock.txt for the full
+# resolved set including the AS1 fork editable installs).
+pydantic>=2.10.4,<3
+PyYAML==6.0.2
+numpy>=1.26,<2
+# dev
+pytest==8.3.3

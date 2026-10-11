@@ -1,0 +1,63 @@
+{
+  "schema_version": "0.1",
+  "run_id": "synthetic-cold-room",
+  "tick_id": 1,
+  "elapsed_s": 300,
+  "snapshot_id": "synthetic-cold-room:1",
+  "action_outcomes": [
+    {
+      "request_id": "decision-p001-0001",
+      "status": "accepted",
+      "reason_code": "authorized_local_target",
+      "requested_action": {
+        "request_id": "decision-p001-0001",
+        "person_id": "p001",
+        "household_id": "h001",
+        "action_type": "request_local_setpoint",
+        "requested_value": 20.5,
+        "unit": "degC",
+        "effective_from_s": 0,
+        "valid_until_s": 1800,
+        "reason_code": "cold_discomfort",
+        "policy_kind": "scripted_feedback",
+        "decision_status": "ready"
+      },
+      "validated_action": {
+        "action_type": "request_local_setpoint",
+        "value": 20.5,
+        "unit": "degC"
+      },
+      "applied_action": {
+        "household_id": "h001",
+        "room_target_C": 20.5,
+        "effective_from_s": 0,
+        "valid_until_s": 1800
+      },
+      "resolver_version": "0.1",
+      "permission_rule": "synthetic_local_owner"
+    }
+  ],
+  "persons": [
+    {
+      "person_id": "p001",
+      "household_id": "h001",
+      "indoor_temperature_C": 18.458711888133887,
+      "comfort_reference": {
+        "low_C": 19.0,
+        "high_C": 22.0,
+        "source": "synthetic_fixture"
+      },
+      "comfort_state": {
+        "cold_excess_K": 0.5412881118661126,
+        "hot_excess_K": 0.0,
+        "continuous_discomfort_s": 300,
+        "occupied_degree_hours": 0.047552448163602115
+      },
+      "current_applied_control": {
+        "room_target_C": 20.5
+      },
+      "dr_event": null
+    }
+  ],
+  "events": []
+}

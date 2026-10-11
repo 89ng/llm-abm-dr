@@ -1,0 +1,59 @@
+{
+  "schema_version": "0.1",
+  "run_id": "synthetic-cold-room",
+  "tick_id": 0,
+  "elapsed_s": 0,
+  "snapshot_id": "synthetic-cold-room:0",
+  "calendar_time": "2025-01-31T08:00:00+01:00",
+  "events": [
+    {
+      "event_id": "cold-event-001",
+      "event_type": "comfort_below_band",
+      "effective_sim_s": 0,
+      "person_id": "p001"
+    }
+  ],
+  "persons": [
+    {
+      "person_id": "p001",
+      "household_id": "h001",
+      "building_id": "b001",
+      "current_activity": "at_home_leisure",
+      "presence": true,
+      "observation_mode": "exact_temperature",
+      "indoor_temperature_C": 18.4,
+      "comfort_reference": {
+        "low_C": 19.0,
+        "high_C": 22.0,
+        "source": "synthetic_fixture"
+      },
+      "comfort_state": {
+        "cold_excess_K": 0.6,
+        "hot_excess_K": 0.0,
+        "continuous_discomfort_s": 0,
+        "occupied_degree_hours": 0.0
+      },
+      "requested_setpoint_C": 20.0,
+      "current_applied_control": {
+        "room_target_C": 20.0
+      },
+      "control_capabilities": [
+        "hold",
+        "request_local_setpoint",
+        "accept_dr",
+        "decline_dr",
+        "withdraw_dr"
+      ],
+      "control_permissions": [
+        "request_local_setpoint",
+        "accept_dr",
+        "decline_dr",
+        "withdraw_dr"
+      ],
+      "dr_event": null,
+      "previous_action_outcome": null
+    }
+  ],
+  "previous_snapshot_id": null,
+  "observation_delta_s": 0
+}

@@ -1,0 +1,26 @@
+{
+  "schema_version": "0.1",
+  "run_id": "synthetic-cold-room",
+  "tick_id": 0,
+  "elapsed_s": 0,
+  "dt_s": 300,
+  "source_kind": "synthetic_fixture",
+  "source_run_id": "fictional-input-001",
+  "households": [
+    {
+      "household_id": "h001",
+      "building_id": "b001",
+      "occupants_present": 1,
+      "occupants_sleeping": 0,
+      "occupancy_semantics": "count",
+      "non_hvac_electric_power_W": 200.0,
+      "authoritative_power": "aggregate",
+      "activity_code": "at_home_leisure",
+      "person_activity": {
+        "p001": "at_home_leisure"
+      },
+      "quality_flags": [],
+      "mapping_provenance": "fictional household; no source survey row"
+    }
+  ]
+}

@@ -1,0 +1,88 @@
+{
+  "schema_version": "0.1",
+  "run_id": "synthetic-cold-room",
+  "tick_id": 0,
+  "elapsed_s": 0,
+  "dt_s": 300,
+  "interval_end_s": 300,
+  "households": [
+    {
+      "household_id": "h001",
+      "temperature_start_C": 18.4,
+      "temperature_end_C": 18.458711888133887,
+      "heating_delivered_W_avg": 3500,
+      "cooling_removed_W_avg": 0.0,
+      "internal_and_solar_gain_W_avg": 300,
+      "envelope_heat_W_avg": -1842.9370622036772,
+      "thermal_delivered_kWh": 0.2916666666666667,
+      "hvac_final_energy_kWh": {
+        "electricity": 0.08333333333333333,
+        "gas": 0.0,
+        "oil": 0.0,
+        "district": 0.0,
+        "biomass": 0.0,
+        "other": 0.0,
+        "unknown": 0.0
+      },
+      "non_hvac_electricity_kWh": 0.016666666666666666,
+      "storage_change_J": 587118.8813388883,
+      "energy_balance_residual_J": -8.498318493366241e-09,
+      "capacity_limited": true,
+      "unmet_target_K_end": 2.0412881118661126,
+      "quality_flags": []
+    }
+  ],
+  "action_outcomes": [
+    {
+      "request_id": "decision-p001-0001",
+      "status": "accepted",
+      "reason_code": "authorized_local_target",
+      "requested_action": {
+        "request_id": "decision-p001-0001",
+        "person_id": "p001",
+        "household_id": "h001",
+        "action_type": "request_local_setpoint",
+        "requested_value": 20.5,
+        "unit": "degC",
+        "effective_from_s": 0,
+        "valid_until_s": 1800,
+        "reason_code": "cold_discomfort",
+        "policy_kind": "scripted_feedback",
+        "decision_status": "ready"
+      },
+      "validated_action": {
+        "action_type": "request_local_setpoint",
+        "value": 20.5,
+        "unit": "degC"
+      },
+      "applied_action": {
+        "household_id": "h001",
+        "room_target_C": 20.5,
+        "effective_from_s": 0,
+        "valid_until_s": 1800
+      },
+      "resolver_version": "0.1",
+      "permission_rule": "synthetic_local_owner"
+    }
+  ],
+  "fixture_calculation": "Analytic 1R1C with constant capped heat 3500 W, gains300 W, outdoor0 C; no empirical claim.",
+  "next_state": {
+    "schema_version": "0.1",
+    "elapsed_s": 300,
+    "households": {
+      "h001": {
+        "T_air_C": 18.458711888133887,
+        "T_mass_C": null,
+        "equipment_mode": "ideal_room_tracking",
+        "terminal_latch": null,
+        "room_target_C": 20.5
+      }
+    },
+    "buildings": {
+      "b001": {
+        "heating_capacity_W": 3500.0
+      }
+    },
+    "cumulative_thermal_delivered_kWh": 0.2916666666666667
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "schema_version": "0.1",
+  "run_id": "synthetic-cold-room",
+  "tick_id": 0,
+  "elapsed_s": 0,
+  "snapshot_id": "synthetic-cold-room:0",
+  "decisions": [
+    {
+      "request_id": "decision-p001-0001",
+      "person_id": "p001",
+      "household_id": "h001",
+      "action_type": "request_local_setpoint",
+      "requested_value": 20.5,
+      "unit": "degC",
+      "effective_from_s": 0,
+      "valid_until_s": 1800,
+      "reason_code": "cold_discomfort",
+      "policy_kind": "scripted_feedback",
+      "decision_status": "ready"
+    }
+  ]
+}

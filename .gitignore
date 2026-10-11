@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local data — never committed (raw survey, personas, private crosswalk)
+data/local/
+data/derived/
+
+# Run outputs
+outputs/
+
+# Vendor / pinned external checkouts keep their own .git
+# (nested repos are excluded so their history is not absorbed)
+vendor/agentsociety_v1/
+references/agentsociety2/
+
+# OS / editor
+Zone.Identifier
+*:Zone.Identifier
+.DS_Store
+*.swp
