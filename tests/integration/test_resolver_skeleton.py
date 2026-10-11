@@ -1,0 +1,99 @@
+"""Resolver skeleton: determinism, dedup, permissions, arrival-order freedom."""
+from __future__ import annotations
+
+import itertools
+
+from urban_energy.contracts import (
+    ActionType,
+    CONTRACT_VERSION,
+    ComfortReference,
+    ComfortState,
+    Decision,
+    DecisionBatch,
+    DecisionStatus,
+    ObservationBatch,
+    OutcomeStatus,
+    PersonObservation,
+    PolicyKind,
+)
+from urban_energy.simulation.action_resolver import ActionResolverSkeleton
+
+
+def _obs() -> ObservationBatch:
+    perms = [ActionType.HOLD, ActionType.REQUEST_LOCAL_SETPOINT,
+             ActionType.ACCEPT_DR, ActionType.DECLINE_DR, ActionType.WITHDRAW_DR]
+    return ObservationBatch(
+        schema_version=CONTRACT_VERSION, run_id="t", tick_id=0, elapsed_s=0,
+        snapshot_id="t:0", observation_delta_s=0,
+        persons=[
+            PersonObservation(
+                person_id=pid, household_id="h1", presence=True,
+                indoor_temperature_C=19.0,
+                comfort_reference=ComfortReference(low_C=19.0, high_C=22.0),
+                comfort_state=ComfortState(),
+                control_capabilities=perms, control_permissions=perms,
+            )
+            for pid in ("p1", "p2")
+        ],
+    )
+
+
+def _dec(pid: str, rid: str, value: float) -> Decision:
+    return Decision(
+        request_id=rid, person_id=pid, household_id="h1",
+        action_type=ActionType.REQUEST_LOCAL_SETPOINT,
+        requested_value=value, unit="degC", effective_from_s=0,
+        policy_kind=PolicyKind.SCRIPTED_FEEDBACK,
+        decision_status=DecisionStatus.READY)
+
+
+def _batch(decisions: list[Decision]) -> DecisionBatch:
+    return DecisionBatch(
+        schema_version=CONTRACT_VERSION, run_id="t", tick_id=0, elapsed_s=0,
+        snapshot_id="t:0", decisions=decisions)
+
+
+def test_arrival_order_does_not_change_winner() -> None:
+    obs = _obs()
+    base = [_dec("p1", "r1", 21.0), _dec("p2", "r2", 22.0)]
+    results = set()
+    for perm in itertools.permutations(base):
+        resolver = ActionResolverSkeleton()
+        controls, outcomes = resolver.resolve(_batch(list(perm)), obs, None, None)
+        winner = controls.household_controls[0].room_target_C
+        results.add(winner)
+    assert len(results) == 1  # deterministic winner regardless of arrival
+
+
+def test_duplicate_request_id_is_idempotent() -> None:
+    resolver = ActionResolverSkeleton()
+    obs = _obs()
+    resolver.resolve(_batch([_dec("p1", "r1", 21.0)]), obs, None, None)
+    _, outcomes = resolver.resolve(_batch([_dec("p1", "r1", 21.0)]), obs, None, None)
+    assert outcomes[0].status == OutcomeStatus.DUPLICATE
+
+
+def test_stale_decision_rejected() -> None:
+    resolver = ActionResolverSkeleton()
+    obs = _obs().model_copy(update={"elapsed_s": 300})
+    _, outcomes = resolver.resolve(_batch([_dec("p1", "r9", 21.0)]), obs, None, None)
+    assert outcomes[0].status == OutcomeStatus.REJECTED
+    assert outcomes[0].reason_code == "stale_tick"
+
+
+def test_no_permission_rejected_and_fed_back() -> None:
+    obs = _obs()
+    obs.persons[0].control_permissions = [ActionType.HOLD]
+    resolver = ActionResolverSkeleton()
+    _, outcomes = resolver.resolve(_batch([_dec("p1", "r1", 21.0)]), obs, None, None)
+    assert outcomes[0].status == OutcomeStatus.REJECTED
+    assert outcomes[0].reason_code == "no_permission"
+    assert outcomes[0].requested_action.person_id == "p1"  # echoed back to policy
+
+
+def test_setpoint_clipped_to_bounds() -> None:
+    resolver = ActionResolverSkeleton()
+    _, outcomes = resolver.resolve(_batch([_dec("p1", "r1", 60.0)]), _obs(), None, None)
+    assert outcomes[0].status == OutcomeStatus.CLIPPED
+    assert outcomes[0].validated_action.value == 30.0
+    assert outcomes[0].validated_action.clipped_from == 60.0
