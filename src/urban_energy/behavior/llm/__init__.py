@@ -1,4 +1,4 @@
-"""LLM resident chain: reliable OpenAI-compatible async API client."""
+"""LLM resident chain: reliable API client + contract-native comfort policy."""
 from .client import (
     ConcurrencyLimiter,
     LLMClient,
@@ -9,6 +9,11 @@ from .client import (
     RetryPolicy,
     classify_error,
     quota_group_key,
+)
+from .policy import (
+    ComfortPolicyConfig,
+    LLMResidentPolicy,
+    PromptRenderError,
 )
 
 __all__ = [
@@ -21,4 +26,7 @@ __all__ = [
     "RetryPolicy",
     "classify_error",
     "quota_group_key",
+    "ComfortPolicyConfig",
+    "LLMResidentPolicy",
+    "PromptRenderError",
 ]
