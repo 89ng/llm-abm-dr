@@ -20,6 +20,7 @@ from .persona import (
 from .policy import (
     ComfortPolicyConfig,
     LLMResidentPolicy,
+    PersonaConsistencyError,
     PromptRenderError,
 )
 
@@ -40,5 +41,6 @@ __all__ = [
     "revise_biography",
     "ComfortPolicyConfig",
     "LLMResidentPolicy",
+    "PersonaConsistencyError",
     "PromptRenderError",
 ]

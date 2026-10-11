@@ -129,6 +129,52 @@ class PromptRenderError(RuntimeError):
     """A required observation field is missing; never render a guess."""
 
 
+class PersonaConsistencyError(PromptRenderError):
+    """Persona configuration does not cover the simulated population.
+
+    Raised at ``reset()`` (fail fast, before any LLM call) when the
+    profile person-id set cannot be matched against the configured
+    persona source, or when the persona ``id_namespace`` disagrees with
+    the profiles' namespace. Subclasses PromptRenderError so existing
+    "fail loudly" handlers keep working.
+    """
+
+
+def _extract_profile_ids(profiles: Any) -> set[str] | None:
+    """Best-effort person-id extraction from a ``reset()`` profiles payload.
+
+    Supports ScenarioConfig-like objects (``profiles.persons``), dicts
+    with a ``"persons"`` list, plain ``person_id -> profile`` mappings,
+    and iterables of objects/dicts carrying ``person_id``. Returns
+    ``None`` when no recognizable id source exists.
+    """
+    if profiles is None:
+        return None
+    persons = getattr(profiles, "persons", None)
+    if persons is None:
+        if isinstance(profiles, dict):
+            if "persons" in profiles:
+                persons = profiles["persons"]
+            elif profiles and all(
+                isinstance(v, dict) for v in profiles.values()
+            ):
+                return {str(k) for k in profiles}
+            else:
+                return None
+        elif isinstance(profiles, (list, tuple, set, frozenset)):
+            persons = profiles
+        else:
+            return None
+    ids: set[str] = set()
+    for item in persons:
+        pid = getattr(item, "person_id", None)
+        if pid is None and isinstance(item, dict):
+            pid = item.get("person_id")
+        if pid is not None:
+            ids.add(str(pid))
+    return ids
+
+
 @dataclass
 class ComfortPolicyConfig:
     """Versioned behavior parameters for the LLM comfort policy."""
@@ -144,8 +190,11 @@ class ComfortPolicyConfig:
     temperature: float = 0.7
     max_tokens: int | None = 256
     deadline_s: float | None = None
-    # D10: persona wiring. None disables the channel; PersonaConfig(path=
-    # or texts=, variant="original"|"revised", on_missing="skip"|"error").
+    # D10/D15: persona wiring. None disables the channel; otherwise
+    # PersonaConfig(path= or texts=, variant="original" (verbatim; the
+    # "revised" slot is a no-rewrite placeholder pending a dedicated
+    # revision spec), on_missing="error" (strict default; "skip" is only
+    # for named no-persona ablations), id_namespace for population check).
     persona: PersonaConfig | None = None
     # D13: request_terminal_opening / request_wcc_offset only enter the
     # permitted list for device-mode experiments that enable this flag.
@@ -442,6 +491,53 @@ class LLMResidentPolicy:
     # ---- protocol -------------------------------------------------------
     def reset(self, profiles: Any, seed_spec: Any) -> None:
         self._persons = {}
+        self._check_persona_consistency(profiles)
+
+    def _check_persona_consistency(self, profiles: Any) -> None:
+        """Verify persona coverage against the simulated population (D15).
+
+        Runs at ``reset()`` — chosen over first-use because a misconfigured
+        persona source is a wiring bug that must surface before any
+        decision/LLM call, not mid-run. Checks:
+
+        1. population namespace: if both ``profiles.id_namespace`` (or
+           dict key) and ``persona.id_namespace`` are set they must match —
+           the persona file and the profiles must describe the same
+           population.
+        2. id coverage: every profile person_id must resolve to a
+           biography in the persona library when ``on_missing="error"``
+           (the strict default). Extra persona entries are tolerated —
+           the source file is the full population of which a run may
+           simulate a subset.
+        """
+        pcfg = self.config.persona
+        if pcfg is None:
+            return
+        profile_ns = getattr(profiles, "id_namespace", None)
+        if profile_ns is None and isinstance(profiles, dict):
+            profile_ns = profiles.get("id_namespace")
+        if (
+            pcfg.id_namespace
+            and profile_ns
+            and str(pcfg.id_namespace) != str(profile_ns)
+        ):
+            raise PersonaConsistencyError(
+                f"persona id_namespace {pcfg.id_namespace!r} does not match "
+                f"profiles id_namespace {profile_ns!r} — persona source and "
+                "simulated profiles must describe the same population"
+            )
+        ids = _extract_profile_ids(profiles)
+        if ids is None:
+            raise PersonaConsistencyError(
+                "persona is configured but the profiles payload carries no "
+                "recognizable person ids; cannot verify persona coverage"
+            )
+        missing = sorted(ids - set(self._personas.texts))
+        if missing and pcfg.on_missing == "error":
+            raise PersonaConsistencyError(
+                f"persona id mismatch: profiles reference {missing} with no "
+                "biography in the persona source (on_missing='error')"
+            )
 
     def _state(self, person_id: str) -> _PersonState:
         return self._persons.setdefault(person_id, _PersonState())

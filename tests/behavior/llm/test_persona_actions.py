@@ -141,12 +141,13 @@ class TestReviseBiography:
         assert out.startswith(BIO_NO_HEATING)
         assert "The resident is generally comfortable" in out
 
-    def test_revised_requires_band(self):
-        import pytest as _pt
-
+    def test_revised_is_verbatim_placeholder(self):
+        """D15: the revised variant is a no-rewrite placeholder — it must
+        render the original biography, never the uniform comfort sentence."""
         lib = load_personas(PersonaConfig(texts={"p1": BIO}))
-        with _pt.raises(ValueError):
-            render_persona_block(lib, "p1", variant="revised")
+        out = render_persona_block(lib, "p1", variant="revised")
+        assert out == BIO
+        assert "generally comfortable when the home stays" not in out
 
     def test_unknown_person_returns_none(self):
         lib = load_personas(PersonaConfig(texts={"p1": BIO}))
@@ -171,7 +172,9 @@ async def test_persona_original_verbatim_in_prompt():
 
 
 @pytest.mark.anyio
-async def test_persona_revised_expresses_band_not_raw_fields():
+async def test_persona_revised_is_placeholder_verbatim():
+    """D15-3: revised variant renders the ORIGINAL biography verbatim —
+    the uniform comfort-band rewrite is suspended this round."""
     policy, ep, client = make_policy(
         hold_handler,
         cfg=ComfortPolicyConfig(
@@ -181,9 +184,11 @@ async def test_persona_revised_expresses_band_not_raw_fields():
     try:
         await policy.decide(discomfort_obs(make_person()))
         prompt, _ = sent_prompt(ep)
-        assert "generally comfortable when the home stays between 19.0 °C and 25.0 °C" in prompt
-        assert "3-4 degC" not in prompt  # original heating line rewritten
-        assert "she cooks at home most days" in prompt
+        assert BIO in prompt  # original wording retained
+        assert "3-4 degC" in prompt  # original heating line NOT flattened
+        assert (
+            "generally comfortable when the home stays" not in prompt
+        )
     finally:
         await client.aclose()
 
@@ -222,6 +227,94 @@ async def test_persona_missing_error_raises():
         assert not ep.requests
     finally:
         await client.aclose()
+
+
+@pytest.mark.anyio
+async def test_persona_missing_default_is_error():
+    """D15-2: formal persona mode defaults to strict — omitting
+    on_missing must NOT silently skip."""
+    policy, ep, client = make_policy(
+        hold_handler,
+        cfg=ComfortPolicyConfig(
+            persona=PersonaConfig(texts={"other": BIO}, variant="original")
+        ),
+    )
+    try:
+        with pytest.raises(PromptRenderError):
+            await policy.decide(discomfort_obs(make_person()))
+        assert not ep.requests
+    finally:
+        await client.aclose()
+
+
+# ------------------------------------------------------- D15-2 reset checks
+class TestPersonaConsistencyAtReset:
+    def _policy(self, texts=None, **kw):
+        cfg = ComfortPolicyConfig(
+            persona=PersonaConfig(texts=texts or {"p1": BIO}, **kw)
+        )
+        return LLMResidentPolicy(
+            client=None,  # reset() never calls the LLM
+            config=cfg,
+            run_id=RUN,
+        )
+
+    def test_matching_ids_pass(self):
+        policy = self._policy({"p1": BIO, "p2": BIO_NO_HEATING})
+        policy.reset(
+            {"persons": [{"person_id": "p1"}, {"person_id": "p2"}]}, None
+        )
+
+    def test_missing_id_fails_at_reset(self):
+        policy = self._policy({"p1": BIO})
+        with pytest.raises(PromptRenderError, match="persona id mismatch"):
+            policy.reset(
+                {"persons": [{"person_id": "p1"}, {"person_id": "p9"}]},
+                None,
+            )
+
+    def test_extra_persona_ids_tolerated(self):
+        """The persona file is the full population; a run may simulate a
+        subset."""
+        policy = self._policy({"p1": BIO, "p2": BIO})
+        policy.reset({"persons": [{"person_id": "p1"}]}, None)
+
+    def test_unrecognizable_profiles_fail(self):
+        policy = self._policy()
+        with pytest.raises(PromptRenderError):
+            policy.reset({"no_persons_key": True}, None)
+
+    def test_namespace_mismatch_fails(self):
+        policy = self._policy(id_namespace="agentsV3")
+        with pytest.raises(PromptRenderError, match="id_namespace"):
+            policy.reset(
+                {
+                    "id_namespace": "other-survey",
+                    "persons": [{"person_id": "p1"}],
+                },
+                None,
+            )
+
+    def test_namespace_match_passes(self):
+        policy = self._policy(id_namespace="agentsV3")
+        policy.reset(
+            {
+                "id_namespace": "agentsV3",
+                "persons": [{"person_id": "p1"}],
+            },
+            None,
+        )
+
+    def test_skip_ablation_tolerates_missing(self):
+        """on_missing='skip' is only for named no-persona ablations."""
+        policy = self._policy({"p1": BIO}, on_missing="skip")
+        policy.reset(
+            {"persons": [{"person_id": "p1"}, {"person_id": "p9"}]}, None
+        )
+
+    def test_no_persona_config_no_check(self):
+        policy = LLMResidentPolicy(client=None, config=None, run_id=RUN)
+        policy.reset(None, None)
 
 
 # ------------------------------------------------------------------ D13

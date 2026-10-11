@@ -9,23 +9,27 @@ sentence (e.g. "…open to adjusting the heating by significant
 degrees…"), which is the designated revision point for the ``revised``
 variant.
 
-Variants
---------
-- ``original``: the biography is injected verbatim — same length,
-  paragraph form and narrative voice as the source file.
-- ``revised``: the *existing* heating-related sentence(s) are replaced
-  by one generated sentence expressing the resident's comfort band in
-  narrative form (values come from the programmatically computed
-  ``ComfortReference`` — no raw questionnaire fields or algorithm
-  parameters are dumped into the prompt). If the biography contains no
-  heating sentence, the sentence is appended to the last paragraph.
+Variants (D15 supersedes the earlier D10 revision semantics)
+------------------------------------------------------------
+- ``original`` (default and the only live path this round): the
+  biography is injected verbatim — same length, paragraph form and
+  narrative voice as the source file. The biography is the resident's
+  identity core; comfort/DR decisions reuse the same persona and state
+  as the AgentSociety activity planning.
+- ``revised``: **placeholder, no rewrite**. Per D15 the previous
+  uniform comfort-band sentence replacement is suspended — the
+  original text already encodes adjustment habits, savings willingness
+  and magnitude preferences that must not be flattened. ``revised``
+  currently renders verbatim (reserved ablation slot pending a
+  dedicated revision spec); :func:`revise_biography` stays available
+  for that future spec but is not invoked by the policy.
 
 Missing-persona behaviour is explicit via ``on_missing``:
 
-- ``skip`` (default): the persona block is omitted from the prompt and
-  the decision proceeds — the biography is context enrichment, not
-  required for a contract-valid action.
-- ``error``: :class:`PromptRenderError` is raised by the caller path.
+- ``error`` (default — the formal persona mode is strict): a missing
+  biography or a person-id match failure raises.
+- ``skip``: only for explicitly named no-persona ablation experiments;
+  the persona block is omitted from the prompt.
 """
 from __future__ import annotations
 
@@ -64,7 +68,13 @@ class PersonaConfig:
     text_field: str = "background_story"
     name_field: str = "name"
     variant: PersonaVariant = "original"
-    on_missing: OnMissing = "skip"
+    on_missing: OnMissing = "error"
+    # Optional population identifier (e.g. the survey/id namespace the
+    # persona file was built for, or the agent-source path). When both
+    # the profiles handed to policy.reset() and this are set, a mismatch
+    # fails loudly — the persona file must describe the same population
+    # as the simulated residents.
+    id_namespace: str | None = None
 
 
 @dataclass
@@ -177,19 +187,16 @@ def render_persona_block(
     """Resolve the persona block text for one person.
 
     Returns ``None`` when the person has no biography (the caller decides
-    skip vs error via ``PersonaConfig.on_missing``). ``variant="revised"``
-    requires ``low_C``/``high_C`` — the caller passes the programmatically
-    computed comfort reference.
+    skip vs error via ``PersonaConfig.on_missing``).
+
+    ``variant="revised"`` is a reserved placeholder (D15): it renders the
+    biography verbatim — the suspended auto-rewrite is NOT applied. The
+    ``low_C``/``high_C`` arguments are accepted for forward compatibility
+    with the future dedicated revision.
     """
     text = lib.get(person_id)
     if text is None:
         return None
     if variant == "revised":
-        if low_C is None or high_C is None:
-            raise ValueError(
-                "revised persona variant requires comfort band bounds"
-            )
-        text = revise_biography(
-            text, name=lib.name_of(person_id), low_C=low_C, high_C=high_C
-        )
+        return text  # D15: verbatim placeholder, no uniform rewrite
     return text
