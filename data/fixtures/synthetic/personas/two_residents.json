@@ -1,0 +1,24 @@
+[
+  {
+    "id": 1,
+    "name": "Fixture-Ada",
+    "gender": "Female",
+    "age": 40,
+    "education": "University",
+    "occupation": "Architect",
+    "income": 6200,
+    "background_story": "Fixture-Ada is a 40-year-old architect living in a two-room flat in a fictional Swiss town. She works full-time and keeps a regular schedule, leaving early in the morning and returning around six in the evening.\n\nShe grew up in a well-insulated modern apartment and pays close attention to her energy bills. She likes a tidy, quiet home and reads in the living room after dinner.\n\nIn terms of habits, she is somewhat open to adjusting the heating by significant degrees when she feels cold, but prefers to put on a sweater before touching the thermostat. She usually keeps the flat around 20 degrees in winter.",
+    "appliances": ["heat_pump", "dishwasher"]
+  },
+  {
+    "id": 2,
+    "name": "Fixture-Bruno",
+    "gender": "Male",
+    "age": 61,
+    "education": "Apprenticeship",
+    "occupation": "Retired carpenter",
+    "income": 3400,
+    "background_story": "Fixture-Bruno is a 61-year-old retired carpenter living alone in an old farmhouse near a fictional lakeside village. He rises before dawn, works in his small wood workshop, and goes to bed early.\n\nHe is frugal by habit and skeptical of new technology, though he listens carefully when his granddaughter explains things. He spends most evenings by the tiled stove reading the newspaper.\n\nIn terms of habits, he is comfortable with temperature shifts of 3-4 degrees and rarely touches the thermostat, preferring to heat the rooms he actually uses and leave the rest cool.",
+    "appliances": ["wood_stove", "radiator"]
+  }
+]

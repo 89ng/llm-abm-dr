@@ -1,0 +1,95 @@
+# M5 LLM-resident closed loop (fully offline mock endpoint).
+# Exercises the real chain: persona load -> ID match -> outbound prompt ->
+# LLM (mock transport) decision -> resolver -> M2 physics -> comfort ->
+# feedback. No sockets, no paid calls.
+# Personas are fully fictional (data/fixtures/synthetic/personas/two_residents.json).
+
+scenario:
+  schema_version: "0.1"
+  run_id: cl-llm-two-residents
+  mode: offline
+  calendar_start: "2025-01-31T08:00:00+01:00"
+  calendar_timezone: Europe/Zurich
+  id_namespace: synthetic_fixture_v1
+  horizon_s: 7200           # 24 ticks: discomfort trigger (1800s) fires twice
+  decision_check_s: 300
+  physics_substep_s: 60
+  thermal_model: rc_1r1c
+  equipment_mode: ideal_room_tracking
+  behavior_source: synthetic_fixture
+  resident_policy: llm
+  seed_spec:
+    replicate_id: r000
+    base_seed: 41
+    channels: [traits, dr_event, comfort_hazard, adjustment]
+  permissions:
+    "1": [request_local_setpoint, accept_dr, decline_dr, withdraw_dr]
+    "2": [request_local_setpoint, accept_dr, decline_dr, withdraw_dr]
+  households:
+    - household_id: h001
+      building_id: b001
+      building_group_verified: true
+      C_J_K: 10000000.0
+      UA_W_K: 100.0
+      initial_temperature_C: 18.4
+      initial_target_C: 18.4
+      heating_capacity_W: 3500.0
+      heating_source: heat_pump
+      cop_model: constant_fixture
+      cop: 3.5
+      cooling_enabled: false
+      parameter_source: entirely_synthetic
+    - household_id: h002
+      building_id: b001
+      building_group_verified: true
+      C_J_K: 12000000.0
+      UA_W_K: 120.0
+      initial_temperature_C: 18.1
+      initial_target_C: 18.1
+      heating_capacity_W: 4000.0
+      heating_source: heat_pump
+      cop_model: constant_fixture
+      cop: 3.5
+      cooling_enabled: false
+      parameter_source: entirely_synthetic
+  persons:
+    - person_id: "1"
+      household_id: h001
+      T_pref_C: 20.0
+      comfort_low_C: 19.0
+      comfort_high_C: 22.0
+      trait_source: synthetic_fixture
+    - person_id: "2"
+      household_id: h002
+      T_pref_C: 21.0
+      comfort_low_C: 19.5
+      comfort_high_C: 23.0
+      trait_source: synthetic_fixture
+  weather:
+    outdoor_temperature_C: 0.0
+    solar_gain_W: 30.0
+    source: synthetic_constant
+  note: Offline LLM-mock closed loop. Personas are fictional; no calibrated claims.
+
+closed_loop:
+  policy:
+    kind: llm
+    persona:
+      path: "@root/data/fixtures/synthetic/personas/two_residents.json"
+      variant: original          # D15: verbatim background_story
+      on_missing: error          # formal persona mode: strict
+      id_namespace: synthetic_fixture_v1
+    llm:
+      mode: mock                 # in-process scripted endpoint, no sockets
+      model: mock-model
+      mock_action:
+        action_type: request_local_setpoint
+        setpoint_C: 20.5
+        reason: "mock endpoint: cold room, raise target"
+  source:
+    kind: synthetic_constant
+    occupants_present: 1
+    activity_code: at_home_leisure
+    non_hvac_electric_power_W: 150.0
+
+outputs_dir: "@root/outputs"

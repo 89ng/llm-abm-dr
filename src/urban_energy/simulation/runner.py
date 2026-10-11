@@ -65,7 +65,8 @@ _AWAY_ACTIVITIES = {"away", "out", "work", "school", "travel", "not_home"}
 # ------------------------------------------------------------------ policies
 
 
-def make_policy(spec: Any, scenario: ScenarioConfig) -> Any:
+def make_policy(spec: Any, scenario: ScenarioConfig,
+                config_dir=None, repo_root=None) -> Any:
     """Build a ResidentPolicy from the wiring ``policy`` spec."""
     if spec is None or spec == "survey_feedback_v0" or (
         isinstance(spec, dict) and spec.get("kind") == "survey_feedback_v0"
@@ -80,10 +81,91 @@ def make_policy(spec: Any, scenario: ScenarioConfig) -> Any:
 
         params = (spec or {}).get("params") if isinstance(spec, dict) else None
         return ScriptedFeedbackPolicy(params)
+    if kind == "llm":
+        return _make_llm_policy(spec, scenario, config_dir, repo_root)
     raise ValueError(
         f"unknown resident policy {kind!r}; "
-        "supported: survey_feedback_v0, scripted_feedback"
+        "supported: survey_feedback_v0, scripted_feedback, llm"
     )
+
+
+def _make_llm_policy(spec: dict, scenario: ScenarioConfig,
+                     config_dir, repo_root) -> Any:
+    """LLM resident policy: M1 LLMResidentPolicy + persona wiring (D10/D15).
+
+    ``closed_loop.policy.llm.mode``:
+
+    - ``mock`` (default): in-process scripted endpoint — real client/policy
+      path, no sockets, no paid calls. ``mock_action`` fixes the tool-call
+      payload for every decision.
+    - ``endpoint``: requires explicit ``base_url``/``model``/``api_key`` —
+      caller-owned budget, never silently assumed.
+    """
+    import httpx
+
+    from ..behavior.llm.client import LLMClient, LLMClientConfig, RetryPolicy
+    from ..behavior.llm.persona import PersonaConfig
+    from ..behavior.llm.policy import ComfortPolicyConfig, LLMResidentPolicy
+    from ..config import resolve_path
+
+    llm_cfg = dict(spec.get("llm") or {})
+    persona_raw = spec.get("persona")
+    pcfg = None
+    if persona_raw:
+        pcfg = PersonaConfig(
+            path=(str(resolve_path(persona_raw["path"], config_dir, repo_root))
+                  if persona_raw.get("path") else None),
+            texts=persona_raw.get("texts"),
+            id_field=persona_raw.get("id_field", "id"),
+            text_field=persona_raw.get("text_field", "background_story"),
+            name_field=persona_raw.get("name_field", "name"),
+            variant=persona_raw.get("variant", "original"),
+            on_missing=persona_raw.get("on_missing", "error"),
+            id_namespace=persona_raw.get("id_namespace"),
+        )
+
+    mode = llm_cfg.get("mode", "mock")
+    endpoint = None
+    if mode == "mock":
+        from .llm_mock import ScriptedEndpoint
+        endpoint = ScriptedEndpoint(
+            action=llm_cfg.get("mock_action"),
+            model=llm_cfg.get("model", "mock-model"))
+        http_client = httpx.AsyncClient(transport=endpoint.transport())
+        base_url = "http://mock.local/v1"
+    elif mode == "endpoint":
+        http_client = None
+        base_url = llm_cfg.get("base_url")
+        if not base_url:
+            raise ValueError(
+                "policy.llm.mode='endpoint' requires explicit base_url, "
+                "model and api_key — live calls are never assumed")
+    else:
+        raise ValueError(f"unknown policy.llm.mode {mode!r}")
+
+    client = LLMClient(
+        LLMClientConfig(
+            model=llm_cfg.get("model", "mock-model"),
+            base_url=base_url,
+            api_key=llm_cfg.get("api_key"),
+            retry=RetryPolicy(max_attempts=int(llm_cfg.get("max_attempts", 1))),
+        ),
+        http_client=http_client,
+    )
+    policy = LLMResidentPolicy(
+        client,
+        ComfortPolicyConfig(
+            persona=pcfg,
+            temperature=float(llm_cfg.get("temperature", 0.7)),
+            max_tokens=llm_cfg.get("max_tokens", 256),
+            enable_equipment_actions=bool(
+                llm_cfg.get("enable_equipment_actions", False)),
+        ),
+        run_id=scenario.run_id,
+    )
+    # exposed for offline verification (captured request bodies)
+    policy.mock_endpoint = endpoint
+    return policy
 
 
 def policy_profiles(wiring: dict, scenario: ScenarioConfig) -> list[dict]:
@@ -155,6 +237,7 @@ async def run_closed_loop(
     repo_root: Path,
     resume_state: dict[str, Any] | None = None,
     max_ticks: int | None = None,
+    policy: Any = None,
 ) -> dict[str, Any]:
     """Execute the closed loop over ``scenario.horizon_s`` and write artifacts.
 
@@ -214,12 +297,23 @@ async def run_closed_loop(
         wiring.get("source"), scenario, config_dir, repo_root)
     source.reset(scenario)
 
-    policy = make_policy(wiring.get("policy", "survey_feedback_v0"), scenario)
+    if policy is None:
+        policy = make_policy(wiring.get("policy", "survey_feedback_v0"),
+                             scenario, config_dir, repo_root)
     seed_spec = wiring.get("seed_spec") or {
         "replicate_id": wiring.get("replicate_id", "r000"),
         "base_seed": scenario.seed_spec.base_seed,
     }
-    policy.reset(policy_profiles(wiring, scenario), seed_spec)
+    # D11: the same profile records feed every policy kind. The LLM policy
+    # only needs ids + namespace for the persona consistency check (D15);
+    # the survey policy consumes the full trait records.
+    profs = policy_profiles(wiring, scenario)
+    from ..contracts import PolicyKind as _PolicyKind
+    if getattr(policy, "policy_kind", None) == _PolicyKind.LLM:
+        policy.reset({"persons": profs,
+                      "id_namespace": scenario.id_namespace}, seed_spec)
+    else:
+        policy.reset(profs, seed_spec)
 
     caps = params.capabilities()
     person_caps: dict[str, list[ActionType]] = {}
@@ -442,6 +536,9 @@ async def run_closed_loop(
 
     for fh in streams.values():
         fh.close()
+    client = getattr(policy, "client", None)
+    if client is not None and hasattr(client, "aclose"):
+        await client.aclose()
 
     status = {
         "run_id": run_id,
