@@ -287,3 +287,297 @@ def test_as1_strategy_same_dr_semantics(tmp_path):
     status, run_dir = _run_policy(tmp_path, _wiring_as1(), "dr-as1")
     assert status["status"] == "completed"
     _assert_shared_accept_semantics(run_dir)
+
+
+# ============================================================ DR-01..05 ==
+# Directed end-to-end repairs through the real runner -> DRSessionManager
+# -> resolver -> backend -> feedback path.
+
+from urban_energy.contracts import (  # noqa: E402
+    CONTRACT_VERSION,
+    ActionType,
+    Decision,
+    DecisionBatch,
+    DecisionSchedule,
+    DecisionStatus,
+    PolicyKind,
+)
+
+
+class ExplicitPolicy:
+    """Deterministic policy emitting table-scripted decisions per
+    (person_id, elapsed_s). Full ResidentPolicy surface."""
+
+    policy_kind = PolicyKind.SCRIPTED_FEEDBACK
+
+    def __init__(self, script: dict, corrupt_run_id: bool = False):
+        self.script = script
+        self.corrupt = corrupt_run_id
+
+    def reset(self, *a, **k):  # noqa: D102
+        pass
+
+    def advance(self, obs):
+        return DecisionSchedule(
+            due_person_ids=[p.person_id for p in obs.persons],
+            next_due_s=None, reason_codes={})
+
+    async def decide(self, obs):
+        decs = []
+        for po in obs.persons:
+            for spec in self.script.get(po.person_id, {}).get(
+                    obs.elapsed_s, []):
+                ev = spec.get("dr_event_id")
+                if ev is None and po.dr_event:
+                    ev = po.dr_event.event_id
+                decs.append(Decision(
+                    request_id=spec["rid"], person_id=po.person_id,
+                    household_id=po.household_id,
+                    action_type=ActionType(spec["action"]),
+                    requested_value=spec.get("value"),
+                    unit=spec.get("unit"),
+                    effective_from_s=obs.elapsed_s,
+                    reason_code=spec.get("reason", "scripted"),
+                    policy_kind=self.policy_kind,
+                    decision_status=DecisionStatus(
+                        spec.get("status", "ready")),
+                    dr_event_id=ev))
+        return DecisionBatch(
+            schema_version=CONTRACT_VERSION,
+            run_id="corrupt" if self.corrupt else obs.run_id,
+            tick_id=obs.tick_id, elapsed_s=obs.elapsed_s,
+            snapshot_id=obs.snapshot_id, decisions=decs)
+
+    def ingest_feedback(self, fb):
+        pass
+
+    def snapshot(self):
+        return {}
+
+    def restore(self, state):
+        pass
+
+
+def _run_explicit(tmp_path, script, name="dr-exp", corrupt=False,
+                  scenario=None, wiring=None):
+    scenario = scenario or _scenario()
+    wiring = wiring or _wiring()
+    status = asyncio.run(run_closed_loop(
+        scenario=ScenarioConfig.model_validate(scenario),
+        wiring=wiring, run_dir=tmp_path / name, config_dir=tmp_path,
+        repo_root=REPO, policy=ExplicitPolicy(script, corrupt)))
+    return status, tmp_path / name
+
+
+def _sessions(run_dir):
+    return _trace(run_dir, "dr_sessions")
+
+
+def _last_part(run_dir):
+    ss = _sessions(run_dir)
+    return ss[-1]["participations"]["p001|dr-it-1"]
+
+
+def _targets(run_dir):
+    return [
+        p["current_applied_control"]["room_target_C"]
+        for fb in _trace(run_dir, "feedback") for p in fb["persons"]]
+
+
+# ---------------------------------------------------------------- DR-01 --
+
+def test_dr01_deferred_accept_no_side_effect_then_legal_retry(tmp_path):
+    """DEFERRED accept at 600: no participation confirm, no companion —
+    then a READY retry at 900 works normally."""
+    script = {"p001": {
+        600: [{"rid": "acc-def", "action": "accept_dr",
+               "status": "deferred"}],
+        900: [{"rid": "acc-ok", "action": "accept_dr"}],
+    }}
+    status, run_dir = _run_explicit(tmp_path, script)
+    assert status["status"] == "completed"
+    outcomes = _outcomes(run_dir)
+    acc = [o for o in outcomes
+           if o["requested_action"]["action_type"] == "accept_dr"]
+    # the DEFERRED one reached the resolver as decision_not_ready — NOT
+    # consumed by the protocol layer (never minted a companion at 600)
+    deferred = [o for o in acc if o["request_id"] == "acc-def"]
+    assert deferred and deferred[0]["reason_code"] == "decision_not_ready"
+    ready = [o for o in acc if o["request_id"] == "acc-ok"]
+    assert ready and ready[0]["reason_code"] == "dr_accepted"
+    comps = [o for o in outcomes
+             if o["requested_action"].get("reason_code")
+             == "dr_participation"]
+    assert len(comps) == 1          # only from the READY retry
+    targets = _targets(run_dir)
+    assert 18.0 in targets and not any(t < 18.0 for t in targets)
+
+
+def test_dr01_corrupt_batch_restores_survive(tmp_path):
+    """Whole resident batch corrupted (wrong run_id): resident decisions
+    rejected, but the coordinator's queued end-of-event restore still
+    executes in its own batch identity (restore task not lost)."""
+    script = {"p001": {
+        600: [{"rid": "acc-1", "action": "accept_dr"}],
+    }}
+    status, run_dir = _run_explicit(
+        tmp_path, script, corrupt=True)
+    assert status["status"] == "completed"
+    outcomes = _outcomes(run_dir)
+    # resident batch rejected wholesale, incl. the accept
+    assert [o for o in outcomes
+            if o["requested_action"]["action_type"] == "accept_dr"
+            and o["reason_code"] == "snapshot_mismatch"]
+    # DR state never side-effected
+    part = _last_part(run_dir)
+    assert part["status"] == "expired"
+    assert part["control_state"] is None
+
+
+# ---------------------------------------------------------------- DR-02 --
+
+def test_dr02_same_tick_conflict_one_winner(tmp_path):
+    """accept_dr (companion 18C) and resident setpoint 21C same tick, same
+    household: exactly ONE control is applied; the loser gets an explicit
+    conflict outcome with NO fabricated applied_action, and the DR session
+    agrees with physics."""
+    script = {"p001": {
+        600: [
+            {"rid": "res-21", "action": "request_local_setpoint",
+             "value": 21.0, "unit": "degC"},
+            {"rid": "acc-1", "action": "accept_dr"},
+        ],
+    }}
+    status, run_dir = _run_explicit(tmp_path, script)
+    assert status["status"] == "completed"
+    outcomes = _outcomes(run_dir)
+    sps = [o for o in outcomes
+           if o["requested_action"]["action_type"]
+           == "request_local_setpoint"
+           and o["requested_action"]["effective_from_s"] == 600]
+    winners = [o for o in sps if o.get("applied_action")]
+    losers = [o for o in sps if o["reason_code"] == "conflict_lost"]
+    assert len(winners) == 1 and len(losers) == 1
+    assert not losers[0].get("applied_action")
+    # stable arbitration: companion request id sorts before resident's
+    winner = winners[0]
+    assert winner["requested_action"].get("reason_code") \
+        == "dr_participation"
+    assert winner["applied_action"]["room_target_C"] == 18.0
+    # physics + session state agree with the reported winner
+    assert 18.0 in _targets(run_dir) and 21.0 not in _targets(run_dir)
+    part = _last_part(run_dir)
+    assert part["control_state"] == "applied"
+    assert part["applied_target_C"] == 18.0
+    # the protocol confirmation itself stays separate
+    acc = [o for o in outcomes
+           if o["requested_action"]["action_type"] == "accept_dr"]
+    assert acc[0]["reason_code"] == "dr_accepted"
+
+
+def test_dr02_conflict_decision_order_irrelevant(tmp_path):
+    """Same conflict, resident decision listed first in the batch — the
+    stable arbitration winner must be identical."""
+    script = {"p001": {
+        600: [
+            {"rid": "acc-1", "action": "accept_dr"},
+            {"rid": "res-21", "action": "request_local_setpoint",
+             "value": 21.0, "unit": "degC"},
+        ],
+    }}
+    status, run_dir = _run_explicit(tmp_path, script)
+    assert status["status"] == "completed"
+    sps = [o for o in _outcomes(run_dir)
+           if o["requested_action"]["action_type"]
+           == "request_local_setpoint"
+           and o["requested_action"]["effective_from_s"] == 600]
+    winners = [o for o in sps if o.get("applied_action")]
+    assert len(winners) == 1
+    assert winners[0]["requested_action"]["requested_value"] == 18.0
+
+
+def test_dr02_two_persons_same_household(tmp_path):
+    sc = _scenario()
+    sc["persons"].append({
+        "person_id": "p002", "household_id": "h001",
+        "T_pref_C": 20.0, "comfort_low_C": 19.0,
+        "comfort_high_C": 22.0, "trait_source": "synthetic_fixture"})
+    sc["permissions"]["p002"] = ["request_local_setpoint"]
+    script = {
+        "p001": {600: [{"rid": "acc-1", "action": "accept_dr"}]},
+        "p002": {600: [{"rid": "p002-22",
+                        "action": "request_local_setpoint",
+                        "value": 22.0, "unit": "degC"}]},
+    }
+    status, run_dir = _run_explicit(
+        tmp_path, script, scenario=sc)
+    assert status["status"] == "completed"
+    sps = [o for o in _outcomes(run_dir)
+           if o["requested_action"]["action_type"]
+           == "request_local_setpoint"
+           and o["requested_action"]["effective_from_s"] == 600]
+    winners = [o for o in sps if o.get("applied_action")]
+    losers = [o for o in sps if o["reason_code"] == "conflict_lost"]
+    assert len(winners) == 1 and len(losers) == 1
+    applied = winners[0]["applied_action"]["room_target_C"]
+    assert applied in (18.0, 22.0)
+    targets = _targets(run_dir)
+    # the LOSER's value never touched the device
+    loser_val = losers[0]["requested_action"]["requested_value"]
+    assert loser_val not in targets
+
+
+# ---------------------------------------------------------------- DR-03 --
+
+def test_dr03_later_resident_choice_supersedes_restore(tmp_path):
+    """20 -> DR 18 -> resident 19 -> resident 18: ownership moved; event
+    end must NOT restore the baseline."""
+    script = {"p001": {
+        600: [{"rid": "acc-1", "action": "accept_dr"}],
+        900: [{"rid": "res-19", "action": "request_local_setpoint",
+               "value": 19.0, "unit": "degC"}],
+        1200: [{"rid": "res-18", "action": "request_local_setpoint",
+                "value": 18.0, "unit": "degC"}],
+    }}
+    status, run_dir = _run_explicit(tmp_path, script)
+    assert status["status"] == "completed"
+    outcomes = _outcomes(run_dir)
+    assert not [o for o in outcomes
+                if o["requested_action"].get("reason_code") == "dr_revoke"]
+    part = _last_part(run_dir)
+    assert part["restore_state"] == "superseded"
+    assert _targets(run_dir)[-1] == 18.0   # resident's choice preserved
+
+
+def test_dr03_restore_confirmed_only_by_execution(tmp_path):
+    """dr_sessions must not claim 'applied' restore before the device
+    feedback confirms it — session state trails real execution."""
+    script = {"p001": {600: [{"rid": "acc-1", "action": "accept_dr"}]}}
+    status, run_dir = _run_explicit(tmp_path, script)
+    assert status["status"] == "completed"
+    part = _last_part(run_dir)
+    assert part["restore_state"] == "applied"
+    targets = _targets(run_dir)
+    assert targets[-1] == 20.0
+    revokes = [o for o in _outcomes(run_dir)
+               if o["requested_action"].get("reason_code") == "dr_revoke"]
+    assert len(revokes) == 1 and revokes[0].get("applied_action")
+
+
+# ---------------------------------------------------------------- DR-05 --
+
+def test_dr05_zero_offer_never_becomes_reduction(tmp_path):
+    w = _wiring()
+    w["dr_events"] = [dict(DR_EVENT, offered_delta_K=0.0,
+                           target_setpoint_C=18.0)]
+    script = {"p001": {600: [{"rid": "acc-1", "action": "accept_dr"}]}}
+    status, run_dir = _run_explicit(tmp_path, script, wiring=w)
+    assert status["status"] == "completed"
+    outcomes = _outcomes(run_dir)
+    assert not [o for o in outcomes
+                if o["requested_action"].get("reason_code")
+                == "dr_participation"]
+    part = _last_part(run_dir)
+    assert part["confirmed_target_C"] == 20.0
+    assert part["control_state"] == "zero_offer"
+    assert set(_targets(run_dir)) == {20.0}

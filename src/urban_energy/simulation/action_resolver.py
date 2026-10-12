@@ -145,6 +145,15 @@ class ActionResolverSkeleton:
             d.person_id,
             d.request_id,
         ))
+        # Arbitration BEFORE outcomes (DR-02): exactly one setpoint winner
+        # per household. Losers are reported conflict_lost WITHOUT an
+        # applied_action — "accepted for evaluation" is not "executed";
+        # feedback must mirror what physics actually applied.
+        winner_rid: dict[str, str] = {}
+        for d in allowed:
+            if (d.action_type == ActionType.REQUEST_LOCAL_SETPOINT
+                    and d.household_id not in winner_rid):
+                winner_rid[d.household_id] = d.request_id
         household_controls: dict[str, HouseholdControl] = {}
         building_controls: dict[str, BuildingControl] = {}
         for d in allowed:
@@ -155,23 +164,36 @@ class ActionResolverSkeleton:
                 clipped = min(max(value, _SETPOINT_MIN_C), _SETPOINT_MAX_C)
                 if clipped != value:
                     clipped_from, value, status = value, clipped, OutcomeStatus.CLIPPED
-            outcome = self._outcome(
-                d, status, "authorized" if status == OutcomeStatus.ACCEPTED else "clipped_to_bounds",
-                validated=ValidatedAction(
-                    action_type=d.action_type, value=value, unit=d.unit,
-                    clipped_from=clipped_from),
-                applied=AppliedAction(
-                    household_id=d.household_id, room_target_C=value,
-                    effective_from_s=d.effective_from_s, valid_until_s=d.valid_until_s)
-                if d.action_type == ActionType.REQUEST_LOCAL_SETPOINT else None,
-            )
+            won = (
+                d.action_type != ActionType.REQUEST_LOCAL_SETPOINT
+                or winner_rid.get(d.household_id) == d.request_id)
+            if d.action_type == ActionType.REQUEST_LOCAL_SETPOINT and not won:
+                outcome = self._outcome(
+                    d, OutcomeStatus.REJECTED, "conflict_lost",
+                    validated=ValidatedAction(
+                        action_type=d.action_type, value=value, unit=d.unit,
+                        clipped_from=clipped_from),
+                    permission_rule="household_merge",
+                )
+            else:
+                outcome = self._outcome(
+                    d, status, "authorized" if status == OutcomeStatus.ACCEPTED else "clipped_to_bounds",
+                    validated=ValidatedAction(
+                        action_type=d.action_type, value=value, unit=d.unit,
+                        clipped_from=clipped_from),
+                    applied=AppliedAction(
+                        household_id=d.household_id, room_target_C=value,
+                        effective_from_s=d.effective_from_s, valid_until_s=d.valid_until_s)
+                    if d.action_type == ActionType.REQUEST_LOCAL_SETPOINT else None,
+                )
             outcomes.append(outcome)
             self._mark_seen(d.request_id)
 
             hc = household_controls.setdefault(
                 d.household_id, HouseholdControl(household_id=d.household_id))
             hc.source_request_ids.append(d.request_id)
-            if d.action_type == ActionType.REQUEST_LOCAL_SETPOINT and hc.room_target_C is None:
+            if (d.action_type == ActionType.REQUEST_LOCAL_SETPOINT
+                    and won and hc.room_target_C is None):
                 hc.room_target_C = value  # first winner by stable order
             elif d.action_type == ActionType.REQUEST_WCC_OFFSET and d.requested_value is not None:
                 obs = obs_by_person[d.person_id]

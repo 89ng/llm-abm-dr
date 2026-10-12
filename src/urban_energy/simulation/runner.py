@@ -952,11 +952,40 @@ async def run_closed_loop(
             # confirm participation state, and mint the ONE companion
             # control per accepted/restored participation — the companions
             # go back through the normal device resolver path
-            decisions.decisions, dr_outcomes = dr_mgr.process(
-                decisions.decisions, obs, targets_now)
+            resident_fwd, companions, dr_outcomes = dr_mgr.process(
+                decisions, obs, targets_now)
+            for c in companions:
+                emit("actions", c)
 
-            # 5. deterministic resolve
-            controls, dev_outcomes = resolver.resolve(decisions, obs, caps, [])
+            # 5. deterministic resolve. With a VALID resident envelope the
+            # companions join the same arbitration batch (one winner per
+            # household, losers honestly conflict_lost — DR-02). An INVALID
+            # resident batch can never mint or consume coordinator work:
+            # companions then resolve in their own coordinator batch with
+            # a correct, traceable current-batch identity (DR-01).
+            env_ok = (
+                decisions.run_id == obs.run_id
+                and decisions.tick_id == obs.tick_id
+                and decisions.snapshot_id == obs.snapshot_id
+                and decisions.elapsed_s == obs.elapsed_s)
+            if env_ok:
+                decisions.decisions = resident_fwd + companions
+                controls, dev_outcomes = resolver.resolve(
+                    decisions, obs, caps, [])
+            else:
+                decisions.decisions = resident_fwd
+                controls, dev_outcomes = resolver.resolve(
+                    decisions, obs, caps, [])
+                if companions:
+                    coord_batch = DecisionBatch(
+                        schema_version=CONTRACT_VERSION, run_id=obs.run_id,
+                        tick_id=obs.tick_id, elapsed_s=obs.elapsed_s,
+                        snapshot_id=obs.snapshot_id, decisions=companions)
+                    c2, o2 = resolver.resolve(coord_batch, obs, caps, [])
+                    controls.household_controls += c2.household_controls
+                    controls.building_controls += c2.building_controls
+                    controls.outcomes += o2
+                    dev_outcomes += o2
             dr_mgr.note_outcomes(dev_outcomes)
             outcomes = dev_outcomes + dr_outcomes
             emit("validated_controls", controls)
