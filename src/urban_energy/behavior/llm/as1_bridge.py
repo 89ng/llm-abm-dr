@@ -42,6 +42,7 @@ STATUS_KEYS = (
     "requested_setpoint_C",
     "current_applied_control",
     "control_permissions",
+    "control_capabilities",
     "dr_event",
     "last_action_outcome",
     "pending_control_request",
@@ -81,6 +82,7 @@ def observation_to_status_fields(p: PersonObservation) -> dict[str, Any]:
             else {}
         ),
         "control_permissions": [a.value for a in p.control_permissions],
+        "control_capabilities": [a.value for a in p.control_capabilities],
         "dr_event": (
             p.dr_event.model_dump() if p.dr_event is not None else {}
         ),

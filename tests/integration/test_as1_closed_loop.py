@@ -921,3 +921,321 @@ def test_as1_init_failure_closes_owned_policy(tmp_path):
     leaked = [t.name for t in threading.enumerate()
               if t.name not in baseline]
     assert not any("as1" in n for n in leaked), leaked
+
+
+# ==========================================================================
+# C-01 / C-02 (stage-C repair): unique request identity per decision cycle
+# and a phase-bound DR action menu.
+# ==========================================================================
+
+_DR_PERMS = [
+    ActionType.REQUEST_LOCAL_SETPOINT,
+    ActionType.ACCEPT_DR,
+    ActionType.DECLINE_DR,
+    ActionType.WITHDRAW_DR,
+]
+
+
+def _dr_scenario() -> ScenarioConfig:
+    s = _scenario()
+    s.horizon_s = 2100
+    s.permissions = {pid: list(_DR_PERMS) for pid in ("1", "2")}
+    return s
+
+
+def _dr_wiring(event_end_s: int = 1500) -> dict:
+    w = _wiring()
+    w["dr_events"] = [{
+        "event_id": "ev-dr", "start_s": 0, "end_s": event_end_s,
+        "offered_delta_K": 2.0, "direction": "heating",
+        "status": "offered",
+    }]
+    w["policy"]["comfort"] = {
+        "discomfort_trigger_s": 1,
+        "decision_cooldown_s": 900,
+        "retry_backoff_s": 60,
+        "max_attempts": 3,
+    }
+    return w
+
+
+def _scripted_handler(policy, scripts, captured=None, fail_at=None):
+    """Per-person scripted comfort answers; captures prompt text.
+
+    ``fail_at`` lists CALL indices that raise a transport error — a failed
+    call does not consume a scripted answer (the retry replays it).
+    """
+    counts = {}
+    ok_counts = {}
+    fail_at = fail_at or {}
+
+    def handler(text, options):
+        if policy.llm.COMFORT_MARKER not in text:
+            return policy.llm._default_response(text)
+        pid = policy.llm.current_agent
+        if captured is not None:
+            captured.append({"person_id": pid, "text": text})
+        n = counts.get(pid, 0)
+        counts[pid] = n + 1
+        if n in fail_at.get(pid, ()):
+            raise RuntimeError("simulated transport failure")
+        s = ok_counts.get(pid, 0)
+        ok_counts[pid] = s + 1
+        script = scripts[pid]
+        return json.dumps(script[min(s, len(script) - 1)])
+
+    return handler
+
+
+def _setpoint(v, reason="new independent comfort choice"):
+    return {"action_type": "request_local_setpoint",
+            "requested_value": v, "unit": "degC", "reason": reason}
+
+
+def _permitted_line(text: str) -> list[str]:
+    line = next(l for l in text.splitlines()
+                if "Permitted actions" in l)
+    return [a.strip() for a in line.split(":", 1)[1].split(",")]
+
+
+def test_c01_new_decision_cycles_get_unique_request_ids(tmp_path):
+    """accept/decline -> setpoint 21 -> setpoint 22: each NEW decision
+    cycle must mint a fresh request id; the 22 degC request executes."""
+    scenario = _dr_scenario()
+    wiring = _dr_wiring()
+    policy = make_policy(wiring["policy"], scenario, tmp_path, REPO)
+    scripts = {
+        "1": [{"action_type": "accept_dr", "reason": "participate"},
+              _setpoint(21.0), _setpoint(22.0)],
+        "2": [{"action_type": "decline_dr", "reason": "no thanks"},
+              _setpoint(21.0), _setpoint(22.0)],
+    }
+    policy.llm.handler = _scripted_handler(policy, scripts)
+    status = asyncio.run(run_closed_loop(
+        scenario=scenario, wiring=wiring, run_dir=tmp_path / "r",
+        config_dir=tmp_path, repo_root=REPO, policy=policy))
+    assert status["status"] == "completed"
+    run_dir = tmp_path / "r"
+
+    ready = [d for b in _trace(run_dir, "decision_batches")
+             for d in b["decisions"] if d["decision_status"] == "ready"]
+    for pid in ("1", "2"):
+        rids = [d["request_id"] for d in ready if d["person_id"] == pid]
+        assert len(rids) >= 3, rids
+        assert len(rids) == len(set(rids)), (
+            f"{pid}: distinct decision cycles reused request ids {rids}")
+
+    outcomes = [o for b in _trace(run_dir, "feedback")
+                for o in b["action_outcomes"]]
+    req22 = [o for o in outcomes
+             if o["requested_action"].get("requested_value") == 22.0]
+    assert len(req22) == 2
+    assert all(o["status"] == "accepted" for o in req22), req22
+    assert not [o for o in outcomes
+                if o["status"] == "duplicate"], outcomes
+    fb = _trace(run_dir, "feedback")[-1]
+    targets = {p["person_id"]: p["current_applied_control"]["room_target_C"]
+               for p in fb["persons"]}
+    assert targets == {"1": 22.0, "2": 22.0}
+    policy.close()
+
+
+def test_c01_accept_then_withdraw_is_an_independent_request(tmp_path):
+    """A withdraw after a settled accept is a NEW logical request: fresh
+    request id, no request_id_conflict, and the revoke restores the
+    baseline target."""
+    scenario = _dr_scenario()
+    wiring = _dr_wiring()
+    policy = make_policy(wiring["policy"], scenario, tmp_path, REPO)
+    scripts = {
+        "1": [{"action_type": "accept_dr", "reason": "participate"},
+              {"action_type": "withdraw_dr", "reason": "too cold now"},
+              {"action_type": "hold", "reason": "done"}],
+        "2": [{"action_type": "decline_dr", "reason": "no"},
+              {"action_type": "hold", "reason": "ok"},
+              {"action_type": "hold", "reason": "ok"}],
+    }
+    policy.llm.handler = _scripted_handler(policy, scripts)
+    status = asyncio.run(run_closed_loop(
+        scenario=scenario, wiring=wiring, run_dir=tmp_path / "r",
+        config_dir=tmp_path, repo_root=REPO, policy=policy))
+    assert status["status"] == "completed"
+    run_dir = tmp_path / "r"
+
+    decs = [d for b in _trace(run_dir, "decision_batches")
+            for d in b["decisions"]
+            if d["person_id"] == "1"
+            and d["action_type"] in ("accept_dr", "withdraw_dr")]
+    assert [d["action_type"] for d in decs] == ["accept_dr", "withdraw_dr"]
+    assert decs[0]["request_id"] != decs[1]["request_id"]
+    assert decs[1]["dr_event_id"] == "ev-dr"
+
+    outcomes = [o for b in _trace(run_dir, "feedback")
+                for o in b["action_outcomes"]]
+    assert not [o for o in outcomes
+                if o["reason_code"] == "request_id_conflict"], outcomes
+    wd = [o for o in outcomes
+          if o["requested_action"]["action_type"] == "withdraw_dr"]
+    assert len(wd) == 1 and wd[0]["status"] == "accepted"
+    assert wd[0]["reason_code"] == "dr_withdrawn"
+    # baseline (20.0) restored by the revoke companion
+    fb = _trace(run_dir, "feedback")[-1]
+    t1 = {p["person_id"]: p["current_applied_control"]["room_target_C"]
+          for p in fb["persons"]}["1"]
+    assert t1 == 18.4  # baseline frozen at accept == initial target
+    sessions = _trace(run_dir, "dr_sessions")
+    assert sessions[-1]["participations"]["1|ev-dr"]["restore_state"] \
+        == "applied"
+    policy.close()
+
+
+def test_c01_failed_dr_attempt_retries_same_request_id(tmp_path):
+    """A transport failure on the DR decision retries the SAME logical
+    request id; only one accepted protocol decision is produced."""
+    scenario = _dr_scenario()
+    wiring = _dr_wiring()
+    policy = make_policy(wiring["policy"], scenario, tmp_path, REPO)
+    scripts = {
+        "1": [{"action_type": "accept_dr", "reason": "participate"},
+              {"action_type": "hold", "reason": "ok"},
+              {"action_type": "hold", "reason": "ok"}],
+        "2": [{"action_type": "decline_dr", "reason": "no"},
+              {"action_type": "hold", "reason": "ok"},
+              {"action_type": "hold", "reason": "ok"}],
+    }
+    # person 1's first comfort call fails once -> deferred, then retry
+    policy.llm.handler = _scripted_handler(
+        policy, scripts, fail_at={"1": (0,)})
+    status = asyncio.run(run_closed_loop(
+        scenario=scenario, wiring=wiring, run_dir=tmp_path / "r",
+        config_dir=tmp_path, repo_root=REPO, policy=policy))
+    assert status["status"] == "completed"
+    decs = [d for b in _trace(tmp_path / "r", "decision_batches")
+            for d in b["decisions"] if d["person_id"] == "1"]
+    deferred = [d for d in decs if d["decision_status"] == "deferred"]
+    ready = [d for d in decs if d["decision_status"] == "ready"
+             and d["action_type"] == "accept_dr"]
+    assert deferred and len(ready) == 1
+    # the retry carries the SAME request id as the failed attempt
+    assert deferred[0]["request_id"] == ready[0]["request_id"]
+    outcomes = [o for b in _trace(tmp_path / "r", "feedback")
+                for o in b["action_outcomes"]
+                if o["requested_action"]["action_type"] == "accept_dr"]
+    assert len(outcomes) == 1
+    assert outcomes[0]["reason_code"] == "dr_accepted"
+    policy.close()
+
+
+def test_c01_request_ids_unique_across_checkpoint_resume(tmp_path):
+    """offer_seq is snapshotted: after a mid-run checkpoint the resumed
+    policy mints fresh request ids for new decisions and re-executes
+    nothing."""
+    scenario = _dr_scenario()
+    wiring = _dr_wiring()
+    policy = make_policy(wiring["policy"], scenario, tmp_path, REPO)
+    scripts = {
+        "1": [{"action_type": "accept_dr", "reason": "participate"},
+              _setpoint(21.0), _setpoint(22.0)],
+        "2": [{"action_type": "decline_dr", "reason": "no"},
+              _setpoint(21.0), _setpoint(22.0)],
+    }
+    policy.llm.handler = _scripted_handler(policy, scripts)
+    # stop after the accept tick (t=0..300), resume with a fresh policy
+    status1 = asyncio.run(run_closed_loop(
+        scenario=scenario, wiring=wiring, run_dir=tmp_path / "part",
+        config_dir=tmp_path, repo_root=REPO, policy=policy,
+        max_ticks=1))
+    assert status1["status"] == "partial"
+    cp = json.loads((tmp_path / "part" / "checkpoint.json").read_text())
+    assert (cp["resident_policy"]["persons"]["1"]["offer_seq"] >= 1
+            or cp["resident_policy"]["persons"]["1"]["pending_offer"]), \
+        cp["resident_policy"]["persons"]["1"].keys()
+
+    policy2 = make_policy(wiring["policy"], scenario, tmp_path, REPO)
+    # the pre-checkpoint run already consumed the first scripted answer
+    # per person — the resumed handler continues from the next one
+    resumed = {pid: s[1:] for pid, s in scripts.items()}
+    policy2.llm.handler = _scripted_handler(policy2, resumed)
+    status2 = asyncio.run(run_closed_loop(
+        scenario=scenario, wiring=wiring, run_dir=tmp_path / "full",
+        config_dir=tmp_path, repo_root=REPO, policy=policy2,
+        resume_state=cp))
+    assert status2["status"] == "completed"
+
+    # the resumed run must not re-execute the pre-checkpoint accept and
+    # must still apply both later setpoints
+    outcomes = [o for b in _trace(tmp_path / "full", "feedback")
+                for o in b["action_outcomes"]]
+    assert not [o for o in outcomes
+                if o["requested_action"]["action_type"] == "accept_dr"], \
+        "resumed run re-emitted the settled DR accept"
+    req22 = [o for o in outcomes
+             if o["requested_action"].get("requested_value") == 22.0]
+    assert len(req22) == 2 and all(
+        o["status"] == "accepted" for o in req22)
+    # offer_seq continued past the checkpoint, never collided
+    snap = policy2.snapshot()
+    assert snap["persons"]["1"]["offer_seq"] >= 2
+    policy.close()
+    policy2.close()
+
+
+def test_c02_menu_follows_dr_participation_phase(tmp_path):
+    """The AS1 prompt's permitted-action list narrows with the DR phase:
+    offered -> accept+decline; accepted -> withdraw; declined/expired ->
+    none."""
+    captured = []
+    scenario = _dr_scenario()
+    wiring = _dr_wiring()
+    policy = make_policy(wiring["policy"], scenario, tmp_path, REPO)
+    scripts = {
+        "1": [{"action_type": "accept_dr", "reason": "participate"},
+              {"action_type": "hold", "reason": "warm enough"},
+              {"action_type": "hold", "reason": "ok"}],
+        "2": [{"action_type": "decline_dr", "reason": "no"},
+              {"action_type": "hold", "reason": "ok"},
+              {"action_type": "hold", "reason": "ok"}],
+    }
+    policy.llm.handler = _scripted_handler(
+        policy, scripts, captured=captured)
+    status = asyncio.run(run_closed_loop(
+        scenario=scenario, wiring=wiring, run_dir=tmp_path / "r",
+        config_dir=tmp_path, repo_root=REPO, policy=policy))
+    assert status["status"] == "completed"
+
+    first = {pid: _permitted_line(
+        next(c["text"] for c in captured if c["person_id"] == pid))
+        for pid in ("1", "2")}
+    # offered phase: legal responses are accept + decline, not withdraw
+    for pid in ("1", "2"):
+        assert "accept_dr" in first[pid]
+        assert "decline_dr" in first[pid]
+        assert "withdraw_dr" not in first[pid]
+
+    p1_second = _permitted_line(
+        [c["text"] for c in captured if c["person_id"] == "1"][1])
+    # accepted phase: only withdraw remains
+    assert "withdraw_dr" in p1_second
+    assert "accept_dr" not in p1_second
+    assert "decline_dr" not in p1_second
+
+    p2_prompts = [c["text"] for c in captured if c["person_id"] == "2"]
+    for text in p2_prompts[1:]:
+        # declined (later expired): no DR protocol action at all
+        allowed = _permitted_line(text)
+        assert "accept_dr" not in allowed
+        assert "decline_dr" not in allowed
+        assert "withdraw_dr" not in allowed
+
+    # post-expiry prompt for the accepted resident: no DR action either
+    p1_prompts = [c["text"] for c in captured if c["person_id"] == "1"]
+    if len(p1_prompts) > 2:
+        allowed = _permitted_line(p1_prompts[-1])
+        assert not {"accept_dr", "decline_dr", "withdraw_dr"} & set(allowed)
+
+    # ordinary comfort actions stay available throughout
+    for c in captured:
+        allowed = _permitted_line(c["text"])
+        assert "request_local_setpoint" in allowed
+        assert "hold" in allowed
+    policy.close()

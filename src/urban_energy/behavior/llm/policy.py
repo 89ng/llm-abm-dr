@@ -442,6 +442,13 @@ def _allowed_actions(
     allowed = permitted & ROUND1_ACTIONS
     if cfg.enable_equipment_actions:
         allowed |= permitted & EQUIPMENT_GATED_ACTIONS
+    # C-02: DR protocol actions are phase-bound — only the ones the shared
+    # protocol layer currently advertises via control_capabilities are
+    # offered (offered→accept/decline, accepted+live→withdraw); static
+    # permissions alone never expose them.
+    caps = set(p.control_capabilities or [])
+    allowed -= DR_PROTOCOL_ACTIONS
+    allowed |= DR_PROTOCOL_ACTIONS & caps & permitted
     allowed.add(ActionType.HOLD)
     return sorted(a.value for a in allowed)
 

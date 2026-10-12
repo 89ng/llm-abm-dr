@@ -343,7 +343,13 @@ def test_allowed_actions_filters_extended():
             ActionType.WITHDRAW_DR,
             *EXTENDED,
             *EQUIPMENT,
-        ]
+        ],
+        control_capabilities=[
+            ActionType.REQUEST_LOCAL_SETPOINT,
+            ActionType.ACCEPT_DR,
+            ActionType.DECLINE_DR,
+            ActionType.WITHDRAW_DR,
+        ],
     )
     got = _allowed_actions(p, ComfortPolicyConfig())
     assert set(got) == {
@@ -353,6 +359,43 @@ def test_allowed_actions_filters_extended():
         "decline_dr",
         "withdraw_dr",
     }
+
+
+def test_dr_actions_follow_capabilities_not_permissions():
+    """C-02: static permissions never expose DR protocol actions — the
+    shared layer must advertise them via control_capabilities, narrowed
+    to the current participation phase."""
+    perms = [
+        ActionType.REQUEST_LOCAL_SETPOINT,
+        ActionType.ACCEPT_DR,
+        ActionType.DECLINE_DR,
+        ActionType.WITHDRAW_DR,
+    ]
+    # permissions alone (e.g. declined/withdrawn/expired event): no DR
+    p = make_person(control_permissions=perms,
+                    control_capabilities=[ActionType.REQUEST_LOCAL_SETPOINT])
+    got = _allowed_actions(p, ComfortPolicyConfig())
+    assert got == ["hold", "request_local_setpoint"]
+
+    # offered phase: accept/decline only
+    p = make_person(
+        control_permissions=perms,
+        control_capabilities=[ActionType.REQUEST_LOCAL_SETPOINT,
+                              ActionType.ACCEPT_DR, ActionType.DECLINE_DR],
+    )
+    got = _allowed_actions(p, ComfortPolicyConfig())
+    assert got == [
+        "accept_dr", "decline_dr", "hold", "request_local_setpoint",
+    ]
+
+    # accepted/live phase: withdraw only
+    p = make_person(
+        control_permissions=perms,
+        control_capabilities=[ActionType.REQUEST_LOCAL_SETPOINT,
+                              ActionType.WITHDRAW_DR],
+    )
+    got = _allowed_actions(p, ComfortPolicyConfig())
+    assert got == ["hold", "request_local_setpoint", "withdraw_dr"]
 
 
 def test_equipment_actions_gated_by_flag():

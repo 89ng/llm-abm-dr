@@ -74,7 +74,12 @@ def make_person(**over) -> PersonObservation:
             occupied_degree_hours=1.2,
         ),
         requested_setpoint_C=20.0,
-        control_capabilities=[ActionType.REQUEST_LOCAL_SETPOINT],
+        control_capabilities=[
+            ActionType.REQUEST_LOCAL_SETPOINT,
+            ActionType.ACCEPT_DR,
+            ActionType.DECLINE_DR,
+            ActionType.WITHDRAW_DR,
+        ],
         control_permissions=[
             ActionType.REQUEST_LOCAL_SETPOINT,
             ActionType.ACCEPT_DR,

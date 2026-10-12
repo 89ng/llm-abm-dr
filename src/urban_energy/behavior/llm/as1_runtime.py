@@ -1115,11 +1115,22 @@ class AS1ResidentPolicy:
 
     # -- comfort decision hook (injected seam, vendor calls it) -------------
 
-    def _allowed_actions_status(self, permissions: Iterable) -> list[str]:
+    def _allowed_actions_status(
+        self, permissions: Iterable, capabilities: Iterable = ()
+    ) -> list[str]:
         permitted = {ActionType(str(a)) for a in permissions or []}
         allowed = permitted & ROUND1_ACTIONS
         if self.config.comfort.enable_equipment_actions:
             allowed |= permitted & EQUIPMENT_GATED_ACTIONS
+        # C-02: DR protocol actions are phase-bound — the shared protocol
+        # layer advertises the currently legal ones through
+        # control_capabilities (offered→accept/decline, accepted+live→
+        # withdraw); static permissions alone never expose them, and a
+        # declined/withdrawn/expired event offers no new DR action.
+        allowed -= DR_PROTOCOL_ACTIONS
+        allowed |= DR_PROTOCOL_ACTIONS & {
+            ActionType(str(a)) for a in capabilities or []
+        } & permitted
         allowed.add(ActionType.HOLD)
         return sorted(a.value for a in allowed)
 
@@ -1174,6 +1185,7 @@ class AS1ResidentPolicy:
             discomfort = await status.get("discomfort_duration_s", 0)
             setpoint = await _kv(status, "requested_setpoint_C")
             perms = await status.get("control_permissions", [])
+            caps = await status.get("control_capabilities", [])
             dr_event = await status.get("dr_event", {})
             flags = await status.get("comfort_trigger_flags", [])
             # R2-03/feedback: the next prompt must carry the resolver's
@@ -1188,7 +1200,7 @@ class AS1ResidentPolicy:
                 if outcome
                 else "none yet"
             )
-            allowed = self._allowed_actions_status(perms)
+            allowed = self._allowed_actions_status(perms, caps)
             day, t = self.environment.get_datetime(format_time=True)
             user = (
                 f"{ScriptedAS1LLM.COMFORT_MARKER}\n"
@@ -1268,8 +1280,14 @@ class AS1ResidentPolicy:
             offer_id = (
                 f"evt:{','.join(sorted(event_ids))}"
                 if event_ids
-                else f"chk:{reason}:o{st.offer_seq}"
+                else f"chk:{reason}"
             )
+        # C-01: one offer = one logical request = one decision cycle. Only
+        # retries of THIS offer reuse the request_id; every new offer gets
+        # a fresh, deterministic, checkpoint-stable sequence suffix
+        # (offer_seq is snapshotted), so a later decision about the same
+        # DR event never collides with its earlier protocol request_id.
+        offer_id = f"{offer_id}:o{st.offer_seq}"
         return {
             "offer_id": offer_id,
             "person_id": person_id,
@@ -1498,14 +1516,19 @@ class AS1ResidentPolicy:
             (p for p in observations.persons if p.person_id == person_id),
             None,
         )
-        if obs is not None and obs.dr_event is not None:
-            return (
-                f"dr:{obs.dr_event.event_id}",
-                ";".join(reasons),
-                [],
-            )
+        dr = obs.dr_event if obs is not None else None
+        if (
+            dr is not None
+            and (dr.status or "").lower() == "offered"
+            and not st.responded_dr.get(dr.event_id)
+        ):
+            # an unanswered DR offer keys on the event id; once responded
+            # (or declined/expired — the projection is retained for
+            # feedback) later comfort decisions are ordinary new cycles
+            # and MUST NOT reuse the protocol request's identity.
+            return f"dr:{dr.event_id}", ";".join(reasons), []
         primary = reasons[0] if reasons else "due"
-        return f"chk:{primary}:o{st.offer_seq + 1}", ";".join(reasons), []
+        return f"chk:{primary}", ";".join(reasons), []
 
     def _sync_clock(self, observations: ObservationBatch) -> None:
         """One authoritative clock: M5 elapsed_s + scenario.calendar_start."""
