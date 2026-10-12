@@ -216,3 +216,74 @@ def test_pre_repair_checkpoint_refused(tmp_path):
             wiring=_wiring(), run_dir=tmp_path / "dr-old-resume",
             config_dir=tmp_path, repo_root=REPO, resume_state=cp,
             policy=pol))
+
+
+# ------------------------------------------------------- strategy matrix ---
+# survey/scripted/llm/as1 all go through the SAME shared protocol+resolver
+# path: equivalent decisions must produce identical execution semantics.
+
+def _wiring_llm() -> dict:
+    w = _wiring()
+    w["policy"] = {
+        "kind": "llm",
+        "persona": {"texts": {"p001": "Resident, works from home."},
+                    "variant": "original", "on_missing": "error"},
+        "llm": {"mode": "mock", "model": "mock-model",
+                "mock_action": {"action_type": "accept_dr",
+                                "reason": "fine with it"}},
+    }
+    return w
+
+
+def _wiring_as1() -> dict:
+    w = _wiring()
+    w["policy"] = {
+        "kind": "as1",
+        "persona": {"texts": {"p001": "Resident, works from home."},
+                    "variant": "original", "on_missing": "error"},
+        "llm": {"mode": "scripted",
+                "mock_action": {"action_type": "accept_dr",
+                                "reason": "fine with it"}},
+    }
+    return w
+
+
+def _run_policy(tmp_path, wiring, name):
+    from urban_energy.simulation.runner import make_policy
+    scenario = ScenarioConfig.model_validate(_scenario())
+    policy = make_policy(wiring["policy"], scenario, tmp_path, REPO)
+    run_dir = tmp_path / name
+    status = asyncio.run(run_closed_loop(
+        scenario=scenario, wiring=wiring, run_dir=run_dir,
+        config_dir=tmp_path, repo_root=REPO, policy=policy))
+    return status, run_dir
+
+
+def _assert_shared_accept_semantics(run_dir):
+    outcomes = _outcomes(run_dir)
+    accepts = [o for o in outcomes
+               if o["requested_action"]["action_type"] == "accept_dr"]
+    assert len(accepts) == 1
+    assert accepts[0]["status"] == "accepted"
+    assert accepts[0]["reason_code"] == "dr_accepted"
+    comps = [o for o in outcomes
+             if o["requested_action"].get("reason_code")
+             == "dr_participation"]
+    assert len(comps) == 1
+    assert comps[0]["requested_action"]["requested_value"] == 18.0
+    targets = [
+        p["current_applied_control"]["room_target_C"]
+        for fb in _trace(run_dir, "feedback") for p in fb["persons"]]
+    assert not any(t < 18.0 for t in targets)
+
+
+def test_llm_strategy_same_dr_semantics(tmp_path):
+    status, run_dir = _run_policy(tmp_path, _wiring_llm(), "dr-llm")
+    assert status["status"] == "completed"
+    _assert_shared_accept_semantics(run_dir)
+
+
+def test_as1_strategy_same_dr_semantics(tmp_path):
+    status, run_dir = _run_policy(tmp_path, _wiring_as1(), "dr-as1")
+    assert status["status"] == "completed"
+    _assert_shared_accept_semantics(run_dir)

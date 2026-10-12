@@ -17,6 +17,7 @@ ready_for_codex_review / codex_approved / blocked。
 | 验证·接口/异步 | 只读子智能体 cea37b5b | completed | — | 报告已收（12 项确认缺陷） | — | — | 协调者侧已修（D16），M1/M3/M4 项已分派 |
 | M6 真实LLM小试准备 | 协调者+子智能体ae93b66c | ready_for_codex_review | 0.1 | ad8f3af (含 m6-llm-adapter 499d092) | 全量 501 passed | — | live-smoke入口/适配器/profile/预算已离线验证；真实推理由Codex主持（阶段A→B/C）；替身清单见 D37 |
 | M6 独立审查修复 | 协调者+子智能体d879803a | ready_for_codex_review | 0.1 | be060e5 合并 (含 m6-budget-fix 8460088) | 全量 552 passed | — | M6-01/02/03 关闭（per-attempt账本+墙钟钳制、vendor字节级original+精确allowlist、能力判定探针）；Codex 三探针复跑全转好（outputs/m6_verify/REPORT_M6_FIX.md）；真实推理仍由Codex主持 |
+| M6 共享DR修复+预算分层 | 协调者+子智能体f749eb10 | ready_for_codex_review | 0.1 | 见下方提交 (含 m6-dr-policies f2ac570) | 全量 590 passed | — | 共享DRSessionManager权威参与态+配套控制唯一来源、Decision.dr_event_id、DRSpec确认字段、协议/物理能力分离、dr_sessions checkpoint+旧checkpoint拒绝；with_dr反例修复（3协议确认、20→18.03一次性、withdraw恢复）；三策略runner矩阵同语义；enforce_tokens预算分层（smoke token=监测阈值）；接口交接 docs/handoff/13_SHARED_DR_INTERFACE_M6.md；真实DR小试仍待Codex复核后主持 |
 | 验证·物理/舒适 | 只读子智能体 174c5368 | completed | — | 报告已收（3 确认缺陷） | — | — | 已修 presence/词表 + JAX latch（D17，M2 a8bb7cc） |
 | M1 验证跟进 | 子智能体 27bd85fa | completed | — | merged main (c52a874) | +11 tests | — | 四项全部确认为真 bug 并已修复合并 |
 | M3 验证跟进 | 子智能体 38b8f352 | completed | — | merged main (c1c7d29) | +12 tests | — | 游标完整性校验 + gap 显式旗标已并入 |
