@@ -57,6 +57,21 @@ def report(matrix_path):
     def table_html(headers, data):
         return '<div class="table"><table><thead><tr>'+''.join(f'<th>{html.escape(h)}</th>' for h in headers)+'</tr></thead><tbody>'+''.join('<tr>'+''.join(f'<td>{html.escape(c)}</td>' for c in row)+'</tr>' for row in data)+'</tbody></table></div>'
     table_content, ptable = table_html(headings,table), table_html(pheaders,participation)
+    example = s.get("representative", {})
+    example_row = example.get("paired_full_window", {})
+    example_name = NAMES.get(example_row.get("mode"), "设备")
+    example_description = (
+        f'主过程图采用{example_name}，家庭 {example.get("household_id", "—")}、重复 {example_row.get("replicate_id", "—")}。'
+        'WCC 根据室外温度调节供水，比例末端依据房间温度误差连续调节开度，是本研究优先采用的机械恒温阀等效近似。'
+        '选例限定在实际执行 DR 且发生居民舒适调温的案例，再按重复与家庭编号排序；用于展示反馈机制。'
+        '设备参数仍使用已声明的工程先验。'
+    )
+    example_story = ''
+    if (example_row.get("mode"), example.get("household_id"), example_row.get("replicate_id")) == ("wcc_proportional_terminal", "251", "r000"):
+        example_story = ('<p>本例在 18:00 接受 DR，目标 20→18°C，供热由约 1.85 kW 降至零，室温从 19.41°C 缓慢下降。'
+            '19:50 的舒适调温先把目标升至 18.5°C，随后因冷不适继续升到 19、19.5°C。居民已取得控制权，事件结束时共享层保留这个新目标。</p>'
+            '<p>事件供热减少 3.429 kWhₜₕ；72 小时供热 134.400→130.004 kWhₜₕ，同时在家冷不适增加 0.571 K·h。'
+            '观察期结束时室温仍低 0.32°C、储热仍少 1.721 kWhₜₕ，因此图中的 4.397 kWhₜₕ 是有限观察期能耗差，恢复状态仍需随能耗一起读。</p>')
     findings = [key_message,
         "固定末端没有有效的本地设定点通道。居民参与确认与实际控制分开记录；这个权限场景下，固定末端的 DR 供热差为零。",
         f'迟滞末端在恢复期几乎补回事件削减；72 小时 HVAC 电耗平均增加 {measure("wcc_hysteresis_terminal","evaluation","hvac_electricity_kWh"):.3f} kWh/户，并有 {s["modes"]["wcc_hysteresis_terminal"]["recovery"]["censored_at_0_1C_pairs"]} 个配对在期末仍相差超过 0.1 K。',
@@ -79,9 +94,10 @@ PYTHONPATH=src:../plot_deps /home/zhang/llm_abm/.venv/bin/python -m urban_energy
 <p>以下均值覆盖全部 {n} 户 × {reps} 次重复，包含拒绝、零幅度与不可执行情况；结果条件于 20°C 初温及冻结的 14 天预热历史，每户评价 72 小时。供热使用 kWhₜₕ，电耗使用 kWh，舒适变化使用有人冷、热偏离固定舒适带的合计 K·h。恢复补热为正表示 DR 组多用热，净削减为正表示少用能。</p>{table_content}
 <p class="note">WCC 指室外温度补偿供水控制。比例末端是连续调节阀的等效结构；迟滞末端按温差阈值开关。表中的样本均值用于机制比较，采用载体与热惯性有目的选样。</p>
 <ul>{''.join('<li>'+html.escape(t)+'</li>' for t in findings[1:])}</ul></section>
-<section><h2>一个家庭怎样接受、降温与恢复？</h2>
-<p>按稳定的任务与家庭顺序选择首个实际执行 DR 的案例。蓝色为无 DR，红色为有 DR；浅色横带是固定舒适带，竖向阴影是两小时事件。在家时段、实际控制与居民动作同时展示，供热功率与最终电力分列。目标温度改变后，房间按热惯性演变。</p>
-<figure><img src="01_household_event.png" alt="典型家庭的温度、目标、固定舒适带、供热与在家时间"><figcaption>完整过程图可下载 <a href="01_household_event.pdf">矢量 PDF</a>。</figcaption></figure></section>
+<section id="mechanism"><h2>WCC 比例末端下，居民怎样调温并改变恢复过程？</h2>
+<p>{html.escape(example_description)}</p>
+<p>蓝色为无 DR，红色为有 DR；浅色横带是固定舒适带，竖向阴影是两小时事件。在家时段、实际控制与居民动作同时展示，供热功率与最终电力分列。观察居民自主调温后目标与室温的演变，以及事件结束后的恢复路径。</p>
+<figure><img src="01_household_event.png" alt="WCC比例末端的DR与舒适调温机制示例"><figcaption>主过程图采用比例末端；四模式的全样本比较保留在下方。<a href="01_household_event.pdf">矢量 PDF</a></figcaption></figure>{example_story}</section>
 <section><h2>削减、恢复补热与期末储热差分别有多大？</h2>
 <p>上两行保留两臂的绝对平均功率，横轴为距离 DR 开始的小时数；热功率与电功率使用各自单位。每行四种设备共用纵轴。底行给出家庭×重复的事件削减、恢复补热和全期净削减分布；箱体为中位数与四分位，点为配对结果。</p>
 <figure><img src="02_reduction_and_recovery.png" alt="四种设备的绝对功率和配对削减恢复分布"><figcaption>最终电力均值包含非电供热家庭的零电力通道；其他载体在数据表中各自核算。<a href="02_reduction_and_recovery.pdf">矢量 PDF</a></figcaption></figure>

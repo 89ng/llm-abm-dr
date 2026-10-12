@@ -207,9 +207,21 @@ def save_figure(fig, directory, name):
 
 def plot_household(matrix, tasks, results, rows, out, plt):
     evaluation = sorted((r for r in rows if r["window"] == "evaluation"),
-                        key=lambda r: (r["task_id"], int(r["household_id"])))
-    accepted = [r for r in evaluation if numeric(r, "dr_apply_executed") > 0]
-    selected = (accepted or evaluation)[0]
+                        key=lambda r: (r["replicate_id"], int(r["household_id"]), r["task_id"]))
+    # The principal mechanism example uses the project's preferred mechanical
+    # TRV approximation, independently of the ordering of benchmark arms.
+    preferred = [r for r in evaluation if r["mode"] == "wcc_proportional_terminal"]
+    candidates = preferred or evaluation
+    accepted = [r for r in candidates if numeric(r, "dr_apply_executed") > 0]
+    feedback_cases = [r for r in accepted if numeric(r, "dr_ordinary_applied") > 0]
+    selected = (feedback_cases or accepted or candidates)[0]
+    selection_rule = (
+        "preferred_proportional_wcc_executed_dr_and_resident_adjustment_stable_replicate_household_order"
+        if preferred and feedback_cases else
+        "preferred_proportional_wcc_executed_dr_stable_replicate_household_order"
+        if preferred and accepted else
+        "preferred_proportional_wcc_no_executed_dr_available"
+        if preferred else "available_mode_executed_dr_and_feedback_then_stable_order")
     tid, hid = selected["task_id"], selected["household_id"]
     task, result = tasks[tid], results[tid]
     selected_config = yaml.safe_load(Path(task["with_dr_config"]).read_text())
@@ -221,7 +233,7 @@ def plot_household(matrix, tasks, results, rows, out, plt):
     events = [r for r in read_csv(Path(result["attempt_dir"])/"with_dr/events.csv") if r["household_id"] == hid]
     fig, axes = plt.subplots(4, 1, figsize=(11.8, 10.2), sharex=True,
                              gridspec_kw={"height_ratios": [2.1, 1.5, 2, 1.6]})
-    fig.suptitle(f"How does the DR event change one household?\nHousehold {hid} · {MODE_NAMES[selected['mode']]} · {selected['replicate_id']} · {carrier_label}",
+    fig.suptitle(f"{MODE_NAMES[selected['mode']]}: DR and resident comfort feedback\nMechanism example · household {hid} · {selected['replicate_id']} · {carrier_label}",
                  fontsize=15, x=.07, ha="left", y=.995)
     lo = max(-6., (matrix["windows"]["evaluation"][0]-start)/3600)
     hi = min(26., (matrix["windows"]["evaluation"][1]-start)/3600)
@@ -270,11 +282,15 @@ def plot_household(matrix, tasks, results, rows, out, plt):
         ax.axvspan(0,(end-start)/3600,color="#ead9be",alpha=.35,zorder=-1)
         ax.set_xlim(lo,hi)
         ax.legend(loc="upper right", fontsize=8, ncol=3)
-    fig.text(.07,.008,"Selection: first executed DR control in stable task/household order. Green band is fixed in both arms.\nSolid power = delivered heat; dashed power = final HVAC electricity. Filled actions succeeded; hollow actions were rejected.",fontsize=9,color=GREY)
-    fig.tight_layout(rect=[.02,.045,1,.94])
+    selection_caption = ("Selection: preferred proportional-WCC structure; executed DR with resident adjustment where available."
+                         if preferred else "Selection: available structure; executed DR with resident adjustment where available.")
+    fig.text(.07,.008,selection_caption+"\nStable replicate/household order; a mechanism illustration, not a population-typical case. Comfort band stays fixed.\nSolid power = delivered heat; dashed power = final HVAC electricity. Filled actions succeeded; hollow actions were rejected.",fontsize=9,color=GREY)
+    fig.tight_layout(rect=[.02,.065,1,.94])
     save_figure(fig,out,"01_household_event")
     plt.close(fig)
-    return {"task_id": tid, "household_id": hid, "selection_rule": "first_positive_dr_apply_executed_in_stable_task_household_order" if accepted else "first_stable_pair_no_executed_DR_available",
+    return {"task_id": tid, "household_id": hid, "mode": selected["mode"],
+            "replicate_id": selected["replicate_id"], "selection_rule": selection_rule,
+            "example_purpose": "illustrate shared DR execution, resident comfort feedback and recovery ownership",
             "paired_full_window": selected}
 
 
