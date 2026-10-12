@@ -47,6 +47,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import math
 import os
 import random
 import threading
@@ -255,22 +257,66 @@ def get_group_limiter(
         return limiter
 
 
-def _estimate_input_tokens(*parts: Any) -> int:
+# Top-level chat.completions request keys owned by the client itself.
+# ``extra_body``/``provider_options`` may NOT carry them — a merged
+# extra_body containing any of these is rejected with ValueError BEFORE
+# any wire send (blocks model/messages hijacks through either the caller
+# channel or smoke overrides).
+_RESERVED_EXTRA_BODY_KEYS = frozenset({
+    "model", "messages", "tools", "tool_choice", "max_tokens",
+    "temperature", "top_p", "stream", "response_format",
+    "frequency_penalty", "presence_penalty", "n", "seed", "stop",
+    "logit_bias", "user",
+})
+
+# Input-token estimator for the attempt gate. tiktoken (cl100k_base)
+# counts BPE tokens of the fully serialized request content; the billed
+# estimate is ``count * 1.25 + 4 * n_messages + 64`` — a deliberately
+# conservative bound covering per-message role/formatting overhead and a
+# different-but-comparable BPE family (Qwen shares the family). When
+# tiktoken is absent the fallback is the serialized UTF-8 BYTE length —
+# a strict bound: a BPE token never encodes fewer than one byte.
+try:
+    import tiktoken
+
+    _TIKTOKEN_ENC = tiktoken.get_encoding("cl100k_base")
+except Exception:  # pragma: no cover - optional dependency
+    _TIKTOKEN_ENC = None
+
+
+def _input_estimator_name() -> str:
+    return (
+        "tiktoken_cl100k_x1.25" if _TIKTOKEN_ENC is not None
+        else "utf8_bytes"
+    )
+
+
+def _serialize_for_estimate(part: Any) -> str:
+    if part is None or isinstance(part, NotGiven):
+        return ""
+    try:
+        return json.dumps(part, default=str)
+    except (TypeError, ValueError):
+        return str(part)
+
+
+def _estimate_input_tokens(messages: Any, *parts: Any) -> int:
     """Conservative input-token estimate for the attempt gate.
 
-    chars/4 over the serialized messages plus tool/response-format/
-    extra-body overhead — deliberately rough; the gate needs an order of
-    magnitude, not a tokenizer. Always >= 1.
+    Covers the FULL serialized request content (messages +
+    response_format + tools + extra_body). Always >= 1 and an upper
+    bound on the real provider-side prompt count for BPE-family
+    tokenizers (see module notes).
     """
-    chars = 0
-    for part in parts:
-        if part is None or isinstance(part, NotGiven):
-            continue
-        try:
-            chars += len(json.dumps(part, default=str))
-        except (TypeError, ValueError):
-            chars += len(str(part))
-    return max(1, chars // 4)
+    blob = "".join(
+        _serialize_for_estimate(p) for p in (messages, *parts)
+    )
+    n_messages = len(messages) if isinstance(messages, (list, tuple)) else 0
+    if _TIKTOKEN_ENC is not None:
+        n = len(_TIKTOKEN_ENC.encode(blob, disallowed_special=()))
+        return max(1, math.ceil(n * 1.25) + 4 * n_messages + 64)
+    # strict fallback bound: one token covers at least one UTF-8 byte
+    return max(1, len(blob.encode("utf-8")) + 4 * n_messages + 64)
 
 
 def get_account_limiter(
@@ -353,11 +399,41 @@ class LLMClientConfig:
     provider_options: dict[str, Any] = field(default_factory=dict)
 
     # per-attempt budget gate: callable
-    # ``gate(attempt_index_1based, est_input_tokens) -> None`` invoked inside
-    # the attempt loop immediately before each provider call; a raised
-    # exception aborts the request (status failed, error_kind
-    # "budget_exhausted" when the class name contains "Budget").
+    # ``gate(attempt_index_1based, est_input_tokens, reserved_output_tokens)
+    #   -> token`` invoked inside the attempt loop immediately before each
+    # provider call (BEFORE ``rec.attempts`` is incremented — a refused
+    # pre-check never counts as a sent attempt); a raised exception aborts
+    # the request (status failed, error_kind "budget_exhausted" when the
+    # class name contains "Budget"). ``reserved_output_tokens`` is the
+    # request's own ``max_tokens`` (may be None — the budget then applies
+    # its configured output ceiling).
     attempt_gate: Any = None
+
+    # per-attempt settle hook: callable
+    # ``settle(token, status, input_tokens=..., output_tokens=...,
+    #   cached_input_tokens=...)`` invoked after EVERY attempt outcome,
+    # where ``token`` is whatever ``attempt_gate`` returned and ``status``
+    # is "ok" on HTTP success or "unknown" on exception/timeout/cancel
+    # (the provider may have consumed the call). Also called on
+    # CancelledError. Settle exceptions are logged and swallowed so they
+    # never mask the original error.
+    attempt_settle: Any = None
+
+    # round wall clock: callable ``() -> float | None`` returning the
+    # round's remaining wall-clock seconds (None = no round clock yet /
+    # unbounded). Consulted to (a) clamp the request deadline before
+    # permit acquire, (b) bound each attempt's wait_for timeout and abort
+    # the attempt loop when <= 0 (error_kind "round_wall_exhausted"), and
+    # (c) keep backoff sleeps inside the remaining round wall.
+    wall_clock: Any = None
+
+    # wire form of the four optional scalar fields (max_tokens, top_p,
+    # frequency_penalty, presence_penalty): DEFAULT (False) passes them
+    # verbatim — None serializes as JSON null, byte-parity with the
+    # vendored actor under profile=original. True translates None to
+    # NOT_GIVEN so the keys stay absent from the request body (the smoke
+    # profile may opt into omission via this allowlisted flag).
+    omit_none_optionals: bool = False
 
     # observability
     metrics: Any = None  # object with .record(LLMCallRecord)
@@ -493,6 +569,13 @@ class LLMClient:
             sent["thinking"] = thinking
         if not isinstance(provider_options, NotGiven) and provider_options:
             sent.update(provider_options)
+        blocked = _RESERVED_EXTRA_BODY_KEYS & set(sent)
+        if blocked:
+            raise ValueError(
+                f"extra_body may not override reserved request keys "
+                f"{sorted(blocked)} (model/messages/tools and scalar "
+                "options are owned by the request itself)"
+            )
         return (sent if sent else NOT_GIVEN), sent
 
     async def _acquire_permits(
@@ -576,6 +659,16 @@ class LLMClient:
         cfg = self.config
         req_id = request_id or uuid.uuid4().hex
         deadline = time.monotonic() + (deadline_s or cfg.deadline_s)
+        wall_clock = cfg.wall_clock
+        if wall_clock is not None:
+            # the round wall clock bounds the whole request: clamp the
+            # deadline BEFORE the permit wait so a nearly-exhausted round
+            # fails fast instead of queueing past it
+            wall_rem = wall_clock()
+            if wall_rem is not None:
+                deadline = min(
+                    deadline, time.monotonic() + max(0.0, wall_rem)
+                )
         queue_timeout = (
             queue_timeout_s if queue_timeout_s is not None else cfg.queue_timeout_s
         )
@@ -606,6 +699,29 @@ class LLMClient:
             if gate is not None
             else 0
         )
+        if gate is not None:
+            rec.input_tokens_est = est_input_tokens
+            rec.estimator = _input_estimator_name()
+        if cfg.omit_none_optionals:
+            # allowlisted opt-out: translate None to NOT_GIVEN so the
+            # keys stay absent from the request body
+            _max_tokens = NOT_GIVEN if max_tokens is None else max_tokens
+            _top_p = NOT_GIVEN if top_p is None else top_p
+            _freq_pen = (
+                NOT_GIVEN if frequency_penalty is None
+                else frequency_penalty
+            )
+            _pres_pen = (
+                NOT_GIVEN if presence_penalty is None
+                else presence_penalty
+            )
+        else:
+            # verbatim scalars: None serializes as JSON null on the wire —
+            # byte-parity with the vendored actor's original request form
+            _max_tokens = max_tokens
+            _top_p = top_p
+            _freq_pen = frequency_penalty
+            _pres_pen = presence_penalty
 
         permits: list[ConcurrencyLimiter] = []
         last_error: BaseException | None = None
@@ -629,19 +745,30 @@ class LLMClient:
             rec.queue_s = time.monotonic() - t0
 
             deadline_hit = False
+            wall_hit = False
             for attempt in range(cap):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     deadline_hit = True
                     break
-                rec.attempts += 1
-                t_attempt = time.monotonic()
+                wall_rem = wall_clock() if wall_clock is not None else None
+                if wall_rem is not None and wall_rem <= 0:
+                    # the round wall clock is spent — no more sends
+                    deadline_hit = True
+                    wall_hit = True
+                    break
+                gate_token = None
                 if gate is not None:
                     # budget gate: runs inside the attempt loop immediately
-                    # before the provider call; a raised exception aborts
-                    # the whole request (never retried).
+                    # before the provider call and BEFORE rec.attempts is
+                    # incremented — a refused pre-check is never a sent
+                    # attempt. A raised exception aborts the whole request
+                    # (never retried). The request's own max_tokens is the
+                    # output bound (None => the budget's ceiling applies).
                     try:
-                        gate(rec.attempts, est_input_tokens)
+                        gate_token = gate(
+                            attempt + 1, est_input_tokens, max_tokens
+                        )
                     except Exception as e:  # noqa: BLE001 - gate aborts
                         rec.status = "failed"
                         rec.error_kind = (
@@ -650,6 +777,25 @@ class LLMClient:
                             else classify_error(e)[1]
                         )
                         raise
+                rec.attempts += 1
+                t_attempt = time.monotonic()
+                # the attempt timeout is bounded by BOTH the request
+                # deadline and the remaining round wall clock — an
+                # in-flight HTTP call can never outlive either. Re-read
+                # the clock AFTER the gate: gating this attempt may have
+                # just started the round clock.
+                attempt_budget = min(attempt_timeout, remaining)
+                if wall_clock is not None:
+                    wall_rem = wall_clock()
+                    if wall_rem is not None:
+                        if wall_rem <= 0:
+                            # reserved but never sent: settle cancelled
+                            # (conservative charge) and stop the loop
+                            self._settle_attempt(gate_token, "cancelled")
+                            deadline_hit = True
+                            wall_hit = True
+                            break
+                        attempt_budget = min(attempt_budget, wall_rem)
                 try:
                     # Client-side wait_for guarantees the attempt cannot hang
                     # past its budget even if the transport ignores per-request
@@ -662,49 +808,47 @@ class LLMClient:
                             tools=tools,
                             tool_choice=tool_choice,
                             temperature=temperature,
-                            # None means unset for these scalar optionals:
-                            # translate to NOT_GIVEN so they stay absent
-                            # from the request body (the SDK would
-                            # serialize explicit None as null).
-                            max_tokens=(
-                                NOT_GIVEN
-                                if max_tokens is None
-                                else max_tokens
-                            ),
-                            top_p=NOT_GIVEN if top_p is None else top_p,
-                            frequency_penalty=(
-                                NOT_GIVEN
-                                if frequency_penalty is None
-                                else frequency_penalty
-                            ),
-                            presence_penalty=(
-                                NOT_GIVEN
-                                if presence_penalty is None
-                                else presence_penalty
-                            ),
+                            max_tokens=_max_tokens,
+                            top_p=_top_p,
+                            frequency_penalty=_freq_pen,
+                            presence_penalty=_pres_pen,
                             stream=False,
-                            timeout=min(attempt_timeout, remaining),
+                            timeout=attempt_budget,
                             extra_body=(
                                 None
                                 if isinstance(extra_body, NotGiven)
                                 else extra_body
                             ),
                         ),
-                        timeout=min(attempt_timeout, remaining),
+                        timeout=attempt_budget,
                     )
                     rec.service_s += time.monotonic() - t_attempt
                     self._group_limiter.on_success()
                     usage = getattr(response, "usage", None)
+                    att_in = att_out = att_cached = 0
                     if usage is not None:
-                        rec.input_tokens += int(usage.prompt_tokens or 0)
-                        rec.output_tokens += int(usage.completion_tokens or 0)
+                        att_in = int(usage.prompt_tokens or 0)
+                        att_out = int(usage.completion_tokens or 0)
+                        rec.input_tokens += att_in
+                        rec.output_tokens += att_out
                         details = getattr(
                             usage, "prompt_tokens_details", None
                         )
                         if details is not None:
-                            rec.cached_input_tokens += int(
+                            att_cached = int(
                                 getattr(details, "cached_tokens", None) or 0
                             )
+                            rec.cached_input_tokens += att_cached
+                    self._settle_attempt(
+                        gate_token, "ok",
+                        input_tokens=att_in if usage is not None else None,
+                        output_tokens=att_out if usage is not None else None,
+                        cached_input_tokens=att_cached,
+                    )
+                    try:
+                        rec.finish_reason = response.choices[0].finish_reason
+                    except (AttributeError, IndexError, TypeError):
+                        rec.finish_reason = None
                     self.prompt_tokens_used += rec.input_tokens
                     self.completion_tokens_used += rec.output_tokens
                     rec.status = "success"
@@ -721,10 +865,14 @@ class LLMClient:
                     )
                     break
                 except asyncio.CancelledError:
+                    # the provider may still have consumed the call —
+                    # settle "unknown" so the reservation stays charged
+                    self._settle_attempt(gate_token, "unknown")
                     rec.status = "cancelled"
                     rec.error_kind = "cancelled"
                     raise
                 except Exception as e:  # noqa: BLE001 - classified below
+                    self._settle_attempt(gate_token, "unknown")
                     rec.service_s += time.monotonic() - t_attempt
                     last_error = e
                     retryable, kind = classify_error(e)
@@ -742,6 +890,16 @@ class LLMClient:
                         deadline_hit = remaining <= 0
                         break
                     sleep_s = retry.backoff(attempt, retry_after_seconds(e))
+                    # backoff must never sleep past the round wall clock
+                    wall_rem = (
+                        wall_clock() if wall_clock is not None else None
+                    )
+                    if wall_rem is not None:
+                        if wall_rem <= 0:
+                            deadline_hit = True
+                            wall_hit = True
+                            break
+                        sleep_s = min(sleep_s, wall_rem)
                     if sleep_s >= remaining:
                         deadline_hit = True
                         break
@@ -752,8 +910,12 @@ class LLMClient:
                 if last_error is not None and not deadline_hit:
                     raise last_error
                 # the wall-clock budget (not the last attempt error) is
-                # why this request failed — surface a deadline outcome
-                rec.error_kind = "deadline_exceeded"
+                # why this request failed — surface a deadline outcome,
+                # naming the round wall clock when it is what bound us
+                rec.error_kind = (
+                    "round_wall_exhausted" if wall_hit
+                    else "deadline_exceeded"
+                )
                 raise LLMDeadlineExceededError(
                     f"request {req_id} exceeded deadline "
                     f"{deadline_s or cfg.deadline_s}s"
@@ -765,6 +927,25 @@ class LLMClient:
             rec.e2e_s = time.monotonic() - t0
             rec.wall_end_s = time.time()
             self._emit(rec)
+
+    def _settle_attempt(
+        self, gate_token: Any, status: str, **usage: Any
+    ) -> None:
+        """Report one attempt outcome to the configured settle hook.
+
+        Wrapped so a settle exception can never mask the original error
+        or break the retry loop — a warning is logged instead.
+        """
+        settle = self.config.attempt_settle
+        if settle is None or gate_token is None:
+            return
+        try:
+            settle(gate_token, status, **usage)
+        except Exception:  # noqa: BLE001 - settle must never mask errors
+            logging.getLogger(__name__).warning(
+                "attempt_settle raised for token %r (status %r)",
+                gate_token, status, exc_info=True,
+            )
 
     def _raise_param_error_if_needed(
         self, exc: BaseException, sent_options: dict
