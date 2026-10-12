@@ -39,6 +39,14 @@ export PYTHONPATH="$PWD/src:/home/zhang/llm_abm/outputs/parameterized_study_2026
 
 绘图依赖单独安装在本研究 `plot_deps`，共享 `.venv` 未改动。安装命令和精确版本见输出 `plot_install.log` 与 `plot_requirements.txt`。计算本身沿用项目既有依赖；图表用 Matplotlib 3.9.2。
 
+最终全量回归另用独立 `vendor_e3479ee` checkout 固定 AS1 导入，避免共享安装的 editable 路径跟随主线更新。研究基线始终为 main `0a654f3` / vendor `e3479ee`，实际导入位置记录在 `environment_vendor_pinned.txt`。参数化运行不调用 AS1；复跑包含 AS1 的全套测试使用：
+
+```bash
+export PYTHONPATH="$PWD/src:$PWD/../vendor_e3479ee/packages/agentsociety:$PWD/../vendor_e3479ee/packages/agentsociety-community"
+export URBAN_ENERGY_ROOT="$PWD" PYTHONDONTWRITEBYTECODE=1 JAX_PLATFORMS=cpu
+RCP_API_KEY= OPENAI_API_KEY= DEEPSEEK_API_KEY= /home/zhang/llm_abm/.venv/bin/python -m pytest tests -q -p no:cacheprovider
+```
+
 再次执行已冻结矩阵时使用它自己的源码快照：
 
 ```bash

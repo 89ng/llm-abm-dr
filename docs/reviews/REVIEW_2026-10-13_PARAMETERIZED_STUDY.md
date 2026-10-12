@@ -80,6 +80,7 @@
 ## 固定环境、成本与证据
 
 - 主基线：`0a654f39e01dcfbb0ed2c9cc9bcb8a6596599a92`；vendor：`e3479ee27e2d35195c55ad18a89bb275ad1249ba`。
+- 最终回归通过独立 `outputs/parameterized_study_2026-10-13/vendor_e3479ee` checkout 与显式 PYTHONPATH 固定 vendor；实际导入路径见 `environment_vendor_pinned.txt`。研究基线独立于继续推进的 main，数值实验由各矩阵的源码快照执行。
 - 独立分支：`codex/parameterized-dr-study`；工作树：`/home/zhang/llm_abm/outputs/parameterized_study_2026-10-13/worktree`。
 - WSL Ubuntu，Python 3.12，解释器 `/home/zhang/llm_abm/.venv/bin/python`。共享 tracked 文件无修改，原始数据只读；新代码和报告在独立目录。全部检查离线、API key 为空。
 - 一户配对（预热+两臂评价）约 11.7 s，原 trace 7.42 MB，无损压缩和指标共 0.51 MB。十户每模式配对约 27.9–32.1 s、12480 household-steps；原 trace 52.1–54.3 MB，无损保留后约 3.10–4.46 MB。并发运行期间测得，属于本机规模选择依据。
