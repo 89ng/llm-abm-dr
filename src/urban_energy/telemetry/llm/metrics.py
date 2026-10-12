@@ -44,6 +44,9 @@ class LLMCallRecord:
     error_kind: str | None = None  # e.g. http_429, timeout_error, cancelled
     error_status: int | None = None
     provider_options_sent: dict[str, Any] = field(default_factory=dict)
+    # caller attribution labels (run_id/person/tick/stage) — populated by
+    # the calling adapter, never by the client itself
+    tags: dict[str, str] = field(default_factory=dict)
     wall_start_s: float = 0.0
     wall_end_s: float = 0.0
 

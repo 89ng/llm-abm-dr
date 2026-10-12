@@ -255,6 +255,24 @@ def get_group_limiter(
         return limiter
 
 
+def _estimate_input_tokens(*parts: Any) -> int:
+    """Conservative input-token estimate for the attempt gate.
+
+    chars/4 over the serialized messages plus tool/response-format/
+    extra-body overhead — deliberately rough; the gate needs an order of
+    magnitude, not a tokenizer. Always >= 1.
+    """
+    chars = 0
+    for part in parts:
+        if part is None or isinstance(part, NotGiven):
+            continue
+        try:
+            chars += len(json.dumps(part, default=str))
+        except (TypeError, ValueError):
+            chars += len(str(part))
+    return max(1, chars // 4)
+
+
 def get_account_limiter(
     account_id: str, max_in_flight: int | None
 ) -> ConcurrencyLimiter | None:
@@ -333,6 +351,13 @@ class LLMClientConfig:
     # provider-specific options sent via extra_body and recorded in telemetry
     thinking: dict[str, Any] | None = None
     provider_options: dict[str, Any] = field(default_factory=dict)
+
+    # per-attempt budget gate: callable
+    # ``gate(attempt_index_1based, est_input_tokens) -> None`` invoked inside
+    # the attempt loop immediately before each provider call; a raised
+    # exception aborts the request (status failed, error_kind
+    # "budget_exhausted" when the class name contains "Budget").
+    attempt_gate: Any = None
 
     # observability
     metrics: Any = None  # object with .record(LLMCallRecord)
@@ -531,11 +556,15 @@ class LLMClient:
         temperature: float = 1.0,
         max_tokens: int | None = None,
         top_p: float | None = None,
+        frequency_penalty: float | None = None,
+        presence_penalty: float | None = None,
         thinking: Union[dict, NotGiven] = NOT_GIVEN,
         provider_options: Union[dict, NotGiven] = NOT_GIVEN,
         deadline_s: float | None = None,
         queue_timeout_s: float | None = None,
         attempt_timeout_s: float | None = None,
+        max_attempts: int | None = None,
+        tags: dict[str, str] | None = None,
         request_id: str | None = None,
     ) -> LLMResult:
         """One logical request: queue -> bounded attempts -> result.
@@ -552,6 +581,9 @@ class LLMClient:
         )
         attempt_timeout = attempt_timeout_s or cfg.attempt_timeout_s
         retry = cfg.retry
+        # per-request attempt cap overrides the configured policy
+        cap = max_attempts if max_attempts is not None else retry.max_attempts
+        gate = cfg.attempt_gate
         t0 = time.monotonic()
         wall_start = time.time()
 
@@ -565,6 +597,14 @@ class LLMClient:
             quota_group=cfg.quota_key,
             wall_start_s=wall_start,
             provider_options_sent=dict(sent_options),
+            tags=dict(tags or {}),
+        )
+        est_input_tokens = (
+            _estimate_input_tokens(
+                messages, response_format, tools, extra_body
+            )
+            if gate is not None
+            else 0
         )
 
         permits: list[ConcurrencyLimiter] = []
@@ -589,13 +629,27 @@ class LLMClient:
             rec.queue_s = time.monotonic() - t0
 
             deadline_hit = False
-            for attempt in range(retry.max_attempts):
+            for attempt in range(cap):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     deadline_hit = True
                     break
                 rec.attempts += 1
                 t_attempt = time.monotonic()
+                if gate is not None:
+                    # budget gate: runs inside the attempt loop immediately
+                    # before the provider call; a raised exception aborts
+                    # the whole request (never retried).
+                    try:
+                        gate(rec.attempts, est_input_tokens)
+                    except Exception as e:  # noqa: BLE001 - gate aborts
+                        rec.status = "failed"
+                        rec.error_kind = (
+                            "budget_exhausted"
+                            if "Budget" in type(e).__name__
+                            else classify_error(e)[1]
+                        )
+                        raise
                 try:
                     # Client-side wait_for guarantees the attempt cannot hang
                     # past its budget even if the transport ignores per-request
@@ -608,8 +662,26 @@ class LLMClient:
                             tools=tools,
                             tool_choice=tool_choice,
                             temperature=temperature,
-                            max_tokens=max_tokens,
-                            top_p=top_p,
+                            # None means unset for these scalar optionals:
+                            # translate to NOT_GIVEN so they stay absent
+                            # from the request body (the SDK would
+                            # serialize explicit None as null).
+                            max_tokens=(
+                                NOT_GIVEN
+                                if max_tokens is None
+                                else max_tokens
+                            ),
+                            top_p=NOT_GIVEN if top_p is None else top_p,
+                            frequency_penalty=(
+                                NOT_GIVEN
+                                if frequency_penalty is None
+                                else frequency_penalty
+                            ),
+                            presence_penalty=(
+                                NOT_GIVEN
+                                if presence_penalty is None
+                                else presence_penalty
+                            ),
                             stream=False,
                             timeout=min(attempt_timeout, remaining),
                             extra_body=(
@@ -666,7 +738,7 @@ class LLMClient:
                     self._group_limiter.on_pressure()
                     rec.retries += 1
                     remaining = deadline - time.monotonic()
-                    if attempt >= retry.max_attempts - 1 or remaining <= 0:
+                    if attempt >= cap - 1 or remaining <= 0:
                         deadline_hit = remaining <= 0
                         break
                     sleep_s = retry.backoff(attempt, retry_after_seconds(e))
