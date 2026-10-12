@@ -76,9 +76,26 @@ def test_duplicate_request_id_is_idempotent() -> None:
 def test_stale_decision_rejected() -> None:
     resolver = ActionResolverSkeleton()
     obs = _obs().model_copy(update={"elapsed_s": 300})
-    _, outcomes = resolver.resolve(_batch([_dec("p1", "r9", 21.0)]), obs, None, None)
+    batch = _batch([_dec("p1", "r9", 21.0)]).model_copy(
+        update={"elapsed_s": 300})
+    _, outcomes = resolver.resolve(batch, obs, None, None)
     assert outcomes[0].status == OutcomeStatus.REJECTED
     assert outcomes[0].reason_code == "stale_tick"
+
+
+def test_future_effective_decision_rejected_not_redated() -> None:
+    resolver = ActionResolverSkeleton()
+    obs = _obs()
+    d = _dec("p1", "r9", 21.0).model_copy(update={"effective_from_s": 900})
+    _, outcomes = resolver.resolve(_batch([d]), obs, None, None)
+    assert outcomes[0].status == OutcomeStatus.REJECTED
+    assert outcomes[0].reason_code == "not_yet_effective"
+    # not consumed: the same rid resolves when actually due
+    obs2 = obs.model_copy(update={"elapsed_s": 900})
+    batch2 = _batch([d]).model_copy(update={"elapsed_s": 900})
+    _, outcomes2 = resolver.resolve(batch2, obs2, None, None)
+    assert outcomes2[0].status in (OutcomeStatus.ACCEPTED,
+                                   OutcomeStatus.CLIPPED)
 
 
 def test_no_permission_rejected_and_fed_back() -> None:

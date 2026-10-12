@@ -306,13 +306,19 @@ from urban_energy.contracts import (  # noqa: E402
 
 class ExplicitPolicy:
     """Deterministic policy emitting table-scripted decisions per
-    (person_id, elapsed_s). Full ResidentPolicy surface."""
+    (person_id, elapsed_s). Full ResidentPolicy surface.
+
+    ``batch_fields`` optionally mutates the emitted DecisionBatch
+    envelope (e.g. {1800: {"elapsed_s": 1801}}) to exercise the shared
+    batch-admission rules."""
 
     policy_kind = PolicyKind.SCRIPTED_FEEDBACK
 
-    def __init__(self, script: dict, corrupt_run_id: bool = False):
+    def __init__(self, script: dict, corrupt_run_id: bool = False,
+                 batch_fields: dict | None = None):
         self.script = script
         self.corrupt = corrupt_run_id
+        self.batch_fields = batch_fields or {}
 
     def reset(self, *a, **k):  # noqa: D102
         pass
@@ -332,21 +338,27 @@ class ExplicitPolicy:
                     ev = po.dr_event.event_id
                 decs.append(Decision(
                     request_id=spec["rid"], person_id=po.person_id,
-                    household_id=po.household_id,
+                    household_id=spec.get("household_id", po.household_id),
                     action_type=ActionType(spec["action"]),
                     requested_value=spec.get("value"),
                     unit=spec.get("unit"),
-                    effective_from_s=obs.elapsed_s,
+                    effective_from_s=spec.get(
+                        "effective_from_s", obs.elapsed_s),
+                    valid_until_s=spec.get("valid_until_s"),
                     reason_code=spec.get("reason", "scripted"),
                     policy_kind=self.policy_kind,
                     decision_status=DecisionStatus(
                         spec.get("status", "ready")),
                     dr_event_id=ev))
-        return DecisionBatch(
+        batch = DecisionBatch(
             schema_version=CONTRACT_VERSION,
             run_id="corrupt" if self.corrupt else obs.run_id,
             tick_id=obs.tick_id, elapsed_s=obs.elapsed_s,
             snapshot_id=obs.snapshot_id, decisions=decs)
+        bad = self.batch_fields.get(obs.elapsed_s)
+        if bad:
+            batch = batch.model_copy(update=bad)
+        return batch
 
     def ingest_feedback(self, fb):
         pass
@@ -359,13 +371,14 @@ class ExplicitPolicy:
 
 
 def _run_explicit(tmp_path, script, name="dr-exp", corrupt=False,
-                  scenario=None, wiring=None):
+                  scenario=None, wiring=None, batch_fields=None):
     scenario = scenario or _scenario()
     wiring = wiring or _wiring()
     status = asyncio.run(run_closed_loop(
         scenario=ScenarioConfig.model_validate(scenario),
         wiring=wiring, run_dir=tmp_path / name, config_dir=tmp_path,
-        repo_root=REPO, policy=ExplicitPolicy(script, corrupt)))
+        repo_root=REPO, policy=ExplicitPolicy(
+            script, corrupt, batch_fields)))
     return status, tmp_path / name
 
 
@@ -581,3 +594,168 @@ def test_dr05_zero_offer_never_becomes_reduction(tmp_path):
     assert part["confirmed_target_C"] == 20.0
     assert part["control_state"] == "zero_offer"
     assert set(_targets(run_dir)) == {20.0}
+
+
+# -------------------------------------------------------------- DR-R2-01 --
+# Shared batch admission: corrupt ONE envelope field at event end; the
+# resident batch produces NO controls/executions while the coordinator
+# restore still survives in its own batch identity.
+
+import pytest as _pytest  # noqa: E402
+
+
+@_pytest.mark.parametrize("field,bad", [
+    ("run_id", "foreign"),
+    ("tick_id", 99),
+    ("snapshot_id", "bogus:snap"),
+    ("elapsed_s", 1801),
+])
+def test_r2_01_single_field_corruption_isolates_batch(tmp_path, field, bad):
+    """Accept legally at 600 (participation + control applied), then
+    corrupt exactly one envelope field of the event-end batch carrying
+    a resident 25C request — the resident decision is rejected, zero
+    resident controls are produced, and the coordinator restore to 20
+    still executes with the coordinator's own batch identity."""
+    script = {"p001": {
+        600: [{"rid": "acc-1", "action": "accept_dr"}],
+        1800: [{"rid": "res-25", "action": "request_local_setpoint",
+                "value": 25.0, "unit": "degC"}],
+    }}
+    status, run_dir = _run_explicit(
+        tmp_path, script, batch_fields={1800: {field: bad}})
+    assert status["status"] == "completed"
+
+    vcs = _trace(run_dir, "validated_controls")
+    vc = [v for v in vcs if v["elapsed_s"] == 1800][0]
+    # exactly ONE household control — the restore; nothing for resident-25
+    assert len(vc["household_controls"]) == 1
+    hc = vc["household_controls"][0]
+    assert hc["room_target_C"] == 20.0
+    assert "res-25" not in hc["source_request_ids"]
+    # the control package carries the coordinator identity, never foreign
+    assert vc["run_id"] == "it-dr"
+    assert vc["snapshot_id"] != "bogus:snap"
+
+    outcomes = _outcomes(run_dir)
+    res = [o for o in outcomes if o["request_id"] == "res-25"]
+    assert res and res[0]["status"] == "rejected"
+    assert res[0]["reason_code"] == "snapshot_mismatch"
+    assert res[0]["applied_action"] is None
+    restores = [o for o in outcomes
+                if o["requested_action"].get("reason_code") == "dr_revoke"]
+    assert restores and restores[0]["status"] == "accepted"
+    part = _last_part(run_dir)
+    assert part["restore_state"] == "applied"
+    assert _targets(run_dir)[-1] == 20.0
+
+
+def test_r2_01_valid_batch_still_arbitrates_restore(tmp_path):
+    """Control: the SAME setup with a fully valid batch — the resident
+    request and the restore share one arbitration; exactly one winner,
+    loser is conflict_lost (restore happens to win by request-id order)."""
+    script = {"p001": {
+        600: [{"rid": "acc-1", "action": "accept_dr"}],
+        1800: [{"rid": "res-25", "action": "request_local_setpoint",
+                "value": 25.0, "unit": "degC"}],
+    }}
+    status, run_dir = _run_explicit(tmp_path, script)
+    assert status["status"] == "completed"
+    sps = [o for o in _outcomes(run_dir)
+           if o["requested_action"]["action_type"]
+           == "request_local_setpoint"
+           and o["requested_action"]["effective_from_s"] == 1800]
+    winners = [o for o in sps if o.get("applied_action")]
+    losers = [o for o in sps if o["reason_code"] == "conflict_lost"]
+    assert len(winners) == 1 and len(losers) == 1
+
+
+# -------------------------------------------------------------- DR-R2-02 --
+
+def test_r2_02_invalid_direction_leaves_no_accept_residue(tmp_path):
+    w = _wiring()
+    w["dr_events"] = [dict(DR_EVENT, direction="bogus-audit")]
+    script = {"p001": {600: [{"rid": "acc-1", "action": "accept_dr"}]}}
+    status, run_dir = _run_explicit(tmp_path, script, wiring=w)
+    assert status["status"] == "completed"
+    outcomes = _outcomes(run_dir)
+    acc = [o for o in outcomes
+           if o["requested_action"]["action_type"] == "accept_dr"]
+    assert acc[0]["status"] == "rejected"
+    assert acc[0]["reason_code"] == "dr_invalid_spec"
+    # no participation confirmation: status stays offered -> expires;
+    # no companion, no control state
+    assert not [o for o in outcomes
+                if o["requested_action"].get("reason_code")
+                in ("dr_participation", "dr_revoke")]
+    part = _last_part(run_dir)
+    assert part["status"] == "expired"
+    assert part["control_state"] is None
+    cp = json.loads((run_dir / "checkpoint.json").read_text())
+    assert cp["dr_sessions"]["parts"]["p001|dr-it-1"]["settled"] == {}
+    assert set(_targets(run_dir)) == {20.0}
+
+
+def test_r2_02_future_effective_rejected_then_legal_retry(tmp_path):
+    """effective_from_s in the future: explicit reject, zero protocol or
+    physical side effect; a properly-dated retry still works."""
+    script = {"p001": {
+        600: [{"rid": "acc-early", "action": "accept_dr",
+               "effective_from_s": 1500}],
+        1200: [{"rid": "acc-legal", "action": "accept_dr"}],
+    }}
+    status, run_dir = _run_explicit(tmp_path, script)
+    assert status["status"] == "completed"
+    outcomes = _outcomes(run_dir)
+    early = [o for o in outcomes if o["request_id"] == "acc-early"]
+    assert early[0]["status"] == "rejected"
+    assert early[0]["reason_code"] == "not_yet_effective"
+    legal = [o for o in outcomes if o["request_id"] == "acc-legal"]
+    assert legal[0]["reason_code"] == "dr_accepted"
+    comps = [o for o in outcomes
+             if o["requested_action"].get("reason_code")
+             == "dr_participation"]
+    assert len(comps) == 1          # only the legal retry minted control
+    # nothing applied before the legal accept's tick
+    targets = _targets(run_dir)
+    assert 18.0 in targets and targets[-1] == 20.0
+
+
+def test_r2_02_expired_valid_until_rejected(tmp_path):
+    script = {"p001": {
+        900: [{"rid": "acc-late", "action": "accept_dr",
+               "valid_until_s": 300}],
+    }}
+    status, run_dir = _run_explicit(tmp_path, script)
+    assert status["status"] == "completed"
+    outcomes = _outcomes(run_dir)
+    late = [o for o in outcomes if o["request_id"] == "acc-late"]
+    assert late[0]["status"] == "rejected"
+    assert late[0]["reason_code"] == "expired_request"
+    assert set(_targets(run_dir)) == {20.0}
+
+
+# -------------------------------------------------------------- DR-R2-03 --
+
+def test_r2_03_confirmed_record_survives_bad_resubmission(tmp_path):
+    """Accept under rid 'shared' at 600; same rid + wrong household at
+    900; replay of the ORIGINAL accept at 1200 must still return the
+    stored dr_accepted — never an identity conflict."""
+    script = {"p001": {
+        600: [{"rid": "shared", "action": "accept_dr"}],
+        900: [{"rid": "shared", "action": "accept_dr",
+               "household_id": "foreign-hh"}],
+        1200: [{"rid": "shared", "action": "accept_dr"}],
+    }}
+    status, run_dir = _run_explicit(tmp_path, script)
+    assert status["status"] == "completed"
+    outcomes = _outcomes(run_dir)
+    accs = [o for o in outcomes
+            if o["requested_action"]["action_type"] == "accept_dr"]
+    assert [o["status"] for o in accs] == \
+        ["accepted", "rejected", "accepted"]
+    assert accs[1]["reason_code"] == "request_id_conflict"
+    assert accs[2]["reason_code"] == "dr_accepted"
+    comps = [o for o in outcomes
+             if o["requested_action"].get("reason_code")
+             == "dr_participation"]
+    assert len(comps) == 1          # no second companion from replays

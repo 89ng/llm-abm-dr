@@ -54,6 +54,19 @@ _SETPOINT_MIN_C = 5.0
 _SETPOINT_MAX_C = 30.0
 
 
+def batch_matches_snapshot(
+        decisions: DecisionBatch, snapshot: ObservationBatch) -> bool:
+    """Single shared batch-admission rule (DR-R2-01): the batch envelope
+    must match the frozen observation on ALL identity fields — runner,
+    DR session manager and resolver all use this one check so no path
+    can admit a batch that another rejected."""
+    return (
+        decisions.run_id == snapshot.run_id
+        and decisions.tick_id == snapshot.tick_id
+        and decisions.snapshot_id == snapshot.snapshot_id
+        and decisions.elapsed_s == snapshot.elapsed_s)
+
+
 class ActionResolverSkeleton:
     """Deterministic resolver; satisfies contracts.ActionResolver protocol."""
 
@@ -94,10 +107,9 @@ class ActionResolverSkeleton:
         # 0) snapshot/version validation (spec step 4): a decision batch that
         # does not match the frozen snapshot is never applied. The envelope
         # schema_version is enforced by pydantic at construction; run/tick/
-        # snapshot alignment is checked here.
-        if (decisions.snapshot_id != snapshot.snapshot_id
-                or decisions.tick_id != snapshot.tick_id
-                or decisions.run_id != snapshot.run_id):
+        # snapshot/elapsed alignment is the shared batch_matches_snapshot
+        # rule — identical to the DR protocol layer's admission check.
+        if not batch_matches_snapshot(decisions, snapshot):
             for d in decisions.decisions:
                 outcomes.append(self._outcome(
                     d, OutcomeStatus.REJECTED, "snapshot_mismatch"))
@@ -114,6 +126,12 @@ class ActionResolverSkeleton:
                     d, OutcomeStatus.REJECTED, "decision_not_ready"))
             elif d.effective_from_s is not None and d.effective_from_s < snapshot.elapsed_s:
                 outcomes.append(self._outcome(d, OutcomeStatus.REJECTED, "stale_tick"))
+            elif d.effective_from_s is not None and d.effective_from_s > snapshot.elapsed_s:
+                # future-dated requests are never silently re-dated to now
+                # (DR-R2-02); the id is not consumed so a submission at its
+                # due tick is still legal
+                outcomes.append(self._outcome(
+                    d, OutcomeStatus.REJECTED, "not_yet_effective"))
             elif d.request_id in self._seen_request_ids:
                 outcomes.append(self._outcome(d, OutcomeStatus.DUPLICATE, "duplicate_request_id"))
             else:
@@ -218,7 +236,9 @@ class ActionResolverSkeleton:
     ) -> tuple[ValidatedControls, list[ActionOutcome]]:
         controls = ValidatedControls(
             schema_version=CONTRACT_VERSION,
-            run_id=decisions.run_id,
+            # the control package always carries the frozen coordinator
+            # identity, never a (possibly foreign) resident batch's
+            run_id=snapshot.run_id,
             tick_id=snapshot.tick_id,
             elapsed_s=snapshot.elapsed_s,
             snapshot_id=snapshot.snapshot_id,

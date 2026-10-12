@@ -607,3 +607,126 @@ def test_dr05_invalid_direction_rejected_not_raised():
     assert outs[0].reason_code == "dr_invalid_spec"
     assert not [d for d in fwd
                 if d.action_type == ActionType.REQUEST_LOCAL_SETPOINT]
+
+
+# ============================================================ DR-R2-02 ===
+
+def test_r2_02_invalid_direction_leaves_participation_untouched():
+    """Invalid spec rejects BEFORE any commit: status stays offered,
+    no settled record, no log entry, no companion."""
+    m = DRSessionManager(RUN)
+    ev = dict(EVENT, direction="bogus")
+    m.sync([ev], 100, ["p1"], {"p1": "h0"}, {"h0": 20.0})
+    part = m.parts[("p1", "ev1")]
+    fwd, outs = _proc(m, [_dec("p1", ActionType.ACCEPT_DR, "r1")],
+                      _obs(), {"h0": 20.0})
+    assert outs[0].status == OutcomeStatus.REJECTED
+    assert outs[0].reason_code == "dr_invalid_spec"
+    assert not [d for d in fwd
+                if d.action_type == ActionType.REQUEST_LOCAL_SETPOINT]
+    assert part.status == "offered"
+    assert part.settled == {}
+    assert part.control_state is None
+    # a corrected direction on a DIFFERENT event still works — the bad
+    # spec never poisoned the manager
+    ev2 = dict(EVENT, event_id="ev2")
+    m.sync([ev2], 150, ["p1"], {"p1": "h0"}, {"h0": 20.0})
+    comps, outs2 = _comp_of(
+        m, [_dec("p1", ActionType.ACCEPT_DR, "r2", ev="ev2")],
+        _obs(elapsed=150), {"h0": 20.0})
+    assert outs2[0].reason_code == "dr_accepted" and comps
+
+
+def test_r2_02_future_effective_rejected_no_side_effect():
+    m = _mgr()
+    d = _dec("p1", ActionType.ACCEPT_DR, "r-future", effective_from_s=900)
+    _, outs = _proc(m, [d], _obs(), {"h0": 20.0})
+    assert outs[0].status == OutcomeStatus.REJECTED
+    assert outs[0].reason_code == "not_yet_effective"
+    assert m.parts[("p1", "ev1")].status == "offered"
+    assert "r-future" not in m._by_request
+    # a legal retry under the same id at a valid tick is evaluated fresh
+    _, outs2 = _proc(m, [_dec("p1", ActionType.ACCEPT_DR, "r-future")],
+                     _obs(), {"h0": 20.0})
+    assert outs2[0].reason_code == "dr_accepted"
+
+
+def test_r2_02_valid_until_expired_rejected():
+    m = _mgr()
+    d = _dec("p1", ActionType.ACCEPT_DR, "r-old", valid_until_s=50)
+    _, outs = _proc(m, [d], _obs(), {"h0": 20.0})
+    assert outs[0].reason_code == "expired_request"
+    assert m.parts[("p1", "ev1")].status == "offered"
+
+
+# ============================================================ DR-R2-03 ===
+# A confirmed request record can never be overwritten by a mismatched
+# re-submission — regardless of WHICH field changed.
+
+def _replay_after_corruption(corrupt_kw):
+    m = _mgr()
+    _, o1 = _proc(m, [_dec("p1", ActionType.ACCEPT_DR, "shared")],
+                  _obs(), {"h0": 20.0})
+    assert o1[0].reason_code == "dr_accepted"
+    _, o2 = _proc(m, [_dec("p1", ActionType.ACCEPT_DR, "shared",
+                           **corrupt_kw)], _obs(), {"h0": 18.0})
+    assert o2[0].status == OutcomeStatus.REJECTED
+    # the original record survived: replay still returns the acceptance
+    _, o3 = _proc(m, [_dec("p1", ActionType.ACCEPT_DR, "shared")],
+                  _obs(), {"h0": 18.0})
+    assert o3[0].reason_code == "dr_accepted"
+    return m
+
+
+def test_r2_03_wrong_household_cannot_overwrite_record():
+    m = _replay_after_corruption({"hid": "h9"})
+    assert m._by_request["shared"]["fp"][0] == "p1"
+    assert m._by_request["shared"]["fp"][1] == "h0"  # original intact
+
+
+def test_r2_03_different_person_cannot_overwrite_record():
+    # a second known person re-using the same rid
+    m2 = _mgr(pids=("p1", "p2"))
+    _, o1 = _proc(m2, [_dec("p1", ActionType.ACCEPT_DR, "shared")],
+                  _obs(pids=("p1", "p2")), {"h0": 20.0})
+    assert o1[0].reason_code == "dr_accepted"
+    _, o2 = _proc(m2, [_dec("p2", ActionType.ACCEPT_DR, "shared",
+                            hid="h1")],
+                  _obs(pids=("p1", "p2")), {"h0": 18.0})
+    assert o2[0].status == OutcomeStatus.REJECTED
+    _, o3 = _proc(m2, [_dec("p1", ActionType.ACCEPT_DR, "shared")],
+                  _obs(), {"h0": 18.0})
+    assert o3[0].reason_code == "dr_accepted"
+
+
+def test_r2_03_event_action_value_unit_variants_preserved():
+    for kw in ({"ev": "evX"},
+               {"value": 9.9, "unit": "K"},
+               {"unit": "degC", "value": 15.0}):
+        _replay_after_corruption(kw)
+
+
+def test_r2_03_unknown_person_submission_does_not_seal_rid():
+    """An unknown-person submission never mints a record — a later legal
+    request under the same id is evaluated fresh, not conflicted."""
+    m = _mgr()
+    _, outs = _proc(m, [_dec("ghost", ActionType.ACCEPT_DR, "shared")],
+                    _obs(), {"h0": 20.0})
+    assert outs[0].reason_code == "unknown_person"
+    _, outs2 = _proc(m, [_dec("p1", ActionType.ACCEPT_DR, "shared")],
+                     _obs(), {"h0": 20.0})
+    assert outs2[0].reason_code == "dr_accepted"
+
+
+def test_r2_03_record_protection_survives_checkpoint():
+    m = _replay_after_corruption({"hid": "h9"})
+    snap = m.snapshot()
+    m2 = DRSessionManager(RUN)
+    m2.restore(snap)
+    # after resume: corrupt resubmission still conflict, replay still ok
+    _, oc = _proc(m2, [_dec("p1", ActionType.ACCEPT_DR, "shared",
+                            hid="h9")], _obs(), {"h0": 18.0})
+    assert oc[0].reason_code == "request_id_conflict"
+    _, ok = _proc(m2, [_dec("p1", ActionType.ACCEPT_DR, "shared")],
+                  _obs(), {"h0": 18.0})
+    assert ok[0].reason_code == "dr_accepted"

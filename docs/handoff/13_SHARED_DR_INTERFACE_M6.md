@@ -7,8 +7,8 @@ analysis — and MUST NOT implement a second DR execution layer.
 
 ## Fixed commits
 
-- main: `9dc9ebf` — round-1 shared DR (`519526f`, `f2ac570`, `21e9028`)
-  + round-2 DR-01..DR-05 repair on top of `21e9028`
+- main: `6865e53` rounds 1+2 (DR-01..05) + pending round-3 commit for
+  DR-R2-01..03 (see git log; this file ships inside the round-3 commit)
 - vendor `agentsociety_v1`: `e3479ee` (unchanged)
 
 ## What changed (public contracts)
@@ -57,15 +57,25 @@ analysis — and MUST NOT implement a second DR execution layer.
   same id + same fingerprint => stored outcome replayed;
   same id + different fingerprint => `request_id_conflict` reject;
   a settled action re-submitted under a NEW id => `DUPLICATE`.
-- Batch admission BEFORE any side effect (DR-01): the protocol layer
-  validates the batch envelope (run/tick/snapshot/elapsed vs the frozen
-  observation), `decision_status==READY` (non-ready decisions pass to
-  the resolver untouched), temporal validity
+- Batch admission BEFORE any side effect (DR-01/R2): ONE shared rule
+  `batch_matches_snapshot` (run/tick/snapshot/elapsed vs the frozen
+  observation) is used identically by runner, protocol layer and
+  resolver. `decision_status==READY` (non-ready decisions pass to the
+  resolver untouched), temporal validity
   (`effective_from_s < elapsed` => `stale_tick`;
-  `valid_until_s <= elapsed` => `expired_request`), and person +
+  `effective_from_s > elapsed` => `not_yet_effective` — never re-dated
+  to now; `valid_until_s <= elapsed` => `expired_request`), and person +
   household binding (`unknown_person` / `binding_mismatch`).
-  Envelope/temporal rejects are NOT recorded in the replay table, so a
-  legitimate later retry re-evaluates cleanly.
+  Fingerprint replay/conflict runs BEFORE binding so a corrupt
+  re-submission can never overwrite a confirmed record; envelope,
+  temporal and identity rejects are NOT recorded in the replay table,
+  so a legitimate later retry re-evaluates cleanly.
+  ValidatedControls always carry the coordinator (observation)
+  identity, never a foreign resident batch's.
+- Accept commit atomicity (DR-R2-02): spec validation (direction,
+  magnitude, target computation) completes BEFORE status/settled/log/
+  baseline/confirmed fields move — an invalid spec rejects with
+  `dr_invalid_spec` and leaves participation `offered`.
 - Protocol outcomes: `accepted` (confirmation, NOT physical execution)
   with `dr_accepted|dr_declined|dr_withdrawn`; `rejected` with
   `no_permission|dr_not_offered|dr_event_expired|dr_overlap|

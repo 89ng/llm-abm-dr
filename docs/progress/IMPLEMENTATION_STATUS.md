@@ -41,3 +41,4 @@ ready_for_codex_review / codex_approved / blocked。
 - 模拟时间 int elapsed_s；区间 [t, t+dt)；时区 Europe/Zurich。
 - 密钥仅环境变量；日志/manifest 不得含 secret。
 - data/local 只读；派生数据写 data/local/derived（绑定源 hash）。
+| M6 共享DR三轮修复 DR-R2-01..03 | 协调者 | ready_for_codex_review | 0.1 | 见下方提交 | 全量 635 passed | — | R2-01 统一批次准入（batch_matches_snapshot 三处共用、resolver 补 elapsed、ValidatedControls 恒用协调器身份）；R2-02 校验后原子提交（非法 direction 无 accepted 残余、future→not_yet_effective 不改写时刻）；R2-03 指纹先于绑定且身份/时效/envelope 拒绝不覆盖已确认记录；Codex supplement+edge 探针全转好（outputs/dr_fix_verify/r2/）；原 10 协议+物理+boundary 探针与 no_dr 逐位一致；真实 DR 阶段 C 仍待 Codex 验收后主持 |

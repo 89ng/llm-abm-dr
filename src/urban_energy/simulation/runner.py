@@ -47,7 +47,7 @@ from ..contracts import (
 from ..comfort.evaluator import ComfortEvaluator, ComfortSegment, PersonComfortProfile
 from ..parameters.thermal import params_from_scenario
 from ..thermal.backend import ThermalBackend, initial_state_from_scenario
-from .action_resolver import ActionResolverSkeleton
+from .action_resolver import ActionResolverSkeleton, batch_matches_snapshot
 from .dr_session import DRSessionManager
 from .sources import make_behavior_source
 
@@ -963,11 +963,7 @@ async def run_closed_loop(
             # resident batch can never mint or consume coordinator work:
             # companions then resolve in their own coordinator batch with
             # a correct, traceable current-batch identity (DR-01).
-            env_ok = (
-                decisions.run_id == obs.run_id
-                and decisions.tick_id == obs.tick_id
-                and decisions.snapshot_id == obs.snapshot_id
-                and decisions.elapsed_s == obs.elapsed_s)
+            env_ok = batch_matches_snapshot(decisions, obs)
             if env_ok:
                 decisions.decisions = resident_fwd + companions
                 controls, dev_outcomes = resolver.resolve(

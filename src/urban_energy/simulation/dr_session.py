@@ -74,6 +74,7 @@ from ..contracts.enums import (
     PolicyKind,
 )
 from ..contracts.observation import DRSpec, ObservationBatch
+from .action_resolver import batch_matches_snapshot
 
 # participation statuses (DRSpec.status projection)
 DR_OFFERED = "offered"
@@ -308,12 +309,8 @@ class DRSessionManager:
         always carry a correct, traceable coordinator batch identity.
         """
         obs_by_person = {p.person_id: p for p in obs.persons}
-        env_ok = (
-            batch.run_id == obs.run_id
-            and batch.tick_id == obs.tick_id
-            and batch.snapshot_id == obs.snapshot_id
-            and batch.elapsed_s == obs.elapsed_s
-        )
+        # shared single admission rule — identical to runner + resolver
+        env_ok = batch_matches_snapshot(batch, obs)
         elapsed = obs.elapsed_s
         forwarded: list[Decision] = []
         companions: list[Decision] = list(self._queued)
@@ -352,31 +349,36 @@ class DRSessionManager:
         if not batch_env_ok:
             return self._reject(d, "snapshot_mismatch", store=False), None
 
-        # 2) person + household binding
-        person_obs = obs_by_person.get(d.person_id)
-        if person_obs is None:
-            return self._reject(d, "unknown_person"), None
-        if d.household_id != person_obs.household_id:
-            return self._reject(d, R_BINDING), None
-
-        # 3) idempotent replay / identity conflict (DR-04) — before any
-        #    temporal check so a transport retry of a CONFIRMED request
-        #    replays its result even when resubmitted late
+        # 2) idempotent replay / identity conflict (DR-04/DR-R2-03) —
+        #    BEFORE person/binding so a corrupt re-submission under a
+        #    confirmed request id can never overwrite the stored record;
+        #    the conflict reject itself is never stored either
         fp = _fingerprint(d)
         rec = self._by_request.get(d.request_id)
         if rec is not None:
             if tuple(rec["fp"]) == fp:
                 return rec["outcome"].model_copy(), None
-            # the conflicting submission is rejected but must NOT
-            # overwrite the original fingerprint — a legit replay of the
-            # first request keeps working
             return self._reject(d, R_ID_CONFLICT, store=False), None
 
+        # 3) person + household binding — identity failures never mint a
+        #    request record, so a later legal submission under the same
+        #    (previously misused) id is still evaluated fresh
+        person_obs = obs_by_person.get(d.person_id)
+        if person_obs is None:
+            return self._reject(d, "unknown_person", store=False), None
+        if d.household_id != person_obs.household_id:
+            return self._reject(d, R_BINDING, store=False), None
+
         # 4) temporal validity (instance-level; never stored — a legal
-        #    retry of the same logical request re-evaluates cleanly)
+        #    retry of the same logical request re-evaluates cleanly).
+        #    Future-dated requests are rejected, never re-dated to now
+        #    (DR-R2-02); when due, the same submission evaluates again.
         if (d.effective_from_s is not None
                 and d.effective_from_s < elapsed):
             return self._reject(d, "stale_tick", store=False), None
+        if (d.effective_from_s is not None
+                and d.effective_from_s > elapsed):
+            return self._reject(d, "not_yet_effective", store=False), None
         if (d.valid_until_s is not None
                 and d.valid_until_s <= elapsed):
             return self._reject(d, "expired_request", store=False), None
@@ -425,7 +427,12 @@ class DRSessionManager:
         if action == ActionType.ACCEPT_DR:
             if self._has_other_active(pid, part.event_id):
                 return self._reject(d, R_OVERLAP), None
-            return self._accept(d, part, elapsed, current_targets, fp)
+            try:
+                return self._accept(d, part, elapsed, current_targets, fp)
+            except ValueError:
+                # validate-before-commit (DR-R2-02): a malformed spec
+                # rejects the request without leaving "accepted" residue
+                return self._reject(d, R_INVALID_SPEC), None
         if action == ActionType.DECLINE_DR:
             part.status = DR_DECLINED
             part.settled[action.value] = d.request_id
@@ -446,14 +453,10 @@ class DRSessionManager:
         current_targets: dict[str, float | None],
         fp: tuple,
     ) -> tuple[ActionOutcome | None, Decision | None]:
-        part.status = DR_ACCEPTED
-        part.settled[ActionType.ACCEPT_DR.value] = d.request_id
-        part.note(elapsed, "accepted")
         spec = part.spec
         offered = spec.get("offered_delta_K")
         offered = abs(offered) if offered is not None else None
         baseline = current_targets.get(part.household_id)
-        part.baseline_target_C = baseline
 
         # resident's tolerated magnitude (unit K) or explicit target (degC)
         req_delta: float | None = None
@@ -472,11 +475,10 @@ class DRSessionManager:
         else:
             bound = req_delta
 
-        try:
-            sign = _direction_sign(spec.get("direction"))
-        except ValueError:
-            part.control_state = "failed:invalid_direction"
-            return self._reject(d, R_INVALID_SPEC), None
+        # spec validation BEFORE any participation commit (DR-R2-02):
+        # direction must resolve; anything else needed for the control
+        # math is computed first so a failure leaves zero state
+        sign = _direction_sign(spec.get("direction"))
 
         target: float | None = None
         delta: float | None = None
@@ -498,6 +500,13 @@ class DRSessionManager:
             if delta is not None and baseline is not None:
                 target = baseline + sign * delta
 
+        # all spec/time/magnitude checks passed — commit the participation
+        # atomically: status, settled record, log, frozen baseline and the
+        # confirmed values move together (DR-R2-02)
+        part.status = DR_ACCEPTED
+        part.settled[ActionType.ACCEPT_DR.value] = d.request_id
+        part.note(elapsed, "accepted")
+        part.baseline_target_C = baseline
         part.confirmed_delta_K = delta
         part.confirmed_target_C = target
         if target is None or baseline is None:
