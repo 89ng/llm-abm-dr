@@ -96,10 +96,41 @@ async def test_original_profile_full_call_surface():
 
 
 @pytest.mark.anyio
-async def test_omitted_optionals_absent_not_null():
-    """Defaults map to 'unset': absent from the body, never null."""
+async def test_omitted_optionals_verbatim_null_by_default():
+    """Vendored byte-parity: unset scalar optionals serialize as JSON
+    null on the wire (the vendored actor's original request form)."""
     ep = ScriptedEndpoint()
     client = make_client(ep)
+    llm = make_adapter(client)
+    try:
+        await llm.atext_request(DIALOG)
+        body = ep.requests[0]
+        for key in (
+            "response_format",
+            "tools",
+            "tool_choice",
+            "thinking",
+            "chat_template_kwargs",
+        ):
+            assert key not in body, key
+        # the four scalar optionals go out verbatim as null
+        for key in (
+            "max_tokens",
+            "top_p",
+            "frequency_penalty",
+            "presence_penalty",
+        ):
+            assert key in body and body[key] is None, key
+        assert body["messages"] == DIALOG
+    finally:
+        await release(client)
+
+
+@pytest.mark.anyio
+async def test_omit_none_optionals_absent_not_null():
+    """The allowlisted opt-out omits the four unset scalars entirely."""
+    ep = ScriptedEndpoint()
+    client = make_client(ep, omit_none_optionals=True)
     llm = make_adapter(client)
     try:
         await llm.atext_request(DIALOG)
@@ -236,8 +267,9 @@ async def test_smoke_override_deep_merge_caller_wins():
         }
         assert llm._log_list[0]["sent_overrides"] == {}
 
-        await llm.atext_request(DIALOG, provider_options={"seed": 7})
-        assert ep.requests[1]["seed"] == 7
+        await llm.atext_request(
+            DIALOG, provider_options={"custom_flag": 7})
+        assert ep.requests[1]["custom_flag"] == 7
         assert ep.requests[1]["chat_template_kwargs"] == {
             "enable_thinking": False
         }
@@ -354,7 +386,7 @@ async def test_attempt_gate_fires_once_per_attempt_1based():
     ep = ScriptedEndpoint(lambda b, r: next(seq))
     client = make_client(
         ep,
-        attempt_gate=lambda i, est: seen.append((i, est)),
+        attempt_gate=lambda i, est, res: seen.append((i, est)),
         retry=RetryPolicy(max_attempts=3, base_backoff_s=0.001),
         deadline_s=5.0,
     )
@@ -372,7 +404,7 @@ async def test_attempt_gate_budget_abort_one_record():
     class TokenBudgetExceeded(RuntimeError):
         pass
 
-    def gate(i, est):
+    def gate(i, est, res):
         raise TokenBudgetExceeded("token budget spent")
 
     ep = ScriptedEndpoint()

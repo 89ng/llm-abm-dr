@@ -41,6 +41,12 @@ class LLMCallRecord:
     input_tokens: int = 0
     output_tokens: int = 0
     cached_input_tokens: int = 0
+    # conservative input estimate passed to the attempt gate + which
+    # estimator produced it ("" / 0 when no gate is configured)
+    input_tokens_est: int = 0
+    estimator: str = ""
+    # provider's stop reason on success (choices[0].finish_reason)
+    finish_reason: str | None = None
     error_kind: str | None = None  # e.g. http_429, timeout_error, cancelled
     error_status: int | None = None
     provider_options_sent: dict[str, Any] = field(default_factory=dict)
