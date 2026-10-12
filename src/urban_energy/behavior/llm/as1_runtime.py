@@ -317,11 +317,13 @@ class _StreamCompatVectorStore(_CompatVectorStore):
     latent vendor mismatch, not a semantic change.
     """
 
-    async def add_documents(self, documents, extra_tags=None):
+    async def add_documents(self, documents, extra_tags=None,
+                            document_ids=None):
         tags = {"type": "stream"}
         if extra_tags:
             tags.update(extra_tags)
-        return await super().add_documents(documents, extra_tags=tags)
+        return await super().add_documents(
+            documents, extra_tags=tags, document_ids=document_ids)
 
 
 class _NullEconomyClient:
@@ -2056,6 +2058,7 @@ class AS1ResidentPolicy:
                 for n in stream_mem._memories:
                     await stream_mem._vectorstore.add_documents(
                         documents=[n.description],
+                        document_ids=[f"stream-node-{n.id}"],
                         extra_tags={
                             "topic": n.topic,
                             "day": n.day,

@@ -665,6 +665,65 @@ def test_as1_memory_search_after_snapshot_restore(tmp_path):
         policy.close()
 
 
+def test_as1_same_text_events_keep_independent_indexes(tmp_path):
+    """R4-01: three same-text stream events (activity×2, cognition×1) get
+    three independent index entries — identity-bound point ids keyed by
+    the persistent memory-node id; restore re-embeds to the same ids."""
+    policy = _policy(tmp_path)
+    try:
+        agent = policy._agents["1"]
+        policy.advance(_obs(elapsed=0, tick=0))  # populate status position
+        text = "R4_REPEAT_SENTINEL identical text"
+        for i, (tick, topic) in enumerate(
+                [(0, "activity"), (1, "activity"), (2, "cognition")]):
+            policy.environment.set_tick(tick * 300)
+            policy._loop.run(agent.memory.stream.add(topic, text))
+
+        store = agent.memory.stream._vectorstore
+        # every stream node — including the agent's own forward()-written
+        # memories — has its own index; my three same-text adds contribute
+        # three MORE points, not one upsert
+        n_nodes = len(agent.memory.stream._memories)
+        assert store._client.count("documents").count == n_nodes, (
+            "one index per memory event, even with identical text")
+        acts = policy._loop.run(
+            agent.memory.stream.search(text, topic="activity"))
+        assert acts.count(text) == 2, (
+            "both same-text activity events must be retrievable")
+        cog = policy._loop.run(
+            agent.memory.stream.search(text, topic="cognition"))
+        assert text in cog
+        # resident isolation
+        other = policy._loop.run(
+            policy._agents["2"].memory.stream.search(text))
+        assert text not in other
+        # re-adding the SAME event is idempotent (no duplicate index)
+        before = store._client.count("documents").count
+        n0 = agent.memory.stream._memories[0]
+        policy._loop.run(store.add_documents(
+            documents=[n0.description],
+            document_ids=[f"stream-node-{n0.id}"],
+            extra_tags={"topic": n0.topic, "day": n0.day, "time": n0.t}))
+        assert store._client.count("documents").count == before
+
+        # snapshot/restore: same nodes, same ids, same indexes
+        snap = policy.snapshot()
+        policy2 = _policy(tmp_path)
+        try:
+            policy2.restore(snap)
+            a2 = policy2._agents["1"]
+            st2 = a2.memory.stream._vectorstore
+            assert st2._client.count("documents").count == len(
+                a2.memory.stream._memories)
+            acts2 = policy2._loop.run(
+                a2.memory.stream.search(text, topic="activity"))
+            assert acts2.count(text) == 2
+        finally:
+            policy2.close()
+    finally:
+        policy.close()
+
+
 def test_as1_pending_offer_survives_snapshot_restore(tmp_path):
     """R2-03: a pending (unexhausted) offer is snapshotted with its
     attempt counter; a restored policy retries with the same request_id."""

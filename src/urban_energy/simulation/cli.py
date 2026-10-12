@@ -31,25 +31,53 @@ def _git_head(root: Path) -> str | None:
 
 
 def _write_manifest(run_dir: Path, config_path: Path,
-                    scenario, wiring: dict) -> None:
+                    scenario, wiring: dict,
+                    input_base: Path | None = None,
+                    repo_root: Path | None = None) -> None:
+    """Write run manifest incl. SHA-256 of every DECLARED+CONSUMED input.
+
+    ``input_base``/``repo_root`` are the resolution bases the run itself
+    used (the ORIGINAL config dir for benchmark arms — the frozen
+    effective_config lives in the run dir, but the declared paths were
+    resolved against the base config). A declared input that cannot be
+    resolved+hashed is an error, never a silent omission (R4-02).
+    """
+    from ..config import resolve_path
     cfg_bytes = Path(config_path).read_bytes()
+    base = Path(input_base) if input_base is not None \
+        else Path(config_path).parent
+    root = Path(repo_root) if repo_root is not None \
+        else _repo_root(Path(config_path))
     input_hashes: dict[str, str] = {}
+    unresolved: list[str] = []
+
+    declared_inputs: list[tuple[str, str]] = []
     src = wiring.get("source")
     if isinstance(src, dict) and src.get("path"):
-        from ..config import resolve_path
-        p = resolve_path(src["path"], Path(config_path).parent,
-                         _repo_root(Path(config_path)))
-        if Path(p).exists():
-            input_hashes[str(src["path"])] = hashlib.sha256(
-                Path(p).read_bytes()).hexdigest()
+        declared_inputs.append(("source.path", str(src["path"])))
     epw_path = getattr(getattr(scenario, "weather", None), "epw_path", None)
     if epw_path:
-        from ..config import resolve_path
-        p = resolve_path(epw_path, Path(config_path).parent,
-                         _repo_root(Path(config_path)))
-        if Path(p).exists():
-            input_hashes[str(epw_path)] = hashlib.sha256(
-                Path(p).read_bytes()).hexdigest()
+        declared_inputs.append(("weather.epw_path", str(epw_path)))
+    pol = wiring.get("policy")
+    persona = pol.get("persona") if isinstance(pol, dict) else None
+    if isinstance(persona, dict) and persona.get("path"):
+        declared_inputs.append(("policy.persona.path", str(persona["path"])))
+
+    for label, declared in declared_inputs:
+        try:
+            resolved = resolve_path(declared, base, root)
+        except Exception as e:
+            unresolved.append(f"{label}={declared!r} resolve failed: {e}")
+            continue
+        if not Path(resolved).exists():
+            unresolved.append(f"{label}={declared!r} -> {resolved} missing")
+            continue
+        input_hashes[str(resolved)] = hashlib.sha256(
+            Path(resolved).read_bytes()).hexdigest()
+    if unresolved:
+        raise ValueError(
+            "manifest cannot record declared input hashes: "
+            + "; ".join(unresolved))
     manifest = {
         "schema_version": CONTRACT_VERSION,
         "run_id": scenario.run_id,
@@ -292,7 +320,8 @@ def benchmark_offline(config_path: str) -> int:
         eff_path = run_dir / "effective_config.yaml"
         eff_path.write_text(yaml.safe_dump(
             arm_cfg, sort_keys=False), encoding="utf-8")
-        _write_manifest(run_dir, eff_path, arm_scenario, arm)
+        _write_manifest(run_dir, eff_path, arm_scenario, arm,
+                        input_base=cfg.parent, repo_root=root)
         try:
             status = asyncio.run(run_closed_loop(
                 scenario=arm_scenario, wiring=arm, run_dir=run_dir,

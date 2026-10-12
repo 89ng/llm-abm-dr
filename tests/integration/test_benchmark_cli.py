@@ -270,3 +270,52 @@ def test_frozen_config_resolves_input_paths(tmp_path, monkeypatch):
     assert Path(frozen_path) == personas.resolve()
     # resume from inside the arm dir resolves the original input file
     assert resume_offline(str(arms[0])) == 0
+
+
+def test_manifest_records_consumed_input_hashes(tmp_path):
+    """R4-02: _write_manifest hashes every declared+consumed input resolved
+    against the run's ORIGINAL config dir — relative, @root and absolute
+    spellings of the same file hash identically, and an unresolvable
+    declared input is an explicit error, never a silent skip."""
+    import hashlib
+    from urban_energy.simulation.cli import _write_manifest
+
+    data = tmp_path / "trace.csv"
+    data.write_text("t,a\n0,1\n")
+    expected = hashlib.sha256(data.read_bytes()).hexdigest()
+    scenario = ScenarioConfig.model_validate(SCENARIO)
+    run_dir = tmp_path / "r"
+    run_dir.mkdir()
+    eff = run_dir / "effective_config.yaml"
+    eff.write_text("scenario: {}\n")
+
+    for spelling in ("trace.csv", str(data)):
+        wiring = {"policy": "survey_feedback_v0",
+                  "source": {"kind": "archived_trace", "path": spelling}}
+        _write_manifest(run_dir, eff, scenario, wiring,
+                        input_base=tmp_path, repo_root=REPO)
+        man = json.loads((run_dir / "manifest.json").read_text())
+        assert man["input_hashes"] == {str(data.resolve()): expected}, (
+            f"{spelling}: {man['input_hashes']}")
+
+    # @root spelling of the repo fixture resolves through repo_root
+    root_file = REPO / "data" / "fixtures" / "synthetic" / "personas" / \
+        "two_residents.json"
+    wiring = {"policy": {"kind": "llm",
+                         "persona": {"path": "@root/data/fixtures/"
+                                     "synthetic/personas/"
+                                     "two_residents.json"}},
+              "source": "synthetic_constant"}
+    _write_manifest(run_dir, eff, scenario, wiring,
+                    input_base=tmp_path, repo_root=REPO)
+    man = json.loads((run_dir / "manifest.json").read_text())
+    assert man["input_hashes"][str(root_file.resolve())] == \
+        hashlib.sha256(root_file.read_bytes()).hexdigest()
+
+    # a declared input that cannot be resolved is an error, not {}
+    with pytest.raises(ValueError, match="cannot record declared input"):
+        _write_manifest(
+            run_dir, eff, scenario,
+            {"policy": "survey_feedback_v0",
+             "source": {"kind": "archived_trace", "path": "missing.csv"}},
+            input_base=tmp_path, repo_root=REPO)
