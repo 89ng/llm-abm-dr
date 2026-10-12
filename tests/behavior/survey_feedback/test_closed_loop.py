@@ -214,11 +214,20 @@ class TestDRClosedLoopScenario:
         i_acc = kinds.index(ActionType.ACCEPT_DR)
         i_wd = kinds.index(ActionType.WITHDRAW_DR)
         assert i_acc < i_wd
-        # setpoint lowered on accept, restored after event
-        sp = [d for d in res.decisions
-              if d.action_type == ActionType.REQUEST_LOCAL_SETPOINT]
-        assert sp[0].requested_value == pytest.approx(18.0)
-        assert sp[-1].requested_value == pytest.approx(20.0)
+        # the shared DR layer lowered the target on accept and restored
+        # the frozen baseline on withdraw — through its own companion
+        # outcomes (dr_participation / dr_revoke), not policy decisions
+        comp = [oc for oc in res.outcomes
+                if oc.requested_action.reason_code
+                in ("dr_participation", "dr_revoke")]
+        assert comp[0].requested_action.reason_code == "dr_participation"
+        assert comp[0].requested_action.dr_event_id == "dr-evening-1"
+        assert comp[0].applied_action.room_target_C == pytest.approx(18.0)
+        assert comp[-1].requested_action.reason_code == "dr_revoke"
+        assert comp[-1].applied_action.room_target_C == pytest.approx(20.0)
+        assert not any(d.reason_code in ("dr_participation", "dr_revoke",
+                                         "dr_restore_after_withdraw")
+                       for d in res.decisions)
         # comfort degradation preceding the withdraw is visible in trace
         wd_tick = next(r["tick"] for r in res.trace
                        if any(d["action_type"] == "withdraw_dr"

@@ -80,6 +80,16 @@ EQUIPMENT_GATED_ACTIONS: frozenset[ActionType] = frozenset(
     }
 )
 
+# DR protocol actions: bound to the published event id at emit and
+# settled by their protocol ActionOutcome (three-phase responded_dr).
+DR_PROTOCOL_ACTIONS: frozenset[ActionType] = frozenset(
+    {
+        ActionType.ACCEPT_DR,
+        ActionType.DECLINE_DR,
+        ActionType.WITHDRAW_DR,
+    }
+)
+
 # Event types that force a decision checkpoint for the addressed person.
 DEFAULT_TRIGGER_EVENTS = frozenset(
     {
@@ -260,10 +270,10 @@ def _person_due_reasons(
     dr = p.dr_event
     if dr is not None:
         status = (dr.status or "").lower()
-        if status == "offered" and st.responded_dr.get(dr.event_id) not in (
-            "accept_dr",
-            "decline_dr",
-        ):
+        # any non-empty mark — pending, confirmed or rejected — counts as
+        # responded: rejected intents re-engage via the action_rejected
+        # due reason, not by re-offering the event
+        if status == "offered" and not st.responded_dr.get(dr.event_id):
             reasons.append("dr_offered")
         elif status in ("accepted", "active") and cooldown_ok:
             disc = p.comfort_state.continuous_discomfort_s
@@ -366,12 +376,11 @@ def _consume_decision_triggers(
     """
     st.last_decision_elapsed_s = observations.elapsed_s
     st.retry_not_before_elapsed_s = None
-    if action in (
-        ActionType.ACCEPT_DR,
-        ActionType.DECLINE_DR,
-        ActionType.WITHDRAW_DR,
-    ) and p.dr_event is not None:
-        st.responded_dr[p.dr_event.event_id] = action.value
+    if action in DR_PROTOCOL_ACTIONS and p.dr_event is not None:
+        # emit-time intent only: the protocol ActionOutcome settles the
+        # mark in ingest_feedback ("<action>:pending" -> confirmed /
+        # ":rejected"); intent is never recorded as done early.
+        st.responded_dr[p.dr_event.event_id] = f"{action.value}:pending"
     if (
         p.previous_action_outcome is not None
         and p.previous_action_outcome.status == OutcomeStatus.REJECTED
@@ -383,6 +392,39 @@ def _consume_decision_triggers(
             and ev.event_type in cfg.trigger_event_types
         ):
             st.seen_events.add(ev.event_id)
+
+
+def _update_responded_dr_from_outcome(
+    st: "_PersonState", outcome
+) -> None:
+    """Settle a pending DR protocol mark from its ActionOutcome.
+
+    ``ACCEPTED``/``CLIPPED`` confirm the protocol action (NOT physical
+    execution — the shared DR layer emits the companion setpoint);
+    ``REJECTED`` marks the intent rejected; ``DUPLICATE`` is an idempotent
+    replay that leaves the existing mark untouched. The event is bound by
+    ``requested_action.dr_event_id``, falling back to the pending mark
+    for the same action.
+    """
+    action = outcome.requested_action.action_type
+    if action not in DR_PROTOCOL_ACTIONS:
+        return
+    event_id = getattr(outcome.requested_action, "dr_event_id", None)
+    if event_id is None:
+        event_id = next(
+            (
+                eid
+                for eid, v in st.responded_dr.items()
+                if v == f"{action.value}:pending"
+            ),
+            None,
+        )
+    if event_id is None:
+        return
+    if outcome.status in (OutcomeStatus.ACCEPTED, OutcomeStatus.CLIPPED):
+        st.responded_dr[event_id] = action.value
+    elif outcome.status == OutcomeStatus.REJECTED:
+        st.responded_dr[event_id] = f"{action.value}:rejected"
 
 
 def _allowed_actions(
@@ -748,6 +790,12 @@ class LLMResidentPolicy:
                             + cfg.decision_validity_s,
                             reason_code=reasons[0] if reasons else "checkpoint",
                             note=str(args.get("reason", ""))[:240] or None,
+                            dr_event_id=(
+                                p.dr_event.event_id
+                                if action in DR_PROTOCOL_ACTIONS
+                                and p.dr_event is not None
+                                else None
+                            ),
                             policy_kind=self.policy_kind,
                             decision_status=DecisionStatus.READY,
                         )
@@ -818,6 +866,7 @@ class LLMResidentPolicy:
         for outcome in feedback.action_outcomes:
             st = self._state(outcome.requested_action.person_id)
             st.last_outcome_status = outcome.status.value
+            _update_responded_dr_from_outcome(st, outcome)
 
     def snapshot(self) -> dict:
         return {

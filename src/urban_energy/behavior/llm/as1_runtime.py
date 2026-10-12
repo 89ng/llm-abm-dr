@@ -125,12 +125,14 @@ from .as1_bridge import (
 from .persona import PersonaConfig
 from .policy import (
     ComfortPolicyConfig,
+    DR_PROTOCOL_ACTIONS,
     EQUIPMENT_GATED_ACTIONS,
     ROUND1_ACTIONS,
     _PersonState,
     _compute_due_schedule,
     _consume_decision_triggers,
     _extract_profile_ids,
+    _update_responded_dr_from_outcome,
 )
 
 POLICY_VERSION = "as1-comfort-v0.1"
@@ -405,6 +407,27 @@ DEFAULT_AS1_PLAN = {
         {"intention": "Quiet leisure activity", "type": "other"},
     ],
 }
+
+def _bind_dr_event_id(
+    decision: Decision, request: dict, person: PersonObservation
+) -> Decision:
+    """Bind a DR protocol decision to the published event id.
+
+    The observation's published ``dr_event`` is the authoritative binding;
+    the agent's own ``dr_event_id`` JSON field is only a fallback when no
+    event is currently published.
+    """
+    if decision.action_type not in DR_PROTOCOL_ACTIONS:
+        return decision
+    event_id = (
+        person.dr_event.event_id
+        if person.dr_event is not None
+        else request.get("dr_event_id")
+    )
+    if event_id is not None:
+        decision.dr_event_id = str(event_id)
+    return decision
+
 
 # ---------------------------------------------------------------------------
 # AS1 plan state -> canonical activity code mapping (as1_frame, R2-01)
@@ -1222,6 +1245,8 @@ class AS1ResidentPolicy:
                 req["unit"] = str(parsed["unit"])
             elif action == ActionType.REQUEST_LOCAL_SETPOINT.value:
                 req["unit"] = "degC"
+            if parsed.get("dr_event_id") is not None:
+                req["dr_event_id"] = str(parsed["dr_event_id"])
             st.pending_offer = None
             st.retry_not_before_elapsed_s = None
             return req
@@ -1560,9 +1585,12 @@ class AS1ResidentPolicy:
                 "pending_control_request", {}
             )
             try:
-                decision = pending_request_to_decision(
-                    request, obs=observations, person=p,
-                    policy_kind=self.policy_kind,
+                decision = _bind_dr_event_id(
+                    pending_request_to_decision(
+                        request, obs=observations, person=p,
+                        policy_kind=self.policy_kind,
+                    ),
+                    request, p,
                 )
             except Exception as e:  # noqa: BLE001 - surfaced as deferred
                 decisions.append(
@@ -1843,6 +1871,7 @@ class AS1ResidentPolicy:
                 continue
             st = self._persons.setdefault(pid, _PersonState())
             st.last_outcome_status = outcome.status.value
+            _update_responded_dr_from_outcome(st, outcome)
             await agent.memory.status.update(
                 "last_action_outcome",
                 {
