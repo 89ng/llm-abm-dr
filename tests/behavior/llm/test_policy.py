@@ -34,11 +34,14 @@ from urban_energy.contracts import (
     ActionType,
     ComfortReference,
     ComfortState,
+    Decision,
     DecisionStatus,
     DRSpec,
+    FeedbackBatch,
     ObservationBatch,
     OutcomeStatus,
     PersonObservation,
+    PolicyKind,
     SimEvent,
     ValidatedAction,
     AppliedAction,
@@ -377,6 +380,8 @@ def test_snapshot_restore_roundtrip():
     st = policy._state("p1")
     st.last_decision_elapsed_s = 300
     st.responded_dr["dr-1"] = "decline_dr"
+    st.responded_dr["dr-2"] = "accept_dr:pending"
+    st.responded_dr["dr-3"] = "accept_dr:rejected"
     st.seen_events.add("s0:event:x")
     snap = policy.snapshot()
     policy2 = LLMResidentPolicy(
@@ -388,7 +393,11 @@ def test_snapshot_restore_roundtrip():
     policy2.restore(snap)
     st2 = policy2._state("p1")
     assert st2.last_decision_elapsed_s == 300
-    assert st2.responded_dr == {"dr-1": "decline_dr"}
+    assert st2.responded_dr == {
+        "dr-1": "decline_dr",
+        "dr-2": "accept_dr:pending",
+        "dr-3": "accept_dr:rejected",
+    }
     assert st2.seen_events == {"s0:event:x"}
 
 
@@ -588,7 +597,9 @@ async def test_failed_call_keeps_dr_offer_pending_for_retry():
         b1 = await policy.decide(obs2)
         assert b1.decisions[0].decision_status == DecisionStatus.READY
         assert b1.decisions[0].action_type == ActionType.ACCEPT_DR
-        assert policy._state("p1").responded_dr == {"dr-7": "accept_dr"}
+        # emit-time mark is a pending intent — the protocol outcome has
+        # not settled it yet
+        assert policy._state("p1").responded_dr == {"dr-7": "accept_dr:pending"}
 
         # consumed: the offer is not presented again
         s3 = policy.advance(
@@ -630,3 +641,85 @@ def test_snapshot_restore_includes_retry_backoff_state():
         {"persons": {"p1": {"last_decision_elapsed_s": 300}}}
     )
     assert policy3._state("p1").retry_not_before_elapsed_s is None
+
+
+# ------------------------------------------------------- shared DR contract
+def _dr_feedback(
+    outcome_status: OutcomeStatus, decision: Decision, *, elapsed: int = 300,
+    tick: int = 1,
+) -> FeedbackBatch:
+    return FeedbackBatch(
+        schema_version=CONTRACT_VERSION,
+        run_id=RUN,
+        tick_id=tick,
+        elapsed_s=elapsed,
+        snapshot_id=f"{RUN}:{tick}",
+        action_outcomes=[
+            ActionOutcome(
+                request_id=decision.request_id,
+                status=outcome_status,
+                reason_code="registered",
+                requested_action=decision,
+            )
+        ],
+    )
+
+
+@pytest.mark.anyio
+async def test_dr_protocol_decision_binds_event_and_confirms_on_feedback():
+    """Three-phase DR bookkeeping: emit marks '<action>:pending' and the
+    Decision carries dr_event_id; the protocol ActionOutcome settles the
+    mark — ACCEPTED confirms, REJECTED records ':rejected', DUPLICATE
+    leaves it. Any non-empty mark suppresses the dr_offered gate."""
+    tc = tool_call(
+        "report_resident_control",
+        {"action_type": "accept_dr", "reason": "fine"},
+    )
+    policy, ep, client = make_policy(
+        lambda b, r: chat_response(None, tool_calls=[tc]))
+    try:
+        person = make_person(
+            dr_event=DRSpec(event_id="dr-7", status="offered",
+                            start_s=0, end_s=3600))
+        batch = await policy.decide(make_obs([person]))
+        d = batch.decisions[0]
+        assert d.action_type == ActionType.ACCEPT_DR
+        assert d.dr_event_id == "dr-7"
+        st = policy._state("p1")
+        assert st.responded_dr == {"dr-7": "accept_dr:pending"}
+
+        # the pending mark alone suppresses a re-offer
+        s1 = policy.advance(
+            make_obs([person], tick=1, elapsed=60, snapshot="s1"))
+        assert "dr_offered" not in s1.reason_codes.get("p1", [])
+
+        # protocol confirmation settles the mark
+        policy.ingest_feedback(_dr_feedback(OutcomeStatus.ACCEPTED, d))
+        assert st.responded_dr["dr-7"] == "accept_dr"
+    finally:
+        await release(client)
+
+
+@pytest.mark.anyio
+async def test_rejected_dr_intent_stays_responded_not_reoffered():
+    tc = tool_call(
+        "report_resident_control",
+        {"action_type": "accept_dr", "reason": "fine"},
+    )
+    policy, ep, client = make_policy(
+        lambda b, r: chat_response(None, tool_calls=[tc]))
+    try:
+        person = make_person(
+            dr_event=DRSpec(event_id="dr-7", status="offered"))
+        batch = await policy.decide(make_obs([person]))
+        d = batch.decisions[0]
+        st = policy._state("p1")
+        policy.ingest_feedback(_dr_feedback(OutcomeStatus.REJECTED, d))
+        assert st.responded_dr["dr-7"] == "accept_dr:rejected"
+        # rejected intents do not refire dr_offered — re-engagement is
+        # via the action_rejected feedback path instead
+        s = policy.advance(
+            make_obs([person], tick=1, elapsed=60, snapshot="s1"))
+        assert "dr_offered" not in s.reason_codes.get("p1", [])
+    finally:
+        await release(client)

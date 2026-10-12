@@ -22,6 +22,7 @@ class Decision(ContractModel):
     valid_until_s: int | None = None
     reason_code: str | None = None
     note: str | None = None  # optional short human-readable explanation
+    dr_event_id: str | None = None  # DR event a protocol decision binds to
     policy_kind: PolicyKind
     decision_status: DecisionStatus
     # explicit machine binding of the decision to a DR event; protocol

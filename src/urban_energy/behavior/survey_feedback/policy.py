@@ -79,6 +79,15 @@ from .state import (
 )
 
 _ACTIVE_DR_STATUSES = {DR_OFFERED, DR_ACCEPTED}
+# DRSpec.status is owned by the shared DR layer: these values are mapped
+# verbatim onto local bookkeeping (terminal statuses included — the shared
+# layer owns the companion setpoint that restores the baseline).
+_AUTHORITATIVE_DR_STATUS = {
+    "accepted": DR_ACCEPTED,
+    "declined": DR_DECLINED,
+    "withdrawn": DR_WITHDRAWN,
+    "expired": DR_EXPIRED,
+}
 _EPS = 1e-9
 _OUTCOME_LOG_MAX = 50
 
@@ -467,7 +476,9 @@ class SurveyFeedbackPolicy:
         state.dr.decision_drawn = True
         state.dr.accepted = accepted
         state.dr.delta_K = delta
-        state.dr.applied_delta_K = delta if accepted else 0.0
+        # the applied magnitude is settled by the shared layer's companion
+        # outcomes, never by the drawn intent
+        state.dr.applied_delta_K = 0.0
         state.dr.baseline_setpoint_C = state.current_request_C
         state.dr.last_period = period
 
@@ -515,17 +526,46 @@ class SurveyFeedbackPolicy:
         if dr.event_id is None:
             return
 
-        # --- external end of the active event ---------------------------
-        ended = (
-            dr_obs is None
-            or ext_status in ("expired", "ended", "cancelled", "completed")
-        )
-        if ended and dr.status in _ACTIVE_DR_STATUSES:
-            dr.status = DR_RECOVERING
-            return
-        if ended and dr.status == DR_NONE:
-            dr.status = DR_EXPIRED
-            return
+        if dr_obs is not None:
+            # same event guaranteed here (the block above re-keys on a new
+            # id): bound the effective held magnitude by the published
+            # offer if smaller — the draw (dr.delta_K) stays intact and
+            # applied_delta_K is otherwise settled by companion outcomes
+            offered = getattr(dr_obs, "offered_delta_K", None)
+            if (
+                offered is not None
+                and 0 <= offered < dr.applied_delta_K - _EPS
+            ):
+                dr.applied_delta_K = offered
+            # --- authoritative shared-layer participation status -------
+            # Applies even when the local emit flags are unconfirmed
+            # (e.g. after checkpoint restore). Terminal statuses go
+            # straight to the local terminal state: the shared layer owns
+            # the restore, so they never enter DR_RECOVERING.
+            auth = _AUTHORITATIVE_DR_STATUS.get(ext_status)
+            if auth is not None:
+                dr.status = auth
+                if auth != DR_ACCEPTED:
+                    return
+            elif ext_status in ("ended", "cancelled", "completed"):
+                # legacy ended vocabulary, not an authoritative status
+                if dr.status in _ACTIVE_DR_STATUSES:
+                    dr.status = DR_RECOVERING
+                    return
+                if dr.status == DR_NONE:
+                    dr.status = DR_EXPIRED
+                    return
+        else:
+            # event absent from the observation: it implicitly ended and
+            # the local recovery path drives the target back (the shared
+            # layer's restore companion, when it arrives, is consumed as
+            # an ordinary executed setpoint outcome).
+            if dr.status in _ACTIVE_DR_STATUSES:
+                dr.status = DR_RECOVERING
+                return
+            if dr.status == DR_NONE:
+                dr.status = DR_EXPIRED
+                return
 
         # --- named config: re-evaluate on survey-window boundary --------
         if (
@@ -684,6 +724,7 @@ class SurveyFeedbackPolicy:
         note: str | None,
         request_id: str | None = None,
         valid_s: int = 1800,
+        dr_event_id: str | None = None,
     ) -> Decision:
         if action not in ALLOWED_ACTIONS:
             raise ValueError(
@@ -701,6 +742,7 @@ class SurveyFeedbackPolicy:
             valid_until_s=batch.elapsed_s + valid_s,
             reason_code=reason,
             note=note,
+            dr_event_id=dr_event_id,
             policy_kind=self.policy_kind,
             decision_status=DecisionStatus.READY,
         )
@@ -742,28 +784,23 @@ class SurveyFeedbackPolicy:
             if dr.accepted:
                 out.append(self._mk_decision(
                     state, batch, ActionType.ACCEPT_DR, dr.delta_K, "K",
-                    "dr_accept", f"period={period} delta_held_K={dr.delta_K:.3f}",
+                    "dr_accept",
+                    f"period={period} delta_held_K={dr.delta_K:.3f} "
+                    f"dr_event={dr.event_id}",
                     request_id=dr.decision_request_id,
                     valid_s=max(0, int(
                         (dr_obs_end(batch, state) or elapsed + 3600) - elapsed)),
+                    dr_event_id=dr.event_id,
                 ))
-                if dr.delta_K > _EPS and state.current_request_C is not None:
-                    # D12: dr.delta_K is a magnitude; the setpoint sign comes
-                    # from the event direction (heating lowers, cooling raises)
-                    sign = self.params.dr_direction_sign(dr.direction)
-                    target = min(max(
-                        state.current_request_C + sign * dr.delta_K,
-                        self.params.request_min_C), self.params.request_max_C)
-                    out.append(self._mk_decision(
-                        state, batch, ActionType.REQUEST_LOCAL_SETPOINT,
-                        target, "degC", "dr_participation",
-                        f"dr_event={dr.event_id}",
-                    ))
+                # the shared DR layer emits the companion
+                # request_local_setpoint that applies the confirmed
+                # reduction — the policy emits only the protocol decision
             else:
                 out.append(self._mk_decision(
                     state, batch, ActionType.DECLINE_DR, None, None,
                     "dr_decline", f"period={period}",
                     request_id=dr.decision_request_id,
+                    dr_event_id=dr.event_id,
                 ))
             return out
 
@@ -780,13 +817,10 @@ class SurveyFeedbackPolicy:
                 else "withdraw_period_reconsideration",
                 f"dr_event={dr.event_id}",
                 request_id=dr.withdraw_request_id,
+                dr_event_id=dr.event_id,
             ))
-            if dr.baseline_setpoint_C is not None:
-                out.append(self._mk_decision(
-                    state, batch, ActionType.REQUEST_LOCAL_SETPOINT,
-                    dr.baseline_setpoint_C, "degC", "dr_restore_after_withdraw",
-                    f"dr_event={dr.event_id}",
-                ))
+            # the shared DR layer restores the frozen baseline — no
+            # companion setpoint is emitted from here
             return out
 
         # --- pending timed actions --------------------------------------
@@ -923,28 +957,29 @@ class SurveyFeedbackPolicy:
             applied_value = oc.validated_action.value
 
         executed = oc.status in (OutcomeStatus.ACCEPTED, OutcomeStatus.CLIPPED)
-
-        # DR lifecycle outcomes. Rejected/deferred control-level outcomes let
-        # the policy retry at the next checkpoint; the sampled decision itself
-        # (decision_drawn) is never re-drawn (B02).
+        # Protocol outcomes: ACCEPTED/CLIPPED/DUPLICATE confirm the action
+        # (a confirmation, not physical execution — the shared DR layer
+        # emits the companion setpoint separately); REJECTED is a permanent
+        # refusal — a settled action is never re-emitted with a new request
+        # id, so only deferred/transport failures reopen the emit flag.
+        confirmed = executed or oc.status == OutcomeStatus.DUPLICATE
+        rejected = oc.status == OutcomeStatus.REJECTED
         if action == ActionType.ACCEPT_DR:
-            if executed:
+            if confirmed:
                 state.dr.status = DR_ACCEPTED
-            else:
+            elif not rejected:
                 state.dr.decision_emitted = False  # retry emit, same draw
         elif action == ActionType.DECLINE_DR:
-            if executed:
+            if confirmed:
                 state.dr.status = DR_DECLINED
-            else:
+            elif not rejected:
                 state.dr.decision_emitted = False
         elif action == ActionType.WITHDRAW_DR:
-            if executed:
-                state.dr.status = (
-                    DR_RECOVERING
-                    if state.dr.baseline_setpoint_C is not None
-                    else DR_WITHDRAWN
-                )
-            else:
+            if confirmed:
+                # the shared layer restores the frozen baseline — the
+                # withdraw goes straight to the terminal state
+                state.dr.status = DR_WITHDRAWN
+            elif not rejected:
                 state.dr.withdraw_emitted = False  # retry emit next checkpoint
 
         # setpoint outcomes
@@ -971,12 +1006,23 @@ class SurveyFeedbackPolicy:
             state.pending = None
             state.cooldown_until_s = elapsed + self.params.cooldown_s
 
-        # DR bookkeeping for accept/setpoint emitted outside pending
+        # DR companion bookkeeping: the shared DR layer applies/restores
+        # the reduction through ordinary request_local_setpoint outcomes
+        # marked with reason_code dr_participation/dr_revoke and the bound
+        # dr_event_id — match either marker. A rejected companion leaves
+        # current_request_C unchanged (generic rule above).
+        is_dr_companion = (
+            state.dr.status == DR_ACCEPTED
+            and oc.requested_action.reason_code == "dr_participation"
+        ) or (
+            state.dr.event_id is not None
+            and getattr(oc.requested_action, "dr_event_id", None)
+            == state.dr.event_id
+        )
         if action == ActionType.REQUEST_LOCAL_SETPOINT and executed \
-                and state.dr.status == DR_ACCEPTED \
                 and state.dr.baseline_setpoint_C is not None \
                 and applied_value is not None \
-                and oc.requested_action.reason_code == "dr_participation":
+                and is_dr_companion:
             state.dr.applied_delta_K = abs(
                 state.dr.baseline_setpoint_C - applied_value)
 
@@ -988,7 +1034,13 @@ class SurveyFeedbackPolicy:
             return
         if dr_obs.event_id != dr.event_id:
             return
-        if dr_obs.status in ("expired", "ended", "cancelled", "completed"):
+        auth = _AUTHORITATIVE_DR_STATUS.get(dr_obs.status)
+        if auth is not None:
+            # authoritative even when local emit flags are unconfirmed;
+            # terminal states bypass DR_RECOVERING (shared layer restores)
+            dr.status = auth
+            return
+        if dr_obs.status in ("ended", "cancelled", "completed"):
             if dr.status in _ACTIVE_DR_STATUSES:
                 dr.status = DR_RECOVERING
                 # recovery pending is queued on the next advance

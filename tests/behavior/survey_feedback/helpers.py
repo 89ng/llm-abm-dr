@@ -24,6 +24,7 @@ from urban_energy.contracts import (
     ComfortState,
     Decision,
     DecisionBatch,
+    DecisionStatus,
     DRSpec,
     FeedbackBatch,
     FeedbackPerson,
@@ -31,6 +32,7 @@ from urban_energy.contracts import (
     ObservationBatch,
     OutcomeStatus,
     PersonObservation,
+    PolicyKind,
     ValidatedAction,
 )
 from urban_energy.behavior.survey_feedback.profiles import (
@@ -218,6 +220,36 @@ def accept_outcome(decision: Decision, applied_C: float | None = None,
     )
 
 
+def companion_outcome(
+    event_id: str,
+    applied_C: float,
+    *,
+    person_id: str = "p1",
+    household_id: str = "h1",
+    reason_code: str = "dr_participation",
+    status: OutcomeStatus = OutcomeStatus.ACCEPTED,
+    request_id: str | None = None,
+) -> ActionOutcome:
+    """Shared-DR-layer companion outcome (dr_participation / dr_revoke):
+    a request_local_setpoint the DR session manager emits to apply or
+    restore the reduction — never a policy decision — tagged with the
+    bound dr_event_id."""
+    req = Decision(
+        request_id=request_id or f"dr-session:{event_id}:{applied_C}",
+        person_id=person_id, household_id=household_id,
+        action_type=ActionType.REQUEST_LOCAL_SETPOINT,
+        requested_value=applied_C, unit="degC",
+        reason_code=reason_code, dr_event_id=event_id,
+        policy_kind=PolicyKind.MOCK,
+        decision_status=DecisionStatus.READY,
+    )
+    return accept_outcome(
+        req,
+        applied_C=(applied_C if status in (
+            OutcomeStatus.ACCEPTED, OutcomeStatus.CLIPPED) else None),
+        status=status)
+
+
 # --------------------------------------------------------------------------
 # Minimal closed-loop harness (test-local stand-ins for M2 physics/evaluator
 # and M5 resolver; contract semantics mirrored).
@@ -249,11 +281,18 @@ class MiniEvaluator:
 
 
 class MiniResolver:
-    """Permission check + device clamp; outcomes for every request."""
+    """Permission check + device clamp; outcomes for every request.
+
+    Doubles as the shared-DR-layer stand-in: a confirmed DR protocol
+    action emits the companion request_local_setpoint outcome that
+    physically applies/restores the reduction (the DRSessionManager role)
+    — policies only ever emit the protocol decision itself."""
 
     def __init__(self, device_min: float = 10.0, device_max: float = 30.0) -> None:
         self.device_min = device_min
         self.device_max = device_max
+        # frozen pre-event targets, keyed (person_id, dr_event_id)
+        self._dr_baseline: dict[tuple[str, str], float] = {}
 
     def resolve(self, batch: DecisionBatch, obs: ObservationBatch):
         perms = {
@@ -301,7 +340,74 @@ class MiniResolver:
                         action_type=d.action_type, value=d.requested_value,
                         unit=d.unit),
                     resolver_version="mini-0"))
+                companion = self._dr_companion(d, obs, controls)
+                if companion is not None:
+                    comp_req, target = companion
+                    controls[d.household_id] = target
+                    outcomes.append(ActionOutcome(
+                        request_id=comp_req.request_id,
+                        status=OutcomeStatus.ACCEPTED,
+                        reason_code="applied",
+                        requested_action=comp_req,
+                        validated_action=ValidatedAction(
+                            action_type=comp_req.action_type, value=target,
+                            unit="degC"),
+                        applied_action=AppliedAction(
+                            household_id=d.household_id,
+                            room_target_C=target,
+                            effective_from_s=d.effective_from_s,
+                            valid_until_s=d.valid_until_s),
+                        resolver_version="mini-0"))
         return controls, outcomes
+
+    def _dr_companion(
+        self, d: Decision, obs: ObservationBatch, controls: dict
+    ) -> tuple[Decision, float] | None:
+        """Companion setpoint the shared DR layer emits for a confirmed
+        accept (dr_participation, applied at min(intent, offered)) or
+        withdraw (dr_revoke, back to the frozen baseline)."""
+        event_id = getattr(d, "dr_event_id", None)
+        if event_id is None:
+            return None
+        person = next(
+            (p for p in obs.persons if p.person_id == d.person_id), None)
+        if d.action_type == ActionType.ACCEPT_DR:
+            spec = person.dr_event if person is not None else None
+            if spec is None or spec.event_id != event_id:
+                return None
+            delta = min(d.requested_value or 0.0,
+                        spec.offered_delta_K or 0.0)
+            direction = getattr(spec, "direction", None) or "heating"
+            sign = -1.0 if direction == "heating" else 1.0
+            current = controls.get(d.household_id)
+            if current is None:
+                current = person.requested_setpoint_C
+            if current is None and person.current_applied_control is not None:
+                current = person.current_applied_control.room_target_C
+            if current is None:
+                return None
+            self._dr_baseline[(d.person_id, event_id)] = current
+            target = current + sign * delta
+            reason_code = "dr_participation"
+        elif d.action_type == ActionType.WITHDRAW_DR:
+            baseline = self._dr_baseline.pop((d.person_id, event_id), None)
+            if baseline is None:
+                return None
+            target = baseline
+            reason_code = "dr_revoke"
+        else:
+            return None
+        return Decision(
+            request_id=f"{d.request_id}:dr_companion",
+            person_id=d.person_id, household_id=d.household_id,
+            action_type=ActionType.REQUEST_LOCAL_SETPOINT,
+            requested_value=target, unit="degC",
+            effective_from_s=d.effective_from_s,
+            valid_until_s=d.valid_until_s,
+            reason_code=reason_code, dr_event_id=event_id,
+            policy_kind=PolicyKind.MOCK,
+            decision_status=DecisionStatus.READY,
+        ), target
 
 
 def _analytic_step(T: float, T_out: float, gains_W: float, heat_W: float,

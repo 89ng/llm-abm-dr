@@ -18,6 +18,7 @@ import pytest
 
 from helpers import (
     accept_outcome,
+    companion_outcome,
     make_feedback,
     make_obs,
     make_person_obs,
@@ -191,7 +192,9 @@ class TestSeasonalStructure:
 class TestDRDirectionSemantics:
     """D13: heating DR lowers the heating target; cooling DR raises it.
     offered_delta_K is a non-negative magnitude; direction comes from the
-    event/param, never from a signed delta."""
+    event/param, never from a signed delta. The policy records the event
+    direction and emits only the bound protocol decision — the shared DR
+    layer applies the signed companion setpoint."""
 
     def _accepted(self, pol, requested: float = 20.0) -> list:
         pol.reset([make_traits()], {"replicate_id": "r0", "base_seed": 9})
@@ -200,20 +203,25 @@ class TestDRDirectionSemantics:
         return _decide(pol, _obs(0, EVENT, requested=requested,
                                  temperature=requested + 0.5))
 
-    def test_heating_accept_lowers_target(self) -> None:
+    def test_heating_accept_records_direction(self) -> None:
         pol = make_policy()
         dec = self._accepted(pol, requested=20.0)
-        sp = next(d for d in dec
-                  if d.action_type == ActionType.REQUEST_LOCAL_SETPOINT)
-        assert sp.requested_value == pytest.approx(18.0)  # 20 - delta
+        accept = next(d for d in dec
+                      if d.action_type == ActionType.ACCEPT_DR)
+        assert accept.dr_event_id == EVENT.event_id
+        assert accept.requested_value == pytest.approx(2.0)  # magnitude
+        assert not any(d.action_type == ActionType.REQUEST_LOCAL_SETPOINT
+                       for d in dec)
         assert pol._states["p1"].dr.direction == "heating"
 
-    def test_cooling_accept_raises_target(self) -> None:
+    def test_cooling_accept_records_direction(self) -> None:
         pol = make_policy(dr_direction="cooling")
         dec = self._accepted(pol, requested=24.0)
-        sp = next(d for d in dec
-                  if d.action_type == ActionType.REQUEST_LOCAL_SETPOINT)
-        assert sp.requested_value == pytest.approx(26.0)  # 24 + delta
+        accept = next(d for d in dec
+                      if d.action_type == ActionType.ACCEPT_DR)
+        assert accept.dr_event_id == EVENT.event_id
+        assert not any(d.action_type == ActionType.REQUEST_LOCAL_SETPOINT
+                       for d in dec)
         assert pol._states["p1"].dr.direction == "cooling"
 
     def test_per_event_direction_overrides_params(self) -> None:
@@ -225,9 +233,9 @@ class TestDRDirectionSemantics:
                     offered_delta_K=2.0, status="offered",
                     direction="cooling")
         dec = _decide(pol, _obs(0, ev, requested=24.0, temperature=24.5))
-        sp = next(d for d in dec
-                  if d.action_type == ActionType.REQUEST_LOCAL_SETPOINT)
-        assert sp.requested_value == pytest.approx(26.0)
+        accept = next(d for d in dec
+                      if d.action_type == ActionType.ACCEPT_DR)
+        assert accept.dr_event_id == "dr-cool-1"
         assert pol._states["p1"].dr.direction == "cooling"
 
     def test_cooling_reduce_moves_back_toward_baseline(self) -> None:
@@ -242,10 +250,11 @@ class TestDRDirectionSemantics:
         dec = _decide(pol, _obs(0, EVENT, requested=24.0, temperature=24.5))
         for d in dec:
             pol.ingest_feedback(make_feedback(
-                [accept_outcome(d, applied_C=d.requested_value
-                                if d.action_type ==
-                                ActionType.REQUEST_LOCAL_SETPOINT else None)],
-                elapsed_s=300, tick=1))
+                [accept_outcome(d)], elapsed_s=300, tick=1))
+        # shared-layer companion applies the confirmed (raised) reduction
+        pol.ingest_feedback(make_feedback(
+            [companion_outcome(EVENT.event_id, applied_C=26.0)],
+            elapsed_s=300, tick=1))
         st = pol._states["p1"]
         assert st.current_request_C == pytest.approx(26.0)
         # moderate discomfort: reduce step (not yet withdraw)
