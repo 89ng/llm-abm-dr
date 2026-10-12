@@ -156,6 +156,9 @@ class RealAS1LLM(LLM):
             self.profile_overrides_active = {}
         self.current_agent: str | None = None
         self.current_tick: int | str | None = None
+        # optional explicit stage override (live-probe names its fixed
+        # requests); when unset the stage is classified from the dialog
+        self.current_stage: str | None = None
         self.requests: list[dict] = []
         self._log_list: list[dict] = []
         self.prompt_tokens_used = 0
@@ -225,7 +228,7 @@ class RealAS1LLM(LLM):
             "run_id": self.run_id,
             "person": str(self.current_agent or ""),
             "tick": str(self.current_tick or ""),
-            "stage": _classify_stage(dialog),
+            "stage": self.current_stage or _classify_stage(dialog),
         }
         result = await self.client.complete(
             dialog,

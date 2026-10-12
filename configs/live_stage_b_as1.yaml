@@ -1,0 +1,115 @@
+# M6 live-smoke stage B — ONE real-LLM AS1 resident, 3 ticks (900 s).
+#
+#   python -m urban_energy run --config configs/live_stage_b_as1.yaml \
+#       --mode live-smoke [--api-call-profile llm-abm-smoke]
+#
+# Real chain: EnergyAgent.run -> comfort_dr_checkpoint -> REAL
+# atext_request (verbatim agentsV3 source id "1" background_story, which
+# the user authorized for RCP) -> pending_control_request -> as1_bridge
+# -> Decision -> M2 thermal -> comfort -> feedback.
+# Still doubles BY DESIGN (also recorded in manifest/status):
+# SimClockEnvironment sim clock, mobility/economy RPC doubles,
+# DeterministicSparseEmbedding, compact 1R1C thermal.
+#
+# Shares the round budget via live_smoke.budget.state_path; resume
+# continues the consumed share and refuses an api_call_profile change.
+
+scenario:
+  schema_version: "0.1"
+  run_id: live-stage-b
+  mode: offline
+  calendar_start: "2025-01-31T08:00:00+01:00"
+  calendar_timezone: Europe/Zurich
+  id_namespace: agentsv3
+  horizon_s: 900                    # 3 decision ticks
+  decision_check_s: 300
+  physics_substep_s: 60
+  thermal_model: rc_1r1c
+  equipment_mode: ideal_room_tracking
+  behavior_source: synthetic_fixture
+  resident_policy: llm
+  seed_spec:
+    replicate_id: r000
+    base_seed: 1
+    channels: [traits]
+  permissions:
+    "1": [request_local_setpoint, accept_dr, decline_dr, withdraw_dr]
+  households:
+    - household_id: h001
+      building_id: b001
+      C_J_K: 10000000.0
+      UA_W_K: 100.0
+      initial_temperature_C: 18.4   # below comfort band -> comfort trigger
+      initial_target_C: 18.4
+      heating_capacity_W: 3500.0
+      heating_source: heat_pump
+      cop_model: constant_fixture
+      cop: 3.5
+      cooling_enabled: false
+      parameter_source: entirely_synthetic
+  persons:
+    - person_id: "1"               # agentsV3 source id "1" (authorized)
+      household_id: h001
+      T_pref_C: 20.0
+      comfort_low_C: 19.0
+      comfort_high_C: 22.0
+      trait_source: agentsV3_scenario
+  weather:
+    outdoor_temperature_C: 0.0
+    solar_gain_W: 0.0
+    source: synthetic_constant
+  note: real-LLM stage B — cold room guarantees a comfort decision.
+
+closed_loop:
+  policy:
+    kind: as1
+    persona:
+      path: "@root/data/local/raw/personas/agentsV3.json"
+      variant: original            # verbatim background_story to RCP
+      on_missing: error
+    llm:
+      mode: endpoint
+      base_url: "https://inference.rcp.epfl.ch/v1"
+      model: "Qwen/Qwen3.6-35B-A3B-fp8"
+      api_key_env: RCP_API_KEY
+      max_in_flight: 1
+      account_max_in_flight: 1
+      queue_timeout_s: 300
+      deadline_s: 300
+      attempt_timeout_s: 60
+      max_attempts: 3
+    comfort:
+      discomfort_trigger_s: 600
+      decision_cooldown_s: 900
+      retry_backoff_s: 60
+  source:
+    kind: synthetic_constant
+    occupants_present: 1
+    activity_code: leisure_home
+    non_hvac_electric_power_W: 150.0
+  events:
+    - event_id: cold-1
+      event_type: comfort_breach
+      effective_sim_s: 0
+      person_id: "1"
+
+  live_smoke:
+    stage: stage_b_1p3t
+    api_call_profile: original
+    smoke_overrides:
+      extra_body:
+        chat_template_kwargs:
+          enable_thinking: false
+    debug_payload_dir: "@root/outputs/live_smoke_round1/debug/stage_b"
+    budget:
+      state_path: "@root/outputs/live_smoke_round1/budget_state.json"
+      max_attempts: 200
+      max_input_tokens: 1000000
+      max_output_tokens: 100000
+      wall_seconds: 1800
+      reserved_output_tokens: 1024
+      prior_attempts: 1
+      prior_input_tokens: 0
+      prior_output_tokens: 0
+
+outputs_dir: "@root/outputs"

@@ -33,7 +33,8 @@ def _git_head(root: Path) -> str | None:
 def _write_manifest(run_dir: Path, config_path: Path,
                     scenario, wiring: dict,
                     input_base: Path | None = None,
-                    repo_root: Path | None = None) -> None:
+                    repo_root: Path | None = None,
+                    extra: dict | None = None) -> None:
     """Write run manifest incl. SHA-256 of every DECLARED+CONSUMED input.
 
     ``input_base``/``repo_root`` are the resolution bases the run itself
@@ -97,6 +98,7 @@ def _write_manifest(run_dir: Path, config_path: Path,
         "policy": wiring.get("policy", "survey_feedback_v0"),
         "source": wiring.get("source", "synthetic_constant"),
         "input_hashes": input_hashes,
+        **(extra or {}),
     }
     (run_dir / "manifest.json").write_text(
         json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8")
@@ -139,6 +141,364 @@ def run_offline(config_path: str) -> int:
         return 1
     print(json.dumps(status, indent=2))
     return 0 if status["status"] == "completed" else 1
+
+
+def request_config_preview(config_path: str,
+                           api_call_profile: str | None = None) -> dict:
+    """Effective request surface WITHOUT credentials or prompts.
+
+    Lets the reviewer diff ``original`` vs ``llm-abm-smoke`` before any
+    real call: which extra_body keys the smoke profile would inject, the
+    declared limits, and that service/model/concurrency are unchanged by
+    the profile switch.
+    """
+    cfg = Path(config_path).resolve()
+    scenario, wiring = load_wiring(cfg)
+    live = dict(wiring.get("live_smoke") or {})
+    profile = api_call_profile or str(
+        live.get("api_call_profile") or "original")
+    if profile not in ("original", "llm-abm-smoke"):
+        raise ValueError(
+            f"api_call_profile must be 'original' or 'llm-abm-smoke', "
+            f"got {profile!r}")
+    pol = wiring.get("policy") or {}
+    llm = dict(pol.get("llm") or {}) if isinstance(pol, dict) else {}
+    smoke = dict(live.get("smoke_overrides") or {})
+    return {
+        "run_id": scenario.run_id,
+        "api_call_profile": profile,
+        "service": {
+            "base_url": llm.get("base_url"),
+            "model": llm.get("model"),
+            "api_key_env": llm.get("api_key_env", "RCP_API_KEY"),
+            "mode": llm.get("mode", "scripted"),
+        },
+        "concurrency": {
+            "max_in_flight": int(llm.get("max_in_flight", 1)),
+            "account_max_in_flight": int(
+                llm.get("account_max_in_flight", 1)),
+        },
+        "declared_smoke_overrides": smoke,
+        "applied_overrides": (
+            smoke if profile == "llm-abm-smoke" else {}),
+        "budget_limits": dict(live.get("budget") or {}),
+        "notes": [
+            "profile changes ONLY the injected request-parameter "
+            "overrides; endpoint/model/credentials/budget/concurrency "
+            "are independent of it",
+            "no API key, messages or prompt content in this preview",
+        ],
+    }
+
+
+def run_live_smoke(config_path: str,
+                   api_call_profile: str | None = None) -> int:
+    """``run --mode live-smoke``: the only entry that may hit a real
+    provider. Enforces a declared live_smoke block and the endpoint
+    policy mode; budget/profile are bound into manifest+checkpoint."""
+    cfg = Path(config_path).resolve()
+    root = _repo_root(cfg)
+    try:
+        scenario, wiring = load_wiring(cfg)
+    except Exception as e:
+        print(f"config error: {e}", file=sys.stderr)
+        return 2
+    if api_call_profile:
+        live = dict(wiring.get("live_smoke") or {})
+        live["api_call_profile"] = api_call_profile
+        wiring = dict(wiring)
+        wiring["live_smoke"] = live
+    pol = wiring.get("policy") or {}
+    llm_mode = (pol.get("llm") or {}).get("mode") \
+        if isinstance(pol, dict) else None
+    if llm_mode != "endpoint":
+        print("live-smoke requires policy.llm.mode: endpoint — the "
+              "scripted/mock doubles belong to the offline path",
+              file=sys.stderr)
+        return 2
+    if not wiring.get("live_smoke"):
+        print("live-smoke requires a closed_loop.live_smoke block "
+              "(api_call_profile + shared budget)", file=sys.stderr)
+        return 2
+
+    import yaml
+    raw = yaml.safe_load(cfg.read_text(encoding="utf-8")) or {}
+    from ..config import resolve_path
+    out_base = resolve_path(raw.get("outputs_dir", "@root/outputs"),
+                            cfg.parent, root)
+    run_dir = out_base / scenario.run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    logging.basicConfig(
+        level=logging.INFO,
+        handlers=[
+            logging.FileHandler(run_dir / "run.log", mode="a"),
+            logging.StreamHandler(sys.stderr),
+        ], force=True)
+    _write_manifest(run_dir, cfg, scenario, wiring, extra={
+        "mode": "live-smoke",
+        "live": {
+            "api_call_profile":
+                wiring["live_smoke"].get("api_call_profile", "original"),
+            "request_config_preview": request_config_preview(
+                str(cfg), api_call_profile),
+        },
+    })
+
+    try:
+        status = asyncio.run(run_closed_loop(
+            scenario=scenario, wiring=wiring, run_dir=run_dir,
+            config_dir=cfg.parent, repo_root=root, live=True))
+    except Exception as e:
+        log = logging.getLogger("urban_energy.simulation.cli")
+        log.exception("live-smoke run failed")
+        (run_dir / "status.json").write_text(json.dumps({
+            "run_id": scenario.run_id, "status": "failed",
+            "mode": "live-smoke", "error": str(e),
+        }, indent=2))
+        print(f"live-smoke run failed: {e}", file=sys.stderr)
+        return 1
+    print(json.dumps(status, indent=2))
+    return 0 if status["status"] == "completed" else 1
+
+
+# -- stage A: synthetic request probe ---------------------------------------
+#
+# Fixed synthetic dialog sequence exercising the original call surface:
+# free text, explicit JSON response_format, real tools+tool_choice, the
+# thinking/provider_options channel and a deliberate 400 (error path).
+# Every request goes through the same LLMClient -> budget gate ->
+# metrics path as stages B/C; no persona or real content is sent.
+
+_LIVE_PROBE_REQUESTS = [
+    {
+        "name": "plain_text",
+        "kwargs": {
+            "dialog": [
+                {"role": "system",
+                 "content": "You are a JSON-free test responder."},
+                {"role": "user",
+                 "content": "Reply with the single word READY."},
+            ],
+            "temperature": 0.0,
+            "max_tokens": 32,
+        },
+        "expect": "text",
+    },
+    {
+        "name": "json_object",
+        "kwargs": {
+            "dialog": [
+                {"role": "user",
+                 "content": 'Return {"status": "ok", "n": 1} as JSON.'},
+            ],
+            "response_format": {"type": "json_object"},
+            "temperature": 0.0,
+            "max_tokens": 64,
+        },
+        "expect": "json",
+    },
+    {
+        "name": "tool_call_forced",
+        "kwargs": {
+            "dialog": [
+                {"role": "user",
+                 "content": "Set the room setpoint to 21.5 C now."},
+            ],
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "request_local_setpoint",
+                    "description": "Request a new room setpoint.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "setpoint_C": {"type": "number"},
+                            "reason": {"type": "string"},
+                        },
+                        "required": ["setpoint_C"],
+                    },
+                },
+            }],
+            "tool_choice": {
+                "type": "function",
+                "function": {"name": "request_local_setpoint"},
+            },
+            "temperature": 0.0,
+            "max_tokens": 128,
+        },
+        "expect": "tool_call",
+    },
+    {
+        "name": "thinking_channel",
+        "kwargs": {
+            "dialog": [
+                {"role": "user", "content": "Say OK."},
+            ],
+            "provider_options": {
+                "chat_template_kwargs": {"enable_thinking": False}},
+            "temperature": 0.0,
+            "max_tokens": 16,
+        },
+        "expect": "text",
+    },
+    {
+        "name": "error_400",
+        "kwargs": {
+            "dialog": [
+                {"role": "user", "content": "x"},
+            ],
+            "temperature": 0.0,
+            "max_tokens": -1,  # deliberately invalid → permanent 4xx
+        },
+        "expect": "error",
+    },
+]
+
+
+def live_probe(config_path: str,
+               api_call_profile: str | None = None) -> int:
+    """Stage A: issue the fixed synthetic request sequence through the
+    real endpoint stack (same client/budget/profile wiring as runs) and
+    record every attempt under the shared round budget."""
+    from ..behavior.llm.as1_live import RealAS1LLM
+    from ..behavior.llm.client import (
+        LLMClient,
+        LLMClientConfig,
+        RetryPolicy,
+    )
+    from .runner import build_live_ctx
+
+    cfg = Path(config_path).resolve()
+    root = _repo_root(cfg)
+    try:
+        scenario, wiring = load_wiring(cfg)
+    except Exception as e:
+        print(f"config error: {e}", file=sys.stderr)
+        return 2
+    if api_call_profile:
+        live = dict(wiring.get("live_smoke") or {})
+        live["api_call_profile"] = api_call_profile
+        wiring = dict(wiring)
+        wiring["live_smoke"] = live
+    pol = wiring.get("policy") or {}
+    llm_cfg = dict(pol.get("llm") or {}) if isinstance(pol, dict) else {}
+    if llm_cfg.get("mode") != "endpoint":
+        print("live-probe requires policy.llm.mode: endpoint",
+              file=sys.stderr)
+        return 2
+    if not wiring.get("live_smoke"):
+        print("live-probe requires a closed_loop.live_smoke block",
+              file=sys.stderr)
+        return 2
+
+    import yaml
+    raw = yaml.safe_load(cfg.read_text(encoding="utf-8")) or {}
+    from ..config import resolve_path
+    out_base = resolve_path(raw.get("outputs_dir", "@root/outputs"),
+                            cfg.parent, root)
+    run_dir = out_base / f"{scenario.run_id}-probe"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    logging.basicConfig(
+        level=logging.INFO,
+        handlers=[
+            logging.FileHandler(run_dir / "run.log", mode="a"),
+            logging.StreamHandler(sys.stderr),
+        ], force=True)
+
+    try:
+        live_ctx = build_live_ctx(
+            wiring, run_dir, cfg.parent, root,
+            f"{scenario.run_id}-probe")
+    except Exception as e:
+        print(f"live-probe setup failed: {e}", file=sys.stderr)
+        return 2
+
+    client = LLMClient(
+        LLMClientConfig(
+            model=llm_cfg["model"],
+            base_url=llm_cfg["base_url"],
+            api_key=llm_cfg.get("api_key") or "",
+            api_key_env=llm_cfg.get("api_key_env") or "RCP_API_KEY",
+            max_in_flight=int(llm_cfg.get("max_in_flight", 1)),
+            account_max_in_flight=int(
+                llm_cfg.get("account_max_in_flight", 1)),
+            queue_timeout_s=float(llm_cfg.get("queue_timeout_s", 300.0)),
+            deadline_s=float(llm_cfg.get("deadline_s", 300.0)),
+            attempt_timeout_s=float(llm_cfg.get("attempt_timeout_s", 60.0)),
+            retry=RetryPolicy(
+                max_attempts=int(llm_cfg.get("max_attempts", 3))),
+            attempt_gate=live_ctx["budget"].gate,
+            metrics=live_ctx["metrics"],
+            debug_payload_dir=live_ctx.get("debug_payload_dir"),
+        ))
+    adapter = RealAS1LLM(
+        client,
+        api_call_profile=live_ctx["api_call_profile"],
+        smoke_overrides=live_ctx.get("smoke_overrides"),
+        run_id=f"{scenario.run_id}-probe",
+    )
+
+    results: list[dict[str, Any]] = []
+    stopped: str | None = None
+
+    async def _run() -> None:
+        nonlocal stopped
+        for req in _LIVE_PROBE_REQUESTS:
+            adapter.current_tick = 0
+            adapter.current_stage = f"probe:{req['name']}"
+            entry: dict[str, Any] = {"name": req["name"],
+                                     "expect": req["expect"]}
+            try:
+                out = await adapter.atext_request(**req["kwargs"])
+                if isinstance(out, str):
+                    entry["outcome"] = "text"
+                    entry["chars"] = len(out)
+                    entry["head"] = out[:200]
+                else:
+                    entry["outcome"] = "chat_completion"
+                    msg = out.choices[0].message
+                    entry["tool_calls"] = [
+                        {"name": tc.function.name,
+                         "arguments": tc.function.arguments}
+                        for tc in (msg.tool_calls or [])]
+                    entry["content"] = msg.content
+            except Exception as e:  # noqa: BLE001 - recorded, not raised
+                entry["outcome"] = "error"
+                entry["error_type"] = type(e).__name__
+                entry["error"] = str(e)[:400]
+                if type(e).__name__ == "LiveBudgetExhausted":
+                    stopped = getattr(e, "reason", "budget")
+                    results.append(entry)
+                    break
+            results.append(entry)
+
+    async def _main() -> None:
+        try:
+            await _run()
+        finally:
+            await client.aclose()
+
+    asyncio.run(_main())
+
+    report = {
+        "run_id": f"{scenario.run_id}-probe",
+        "mode": "live-smoke-probe",
+        "api_call_profile": live_ctx["api_call_profile"],
+        "effective_request_config": adapter.effective_request_config(),
+        "stopped_reason": stopped,
+        "results": results,
+        "budget": live_ctx["budget"].summary(),
+        "calls_log": str(run_dir / "llm_calls.jsonl"),
+    }
+    (run_dir / "probe_results.json").write_text(
+        json.dumps(report, indent=2, ensure_ascii=False, default=str))
+    print(json.dumps(report, indent=2, ensure_ascii=False, default=str))
+    # probe "passed" when every request produced its expected outcome
+    # kind (errors count only for the deliberate error probe)
+    ok = stopped is None and all(
+        (r["outcome"] == "error") == (r["expect"] == "error")
+        for r in results) and len(results) == len(_LIVE_PROBE_REQUESTS)
+    return 0 if ok else 1
 
 
 def replay_offline(config_path: str, mode: str = "fast",
@@ -453,10 +813,14 @@ def resume_offline(run_dir_str: str) -> int:
             logging.StreamHandler(sys.stderr),
         ], force=True)
     try:
+        # live-smoke runs resume through the same entry; the runner's
+        # resume binding enforces the checkpoint-bound api_call_profile
+        # and continues (never resets) the shared round budget
         status = asyncio.run(run_closed_loop(
             scenario=scenario, wiring=wiring, run_dir=run_dir,
             config_dir=cfg.parent, repo_root=root,
-            resume_state=checkpoint))
+            resume_state=checkpoint,
+            live=(manifest.get("mode") == "live-smoke")))
     except Exception as e:
         print(f"resume failed: {e}", file=sys.stderr)
         return 1

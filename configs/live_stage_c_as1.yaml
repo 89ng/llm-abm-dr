@@ -1,0 +1,136 @@
+# M6 live-smoke stage C — TWO real-LLM AS1 residents, 12 ticks (3600 s)
+# incl. one DR offer window. Normal activity progression + comfort + DR
+# accept/decline/withdraw are all legitimate outcomes; the LLM is never
+# forced to produce a preset action.
+#
+#   python -m urban_energy run --config configs/live_stage_c_as1.yaml \
+#       --mode live-smoke [--api-call-profile llm-abm-smoke]
+
+scenario:
+  schema_version: "0.1"
+  run_id: live-stage-c
+  mode: offline
+  calendar_start: "2025-01-31T08:00:00+01:00"
+  calendar_timezone: Europe/Zurich
+  id_namespace: agentsv3
+  horizon_s: 3600                   # 12 decision ticks
+  decision_check_s: 300
+  physics_substep_s: 60
+  thermal_model: rc_1r1c
+  equipment_mode: ideal_room_tracking
+  behavior_source: synthetic_fixture
+  resident_policy: llm
+  seed_spec:
+    replicate_id: r000
+    base_seed: 1
+    channels: [traits]
+  permissions:
+    "1": [request_local_setpoint, accept_dr, decline_dr, withdraw_dr]
+    "2": [request_local_setpoint, accept_dr, decline_dr, withdraw_dr]
+  households:
+    - household_id: h001
+      building_id: b001
+      C_J_K: 10000000.0
+      UA_W_K: 100.0
+      initial_temperature_C: 18.4
+      initial_target_C: 18.4
+      heating_capacity_W: 3500.0
+      heating_source: heat_pump
+      cop_model: constant_fixture
+      cop: 3.5
+      cooling_enabled: false
+      parameter_source: entirely_synthetic
+    - household_id: h002
+      building_id: b001
+      C_J_K: 12000000.0
+      UA_W_K: 120.0
+      initial_temperature_C: 18.1
+      initial_target_C: 18.1
+      heating_capacity_W: 3500.0
+      heating_source: heat_pump
+      cop_model: constant_fixture
+      cop: 3.5
+      cooling_enabled: false
+      parameter_source: entirely_synthetic
+  persons:
+    - person_id: "1"               # agentsV3 source ids "1"/"2"
+      household_id: h001           # (authorized for RCP)
+      T_pref_C: 20.0
+      comfort_low_C: 19.0
+      comfort_high_C: 22.0
+      trait_source: agentsV3_scenario
+    - person_id: "2"
+      household_id: h002
+      T_pref_C: 21.0
+      comfort_low_C: 19.5
+      comfort_high_C: 23.0
+      trait_source: agentsV3_scenario
+  weather:
+    outdoor_temperature_C: 0.0
+    solar_gain_W: 0.0
+    source: synthetic_constant
+  note: real-LLM stage C — 2 residents, 12 ticks, one DR window.
+
+closed_loop:
+  policy:
+    kind: as1
+    persona:
+      path: "@root/data/local/raw/personas/agentsV3.json"
+      variant: original
+      on_missing: error
+    llm:
+      mode: endpoint
+      base_url: "https://inference.rcp.epfl.ch/v1"
+      model: "Qwen/Qwen3.6-35B-A3B-fp8"
+      api_key_env: RCP_API_KEY
+      max_in_flight: 1
+      account_max_in_flight: 1
+      queue_timeout_s: 300
+      deadline_s: 300
+      attempt_timeout_s: 60
+      max_attempts: 3
+    comfort:
+      discomfort_trigger_s: 600
+      decision_cooldown_s: 900
+      retry_backoff_s: 60
+  source:
+    kind: synthetic_constant
+    occupants_present: 1
+    activity_code: leisure_home
+    non_hvac_electric_power_W: 150.0
+  events:
+    - event_id: cold-1
+      event_type: comfort_breach
+      effective_sim_s: 0
+      person_id: "1"
+    - event_id: cold-2
+      event_type: comfort_breach
+      effective_sim_s: 0
+      person_id: "2"
+  dr_events:
+    - event_id: dr-stage-c-1
+      start_s: 1500
+      end_s: 2700
+      offered_delta_K: -2.0
+      reward: {kind: flat, amount_chf: 0.50}
+
+  live_smoke:
+    stage: stage_c_2p12t
+    api_call_profile: original
+    smoke_overrides:
+      extra_body:
+        chat_template_kwargs:
+          enable_thinking: false
+    debug_payload_dir: "@root/outputs/live_smoke_round1/debug/stage_c"
+    budget:
+      state_path: "@root/outputs/live_smoke_round1/budget_state.json"
+      max_attempts: 200
+      max_input_tokens: 1000000
+      max_output_tokens: 100000
+      wall_seconds: 1800
+      reserved_output_tokens: 1024
+      prior_attempts: 1
+      prior_input_tokens: 0
+      prior_output_tokens: 0
+
+outputs_dir: "@root/outputs"

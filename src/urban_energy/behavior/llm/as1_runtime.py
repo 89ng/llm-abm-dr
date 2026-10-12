@@ -1421,6 +1421,12 @@ class AS1ResidentPolicy:
         # resident's draw order can never leak into this resident's plan.
         for pid, agent in self._agents.items():
             self.llm.current_agent = pid
+            # telemetry attribution for the live adapter (harmless on the
+            # scripted double): elapsed sim seconds of this advance()
+            try:
+                self.llm.current_tick = int(observations.elapsed_s)
+            except Exception:
+                pass
             try:
                 with _agent_rng.use_agent_rng(self._rng_for(pid)):
                     await agent.run()
@@ -2098,6 +2104,17 @@ class AS1ResidentPolicy:
         if not self._closed:
             self._closed = True
             try:
+                # live-smoke: the real endpoint client must close on the
+                # private loop where all its requests ran — never from
+                # the coordinator's loop (single-loop invariant)
+                live_client = getattr(
+                    getattr(self, "llm", None), "_owned_client", None)
+                if live_client is not None:
+                    try:
+                        self._loop.run(live_client.aclose())
+                    except Exception:
+                        log.warning("live llm client close raised",
+                                    exc_info=True)
                 self._loop.close()
             except Exception:  # noqa: BLE001 - close must never raise
                 pass

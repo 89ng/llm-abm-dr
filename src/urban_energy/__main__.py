@@ -32,6 +32,24 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--config", required=True)
     p_run.add_argument("--mode", choices=["offline", "offline-mock", "live-smoke"],
                        default="offline")
+    p_run.add_argument(
+        "--api-call-profile",
+        choices=["original", "llm-abm-smoke"], default=None,
+        help="request-parameter profile for live-smoke (default: the "
+             "config's live_smoke.api_call_profile or 'original')")
+    p_run.add_argument(
+        "--print-request-config", action="store_true",
+        help="print the effective request surface (no secrets/prompts) "
+             "and exit without running")
+
+    p_probe = sub.add_parser(
+        "live-probe",
+        help="stage A: synthetic request probe through the real endpoint "
+             "stack under the shared live budget")
+    p_probe.add_argument("--config", required=True)
+    p_probe.add_argument(
+        "--api-call-profile",
+        choices=["original", "llm-abm-smoke"], default=None)
 
     p_resume = sub.add_parser("resume", help="resume a run from its checkpoint")
     p_resume.add_argument("--run-dir", required=True)
@@ -46,15 +64,32 @@ def main(argv: list[str] | None = None) -> int:
         return run_preflight(args.config, report_path=args.report)
 
     if args.command == "run":
+        if args.print_request_config:
+            from .simulation.cli import request_config_preview
+            import json as _json
+            try:
+                print(_json.dumps(request_config_preview(
+                    args.config, args.api_call_profile), indent=2))
+                return 0
+            except Exception as e:
+                print(f"preview failed: {e}", file=sys.stderr)
+                return 2
         if args.mode == "offline-mock":
             from .simulation.mock_loop import run_mock
             return run_mock(args.config)
         if args.mode == "offline":
             from .simulation.cli import run_offline
             return run_offline(args.config)
-        print("live-smoke requires a configured open-weights endpoint and budget; "
-              "not implemented at M0", file=sys.stderr)
+        if args.mode == "live-smoke":
+            from .simulation.cli import run_live_smoke
+            return run_live_smoke(
+                args.config, api_call_profile=args.api_call_profile)
         return 2
+
+    if args.command == "live-probe":
+        from .simulation.cli import live_probe
+        return live_probe(
+            args.config, api_call_profile=args.api_call_profile)
 
     if args.command == "resume":
         from .simulation.cli import resume_offline

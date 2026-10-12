@@ -97,8 +97,14 @@ def _person_segment_presence(hb, person_id: str) -> bool | None:
 
 
 def make_policy(spec: Any, scenario: ScenarioConfig,
-                config_dir=None, repo_root=None) -> Any:
-    """Build a ResidentPolicy from the wiring ``policy`` spec."""
+                config_dir=None, repo_root=None,
+                live_ctx: dict | None = None) -> Any:
+    """Build a ResidentPolicy from the wiring ``policy`` spec.
+
+    ``live_ctx`` carries the coordinator-built live-smoke resources
+    (``LiveBudget``, metrics sink, profile) into endpoint-mode policies;
+    offline construction never receives one.
+    """
     if spec is None or spec == "survey_feedback_v0" or (
         isinstance(spec, dict) and spec.get("kind") == "survey_feedback_v0"
     ):
@@ -115,7 +121,8 @@ def make_policy(spec: Any, scenario: ScenarioConfig,
     if kind == "llm":
         return _make_llm_policy(spec, scenario, config_dir, repo_root)
     if kind == "as1":
-        return _make_as1_policy(spec, scenario, config_dir, repo_root)
+        return _make_as1_policy(spec, scenario, config_dir, repo_root,
+                                live_ctx=live_ctx)
     raise ValueError(
         f"unknown resident policy {kind!r}; "
         "supported: survey_feedback_v0, scripted_feedback, llm, as1"
@@ -212,7 +219,8 @@ def _make_llm_policy(spec: dict, scenario: ScenarioConfig,
 
 
 def _make_as1_policy(spec: dict, scenario: ScenarioConfig,
-                     config_dir, repo_root) -> Any:
+                     config_dir, repo_root,
+                     live_ctx: dict | None = None) -> Any:
     """AS1 resident policy: real AgentSociety EnergyAgents (M1 integration).
 
     ``closed_loop.policy.as1``:
@@ -251,15 +259,23 @@ def _make_as1_policy(spec: dict, scenario: ScenarioConfig,
         )
     llm_cfg = dict(spec.get("llm") or {})
     mode = llm_cfg.get("mode", "scripted")
-    if mode != "scripted":
+    if mode == "endpoint":
+        if live_ctx is None:
+            raise ValueError(
+                "policy.llm.mode='endpoint' is only reachable via "
+                "--mode live-smoke (real provider calls are never made "
+                "from the offline path)")
+        scripted = _make_live_as1_llm(llm_cfg, live_ctx, scenario.run_id)
+    elif mode != "scripted":
         raise ValueError(
-            f"policy.llm.mode {mode!r} unsupported for as1; only the "
-            "offline scripted LLM double is wired this round")
-    scripted = ScriptedAS1LLM(
-        comfort_decision=llm_cfg.get("mock_action"),
-        guidance_option=llm_cfg.get("guidance_option", "Stay at home"),
-        plan=llm_cfg.get("plan"),
-    )
+            f"policy.llm.mode {mode!r} unsupported for as1; supported: "
+            "scripted (offline double) and endpoint (--mode live-smoke)")
+    else:
+        scripted = ScriptedAS1LLM(
+            comfort_decision=llm_cfg.get("mock_action"),
+            guidance_option=llm_cfg.get("guidance_option", "Stay at home"),
+            plan=llm_cfg.get("plan"),
+        )
     comfort_raw = dict(spec.get("comfort") or {})
     max_attempts = int(comfort_raw.get("max_attempts", 3))
     if max_attempts < 1:
@@ -295,6 +311,59 @@ def _make_as1_policy(spec: dict, scenario: ScenarioConfig,
     # exposed for offline verification (recorded outbound dialogs)
     policy.scripted_llm = scripted
     return policy
+
+
+def _make_live_as1_llm(llm_cfg: dict, live_ctx: dict, run_id: str) -> Any:
+    """Real provider stack for ``policy.llm.mode: endpoint`` (live-smoke).
+
+    Single LLMClient, in-flight = 1, no SDK retries; the shared
+    ``LiveBudget`` gates every provider attempt and reconciles usage via
+    the metrics sink. ``api_call_profile`` selects whether the declared
+    smoke overrides are injected — ``original`` never applies them.
+    """
+    from ..behavior.llm.as1_live import RealAS1LLM
+    from ..behavior.llm.client import (
+        LLMClient,
+        LLMClientConfig,
+        RetryPolicy,
+    )
+
+    if not llm_cfg.get("base_url") or not llm_cfg.get("model"):
+        raise ValueError(
+            "policy.llm.mode='endpoint' requires explicit base_url and "
+            "model — live calls are never assumed")
+    profile = live_ctx["api_call_profile"]
+    budget = live_ctx["budget"]
+    client = LLMClient(
+        LLMClientConfig(
+            model=llm_cfg["model"],
+            base_url=llm_cfg["base_url"],
+            api_key=llm_cfg.get("api_key") or "",
+            api_key_env=llm_cfg.get("api_key_env") or "RCP_API_KEY",
+            # RCP Basic: one in-flight request account-wide — never the
+            # library default of 200
+            max_in_flight=int(llm_cfg.get("max_in_flight", 1)),
+            account_max_in_flight=int(
+                llm_cfg.get("account_max_in_flight", 1)),
+            queue_timeout_s=float(llm_cfg.get("queue_timeout_s", 300.0)),
+            deadline_s=float(llm_cfg.get("deadline_s", 300.0)),
+            attempt_timeout_s=float(llm_cfg.get("attempt_timeout_s", 60.0)),
+            retry=RetryPolicy(
+                max_attempts=int(llm_cfg.get("max_attempts", 3))),
+            attempt_gate=budget.gate,
+            metrics=live_ctx["metrics"],
+            debug_payload_dir=live_ctx.get("debug_payload_dir"),
+        ))
+    adapter = RealAS1LLM(
+        client,
+        api_call_profile=profile,
+        smoke_overrides=live_ctx.get("smoke_overrides"),
+        run_id=run_id,
+    )
+    # the runner created the client's transport — hand it to the adapter
+    # so policy teardown closes it via the standard close() path
+    adapter._owned_client = client
+    return adapter
 
 
 def policy_profiles(wiring: dict, scenario: ScenarioConfig) -> list[dict]:
@@ -362,6 +431,81 @@ def _due_events(wiring: dict, elapsed_s: int, dt_s: int) -> list[SimEvent]:
 # ------------------------------------------------------------------ runner
 
 
+def build_live_ctx(wiring: dict, run_dir: Path, config_dir,
+                   repo_root, run_id: str) -> dict:
+    """Construct the shared live-smoke resources for one run/stage.
+
+    ``LiveBudget`` loads the round's shared ledger (``budget.state_path``
+    — all stage configs point at the same file); the metrics fanout
+    writes this run's per-call attribution log into its own run dir.
+    """
+    from ..behavior.llm.live_budget import LiveBudget, LiveBudgetConfig
+    from ..telemetry.llm.metrics import FanoutSink, JsonlMetricsSink
+    from ..config import resolve_path
+
+    live_spec = dict(wiring.get("live_smoke") or {})
+    if not live_spec:
+        raise ValueError(
+            "--mode live-smoke requires a closed_loop.live_smoke block "
+            "(api_call_profile + shared budget) — real provider calls "
+            "are never made implicitly")
+    bcfg = dict(live_spec.get("budget") or {})
+    state_path = bcfg.pop("state_path", None)
+    if state_path:
+        state_path = str(resolve_path(
+            str(state_path), config_dir, repo_root))
+    budget = LiveBudget(LiveBudgetConfig(
+        max_attempts=int(bcfg.get("max_attempts", 200)),
+        max_input_tokens=int(bcfg.get("max_input_tokens", 1_000_000)),
+        max_output_tokens=int(bcfg.get("max_output_tokens", 100_000)),
+        wall_seconds=float(bcfg.get("wall_seconds", 1800.0)),
+        reserved_output_tokens=int(
+            bcfg.get("reserved_output_tokens", 1024)),
+        prior_attempts=int(bcfg.get("prior_attempts", 0)),
+        prior_input_tokens=int(bcfg.get("prior_input_tokens", 0)),
+        prior_output_tokens=int(bcfg.get("prior_output_tokens", 0)),
+        ref_input_chf_per_mtok=float(
+            bcfg.get("ref_input_chf_per_mtok", 0.0322)),
+        ref_cached_input_chf_per_mtok=float(
+            bcfg.get("ref_cached_input_chf_per_mtok", 0.0032)),
+        ref_output_chf_per_mtok=float(
+            bcfg.get("ref_output_chf_per_mtok", 0.0965)),
+        state_path=state_path,
+    ))
+    budget.set_stage(str(live_spec.get("stage") or run_id))
+    metrics = FanoutSink(
+        budget, JsonlMetricsSink(run_dir / "llm_calls.jsonl"))
+    live_ctx = {
+        "budget": budget,
+        "metrics": metrics,
+        "api_call_profile": str(
+            live_spec.get("api_call_profile") or "original"),
+        "smoke_overrides": dict(live_spec.get("smoke_overrides") or {}),
+        "debug_payload_dir": (
+            str(resolve_path(str(live_spec["debug_payload_dir"]),
+                             config_dir, repo_root))
+            if live_spec.get("debug_payload_dir") else None),
+    }
+    if live_ctx["api_call_profile"] not in ("original", "llm-abm-smoke"):
+        raise ValueError(
+            "live_smoke.api_call_profile must be 'original' or "
+            f"'llm-abm-smoke', got {live_ctx['api_call_profile']!r}")
+    return live_ctx
+
+
+def _live_request_config(policy: Any, live_ctx: dict) -> dict:
+    """Effective call-surface summary — never secrets, never prompts."""
+    llm = getattr(policy, "llm", None)
+    fn = getattr(llm, "effective_request_config", None)
+    cfg = fn() if callable(fn) else {}
+    return {
+        "api_call_profile": live_ctx["api_call_profile"],
+        "declared_smoke_overrides": dict(
+            live_ctx.get("smoke_overrides") or {}),
+        **cfg,
+    }
+
+
 async def _close_owned_policy(policy: Any) -> None:
     """Close a runner-created policy and any client it owns.
 
@@ -395,6 +539,7 @@ async def run_closed_loop(
     resume_state: dict[str, Any] | None = None,
     max_ticks: int | None = None,
     policy: Any = None,
+    live: bool = False,
 ) -> dict[str, Any]:
     """Execute the closed loop over ``scenario.horizon_s`` and write artifacts.
 
@@ -455,10 +600,15 @@ async def run_closed_loop(
     source.reset(scenario)
 
     owns_policy = policy is None
+    live_ctx: dict | None = None
     try:
+        if live:
+            live_ctx = build_live_ctx(
+                wiring, run_dir, config_dir, repo_root, run_id)
         if owns_policy:
             policy = make_policy(wiring.get("policy", "survey_feedback_v0"),
-                                 scenario, config_dir, repo_root)
+                                 scenario, config_dir, repo_root,
+                                 live_ctx=live_ctx)
         # full SeedSpec passes through: wiring.seed_spec wins, else the
         # scenario's declared spec (incl. replicate_id and channels — R2-05).
         # wiring.replicate_id remains a deprecated shorthand override.
@@ -586,6 +736,36 @@ async def run_closed_loop(
                 raise ValueError(
                     f"resume refused: weather input changed since checkpoint "
                     f"{diffs}")
+            # live-smoke binding (M6): a live checkpoint may only continue
+            # in live mode under the SAME api_call_profile — profile is an
+            # experimental condition, mixing profiles in one run would
+            # contaminate the behavior comparison
+            live_cp = resume_state.get("live")
+            if live_cp is not None:
+                if live_ctx is None:
+                    raise ValueError(
+                        "resume refused: checkpoint was written by a "
+                        "live-smoke run; resume it via the live entry "
+                        "(resume --run-dir picks the mode up from the "
+                        "manifest)")
+                cp_profile = live_cp.get("api_call_profile")
+                if cp_profile != live_ctx["api_call_profile"]:
+                    raise ValueError(
+                        f"resume refused: api_call_profile changed "
+                        f"({cp_profile!r} -> "
+                        f"{live_ctx['api_call_profile']!r}); start a new "
+                        "run to change the call profile")
+                # the shared ledger file is the spend authority; if it is
+                # missing/stale the checkpoint counters are the floor —
+                # never resume with LESS spend than the checkpoint saw
+                cp_budget = live_cp.get("live_budget") or {}
+                if int(cp_budget.get("attempts", 0)) > \
+                        live_ctx["budget"].snapshot()["attempts"]:
+                    live_ctx["budget"].restore(cp_budget)
+            elif live_ctx is not None:
+                raise ValueError(
+                    "resume refused: this run is configured live-smoke "
+                    "but the checkpoint carries no live binding")
             emit("checkpoints", {"resumed_from_tick": int(resume_state["tick"]),
                                  "elapsed_s": elapsed0})
             log.info("resumed at tick %d (elapsed_s=%d)", start_tick, elapsed0)
@@ -821,6 +1001,12 @@ async def run_closed_loop(
                 "last_completed_delta_s": dt_eff,
                 "weather": weather_provider.describe(),
                 "first_failure": first_failure,
+                "live": ({
+                    "api_call_profile": live_ctx["api_call_profile"],
+                    "effective_request_config": _live_request_config(
+                        policy, live_ctx),
+                    "live_budget": live_ctx["budget"].snapshot(),
+                } if live_ctx is not None else None),
                 "last_outcomes": {
                     pid: o.model_dump(mode="json")
                     for pid, o in last_outcomes.items()},
@@ -863,7 +1049,7 @@ async def run_closed_loop(
         "run_id": run_id,
         "status": ("completed" if t >= horizon else "partial")
         if first_failure is None else "degraded",
-        "mode": "offline",
+        "mode": "live-smoke" if live else "offline",
         "steps": step_count,
         "first_failure": first_failure,
         "energy_balance_violations": energy_violations,
@@ -879,6 +1065,24 @@ async def run_closed_loop(
             "trace_dir": str(trace_dir),
             "checkpoint": str(run_dir / "checkpoint.json"),
         },
+        "live": ({
+            "api_call_profile": live_ctx["api_call_profile"],
+            "effective_request_config": _live_request_config(
+                policy, live_ctx),
+            "budget": live_ctx["budget"].summary(),
+            "calls_log": str(run_dir / "llm_calls.jsonl"),
+            "substitutes": {
+                "llm_service": "real endpoint "
+                               "(declared in policy.llm.base_url)",
+                "environment_clock": "SimClockEnvironment (sim time)",
+                "mobility/economy_rpc": "local doubles (no city RPC)",
+                "embedding": "DeterministicSparseEmbedding "
+                             "(hash-based stand-in)",
+                "thermal": "compact 1R1C backend (CPU reference)",
+            },
+            "note": "real-LLM-driven AS1 small-scale closed loop; items "
+                    "under 'substitutes' remain doubles by design",
+        } if live_ctx is not None else None),
     }
     (run_dir / "status.json").write_text(json.dumps(status, indent=2))
     return status
@@ -897,6 +1101,7 @@ _WIRING_KEYS = {
     "policy", "profiles", "source", "dr_events", "events",
     "household_overrides", "buildings", "seed_spec", "replicate_id",
     "benchmark", "replay", "weather", "on_policy_failure",
+    "live_smoke",
 }
 
 # scenario.behavior_source is a declared-intent field; the wiring source

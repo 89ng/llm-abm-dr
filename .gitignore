@@ -34,3 +34,6 @@ data/local
 vendor/agentsociety_v1
 references/agentsociety2
 outputs
+
+# Local smoke credential supplied by project owner
+/llm_abm_smoke_apikey.txt
