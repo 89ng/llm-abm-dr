@@ -1,0 +1,83 @@
+# Outer study specification; generated arms are standard shared-runner YAMLs.
+# Local WSL Bash: PYTHONPATH=src /home/zhang/llm_abm/.venv/bin/python -m
+# urban_energy.study.cohort --data-root /home/zhang/llm_abm/data/local
+# --output-dir /home/zhang/llm_abm/outputs/parameterized_study_2026-10-13/cohort
+study_version: parameterized_real_input_v1
+data_root: /home/zhang/llm_abm/data/local
+profile_source: predicted
+selection:
+  strategy: carrier_and_thermal_inertia_coverage
+  size: 21
+  estimator: purposive_mechanism_sample_not_population_weighted
+  thermal_missing_policy: strict_exclusion
+  trajectory_missing_policy: exclude_household
+equipment_modes:
+  - ideal_room_tracking
+  - wcc_fixed_terminal
+  - wcc_proportional_terminal
+  - wcc_hysteresis_terminal
+replicates: 10
+base_seed: 20261013
+time:
+  evaluation_start: "2025-01-15T00:00:00+01:00"
+  warmup_days: 14
+  evaluation_days: 3
+  warmup_decision_check_s: 900
+  evaluation_decision_check_s: 300
+  physics_substep_s: 60
+  activity_replay: supplied_simulated_single_day_tiled
+  solar: off_unconfirmed_signature_aperture_semantics
+  convergence_check:
+    warmup_days: [7, 14]
+    initial_temperature_offset_K: [-3, 0, 3]
+dr:
+  event_id: winter-evening-001
+  direction: heating
+  start_hour_first_evaluation_day: 18
+  duration_h: 2
+  offered_delta_K: 2
+  execution: shared_DRSessionManager
+preference_prior:
+  distribution: constant
+  mean_C: 20
+  low_offset_K: 1
+  high_offset_K: 2
+  source: declared_winter_prior_not_survey_thermometry
+engineering_priors:
+  version: parameterized_equipment_engineering_v1
+  capacity_allocation: "building_signature_W*min(1,dwelling_area/building_ERA)"
+  capacity_missing_W_m2: 80
+  heat_pump_cop: 3
+  direct_electric_cop: 1
+  gas_efficiency: 0.90
+  oil_efficiency: 0.85
+  biomass_efficiency: 0.80
+  district_efficiency: 1
+  other_efficiency: 1
+  unknown_efficiency: 1
+  design_room_C: 20
+  design_outdoor_C: -7
+  wcc_supply_ref_C: 45
+  wcc_outdoor_ref_C: 0
+  wcc_slope: 1
+  wcc_supply_min_C: 25
+  wcc_supply_max_C: 60
+  wcc_outdoor_cutoff_C: 15.5
+  emitter_water_drop_K: 10
+  fixed_opening: 1
+  proportional_band_K: 2
+  close_offset_K: 1
+  hysteresis_half_band_K: 0.5
+gains:
+  source: shared_backend_GainsConfig_defaults_explicitly_recorded
+  person_sensible_heat_W: 90
+  sleeping_person_heat_W: null
+  presence_boolean_persons: 1
+  non_hvac_heat_fraction: 0.9
+  occupant_interpretation: one_representative_person_household_boolean
+  household_load_multiplication: none
+artifacts:
+  root: /home/zhang/llm_abm/outputs/parameterized_study_2026-10-13
+  private_local_inputs: true
+  retain_full_traces: representative_and_failed_cases
+  retain_all: metrics_manifest_frozen_profiles_seeds
