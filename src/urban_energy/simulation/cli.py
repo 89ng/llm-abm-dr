@@ -163,7 +163,9 @@ def request_config_preview(config_path: str,
             f"got {profile!r}")
     pol = wiring.get("policy") or {}
     llm = dict(pol.get("llm") or {}) if isinstance(pol, dict) else {}
-    smoke = dict(live.get("smoke_overrides") or {})
+    from ..behavior.llm.as1_live import _validate_smoke_overrides
+    smoke = _validate_smoke_overrides(
+        dict(live.get("smoke_overrides") or {}))
     return {
         "run_id": scenario.run_id,
         "api_call_profile": profile,
@@ -339,20 +341,209 @@ _LIVE_PROBE_REQUESTS = [
             "temperature": 0.0,
             "max_tokens": 16,
         },
-        "expect": "text",
+        "expect": "thinking",
+        "expect_content": "OK",
     },
     {
         "name": "error_400",
         "kwargs": {
+            # invalid message role: passes local output bounds but is a
+            # permanent provider-side validation error on strict servers
+            # (a deliberately-invalid max_tokens would correctly be
+            # stopped by the LOCAL budget before any wire send)
             "dialog": [
-                {"role": "user", "content": "x"},
+                {"role": "not_a_role", "content": "x"},
             ],
             "temperature": 0.0,
-            "max_tokens": -1,  # deliberately invalid → permanent 4xx
+            "max_tokens": 16,
         },
         "expect": "error",
+        "expect_status": (400, 422),
     },
 ]
+
+
+def _probe_finish_reason(result: Any) -> str | None:
+    resp = getattr(result, "response", None) if result is not None else None
+    try:
+        return resp.choices[0].finish_reason if resp is not None else None
+    except Exception:
+        return None
+
+
+def _probe_reasoning_text(result: Any) -> str | None:
+    resp = getattr(result, "response", None) if result is not None else None
+    if resp is None:
+        return None
+    msg = resp.choices[0].message
+    for attr in ("reasoning_content", "reasoning"):
+        val = getattr(msg, attr, None)
+        if val:
+            return str(val)[:200]
+    return None
+
+
+def _evaluate_probe(req: dict, entry: dict, result: Any) -> None:
+    """Capability verdict for one probe request (M6-03).
+
+    A probe only ``pass``es on evidence of the capability it exercises —
+    "did not throw" is never sufficient. Verdicts: ``pass`` / ``fail`` /
+    ``unknown`` (evidence insufficient — HTTP 200 alone never proves the
+    thinking switch took effect).
+    """
+    expect = req["expect"]
+    evidence: dict[str, Any] = {}
+    entry["verdict"] = "fail"
+    entry["evidence"] = evidence
+
+    if entry["outcome"] == "error":
+        evidence["error_type"] = entry.get("error_type")
+        evidence["http_status"] = entry.get("http_status")
+        if expect != "error":
+            evidence["reason"] = "request raised an exception"
+            return
+        expected = set(req.get("expect_status") or {400})
+        status = entry.get("http_status")
+        if status in expected:
+            entry["verdict"] = "pass"
+            evidence["reason"] = (
+                f"expected provider error category {sorted(expected)}")
+        else:
+            evidence["reason"] = (
+                f"expected {sorted(expected)}; timeouts, auth failures "
+                "and connection errors do NOT satisfy this probe")
+        return
+
+    if expect == "error":
+        # provider accepted the deliberately-invalid request — the
+        # error-handling capability is NOT demonstrated
+        evidence["reason"] = (
+            "expected provider error but the request succeeded")
+        return
+
+    finish = _probe_finish_reason(result)
+    evidence["finish_reason"] = finish
+    truncated = finish == "length"
+    evidence["truncated"] = truncated
+
+    if expect in ("text", "thinking"):
+        content = result.content if result is not None else None
+        evidence["content_head"] = (content or "")[:200]
+        if not content or not str(content).strip():
+            evidence["reason"] = "empty content"
+            return
+        expected_text = req.get("expect_content", "READY")
+        import re as _re
+        if not _re.search(
+            rf"\b{_re.escape(expected_text.upper())}\b",
+            str(content).upper(),
+        ):
+            evidence["reason"] = (
+                f"expected content containing {expected_text!r}")
+            return
+        if truncated:
+            evidence["reason"] = "finish_reason=length (truncated)"
+            return
+        if expect == "thinking":
+            evidence["param_sent"] = True  # via provider_options kwargs
+            evidence["accepted"] = True    # HTTP call succeeded
+            reasoning = _probe_reasoning_text(result)
+            if reasoning:
+                evidence["effective"] = "evidence_suggests_enabled"
+                evidence["reasoning_head"] = reasoning
+                entry["verdict"] = "unknown"
+                evidence["reason"] = (
+                    "enable_thinking=False sent yet response carries "
+                    "reasoning content — switch may be ignored")
+            else:
+                # absence of reasoning_content is consistent with the
+                # switch but is NOT proof — report unknown per M6-03
+                evidence["effective"] = "unknown"
+                evidence["reason"] = (
+                    "no reasoning_content observed — consistent with "
+                    "enable_thinking=False but not provable from the "
+                    "response surface")
+                entry["verdict"] = "unknown"
+            return
+        entry["verdict"] = "pass"
+        return
+
+    if expect == "json":
+        content = result.content if result is not None else None
+        if not content:
+            evidence["reason"] = "empty content"
+            return
+        try:
+            parsed = json.loads(content)
+        except Exception as e:
+            evidence["reason"] = f"response is not valid JSON: {e}"
+            evidence["content_head"] = str(content)[:200]
+            return
+        if not isinstance(parsed, dict):
+            evidence["reason"] = "JSON payload is not an object"
+            return
+        required = req.get("expect_fields") or {
+            "status": (str, "ok"), "n": (int, 1)}
+        for field, (ftype, fval) in required.items():
+            got = parsed.get(field)
+            evidence[f"field_{field}"] = got
+            if not isinstance(got, ftype):
+                evidence["reason"] = (
+                    f"field {field!r} missing or wrong type")
+                return
+            if fval is not None and got != fval:
+                evidence["reason"] = (
+                    f"field {field!r}={got!r}, expected {fval!r}")
+                return
+        if truncated:
+            evidence["reason"] = "finish_reason=length (truncated)"
+            return
+        entry["verdict"] = "pass"
+        return
+
+    if expect == "tool_call":
+        resp = result.response if result is not None else result
+        msg = resp.choices[0].message if resp is not None else None
+        calls = list(getattr(msg, "tool_calls", None) or [])
+        evidence["tool_call_count"] = len(calls)
+        if not calls:
+            evidence["reason"] = (
+                "forced tool call produced no tool_calls")
+            return
+        expected_fn = req.get("expect_function", "request_local_setpoint")
+        names = [c.function.name for c in calls]
+        evidence["function_names"] = names
+        if expected_fn not in names:
+            evidence["reason"] = f"expected function {expected_fn!r}"
+            return
+        call = calls[names.index(expected_fn)]
+        try:
+            args = json.loads(call.function.arguments or "{}")
+        except Exception as e:
+            evidence["reason"] = (
+                f"tool arguments are not valid JSON: {e}")
+            evidence["arguments_head"] = str(
+                call.function.arguments)[:200]
+            return
+        if not isinstance(args, dict):
+            evidence["reason"] = "tool arguments are not an object"
+            return
+        sp = args.get("setpoint_C")
+        evidence["setpoint_C"] = sp
+        if not isinstance(sp, (int, float)):
+            evidence["reason"] = "required arg setpoint_C not numeric"
+            return
+        if not (15.0 <= float(sp) <= 30.0):
+            evidence["reason"] = f"setpoint_C={sp} outside [15, 30]"
+            return
+        if truncated:
+            evidence["reason"] = "finish_reason=length (truncated)"
+            return
+        entry["verdict"] = "pass"
+        return
+
+    evidence["reason"] = f"unknown probe expectation {expect!r}"
+    entry["verdict"] = "unknown"
 
 
 def live_probe(config_path: str,
@@ -413,6 +604,13 @@ def live_probe(config_path: str,
         print(f"live-probe setup failed: {e}", file=sys.stderr)
         return 2
 
+    # identical hook wiring as _make_live_as1_llm — the probe exercises
+    # the same gate/settle/wall-clock path as stages B/C
+    _smoke = live_ctx.get("smoke_overrides") or {}
+    _omit_null = (
+        live_ctx["api_call_profile"] == "llm-abm-smoke"
+        and bool(_smoke.get("omit_null_optionals"))
+    )
     client = LLMClient(
         LLMClientConfig(
             model=llm_cfg["model"],
@@ -428,6 +626,9 @@ def live_probe(config_path: str,
             retry=RetryPolicy(
                 max_attempts=int(llm_cfg.get("max_attempts", 3))),
             attempt_gate=live_ctx["budget"].gate,
+            attempt_settle=live_ctx["budget"].settle_attempt,
+            wall_clock=live_ctx["budget"].wall_remaining_s,
+            omit_none_optionals=_omit_null,
             metrics=live_ctx["metrics"],
             debug_payload_dir=live_ctx.get("debug_payload_dir"),
         ))
@@ -444,7 +645,8 @@ def live_probe(config_path: str,
     async def _run() -> None:
         nonlocal stopped
         for req in _LIVE_PROBE_REQUESTS:
-            adapter.current_tick = 0
+            adapter.current_tick_id = 0
+            adapter.current_elapsed_s = 0
             adapter.current_stage = f"probe:{req['name']}"
             entry: dict[str, Any] = {"name": req["name"],
                                      "expect": req["expect"]}
@@ -466,10 +668,13 @@ def live_probe(config_path: str,
                 entry["outcome"] = "error"
                 entry["error_type"] = type(e).__name__
                 entry["error"] = str(e)[:400]
+                entry["http_status"] = getattr(e, "status_code", None)
                 if type(e).__name__ == "LiveBudgetExhausted":
                     stopped = getattr(e, "reason", "budget")
+                    _evaluate_probe(req, entry, None)
                     results.append(entry)
                     break
+            _evaluate_probe(req, entry, adapter.last_result)
             results.append(entry)
 
     async def _main() -> None:
@@ -490,14 +695,21 @@ def live_probe(config_path: str,
         "budget": live_ctx["budget"].summary(),
         "calls_log": str(run_dir / "llm_calls.jsonl"),
     }
+    report["verdicts"] = {
+        r["name"]: r["verdict"] for r in results}
     (run_dir / "probe_results.json").write_text(
         json.dumps(report, indent=2, ensure_ascii=False, default=str))
     print(json.dumps(report, indent=2, ensure_ascii=False, default=str))
-    # probe "passed" when every request produced its expected outcome
-    # kind (errors count only for the deliberate error probe)
-    ok = stopped is None and all(
-        (r["outcome"] == "error") == (r["expect"] == "error")
-        for r in results) and len(results) == len(_LIVE_PROBE_REQUESTS)
+    # Stage A capability gate (M6-03): every probe must complete and
+    # produce evidence-based "pass"; "unknown" (e.g. thinking effect
+    # unprovable) is allowed but always reported explicitly for the
+    # reviewer; ANY "fail" or a budget/wall stop fails the stage.
+    ok = (
+        stopped is None
+        and len(results) == len(_LIVE_PROBE_REQUESTS)
+        and all(r["verdict"] in ("pass", "unknown") for r in results)
+        and any(r["verdict"] == "pass" for r in results)
+    )
     return 0 if ok else 1
 
 

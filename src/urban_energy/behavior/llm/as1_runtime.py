@@ -1422,9 +1422,11 @@ class AS1ResidentPolicy:
         for pid, agent in self._agents.items():
             self.llm.current_agent = pid
             # telemetry attribution for the live adapter (harmless on the
-            # scripted double): elapsed sim seconds of this advance()
+            # scripted double): tick id and elapsed seconds are DISTINCT
+            # fields — never collapse one into the other (M6-02).
             try:
-                self.llm.current_tick = int(observations.elapsed_s)
+                self.llm.current_tick_id = int(observations.tick_id)
+                self.llm.current_elapsed_s = int(observations.elapsed_s)
             except Exception:
                 pass
             try:

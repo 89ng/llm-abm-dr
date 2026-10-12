@@ -434,14 +434,29 @@ class LiveBudget:
     # -- metrics-sink protocol -------------------------------------------------
 
     def record(self, rec: Any) -> None:
-        """Metrics-sink compatibility shim — does NOT move counters.
+        """Metrics-sink endpoint + conservative flush safety net.
 
-        Settlement via ``settle_attempt`` is the accounting authority;
-        records are only kept (bounded, in-memory) for diagnostics.
+        Settlement via ``settle_attempt`` is the accounting authority.
+        If a call completes while any attempt is still persisted
+        ``in_flight`` (e.g. a consumer wired ``attempt_gate`` without
+        ``attempt_settle``), those attempts are settled CONSERVATIVELY
+        as ``unknown`` — the provider may have consumed them and the
+        charge must never read zero. With the correct wiring no
+        in-flight attempts remain here, so this is a no-op. Live
+        concurrency is 1, so in-flight attempts at record time can only
+        belong to the completed call.
         """
         with self._lock:
             self._sink_records.append(rec)
             del self._sink_records[:-_SINK_RECORDS_KEEP]
+            changed = False
+            for entry in self._state.attempt_ledger:
+                if entry.get("status") == "in_flight":
+                    self._settle_entry(entry, "unknown")
+                    changed = True
+            if changed:
+                self._recompute_reservations()
+                self._flush_shared()
 
     # -- checkpoint binding -----------------------------------------------------
 

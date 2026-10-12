@@ -335,17 +335,33 @@ def test_snapshot_restore_merges_never_regresses(tmp_path):
     assert st["input_tokens"] == 40
 
 
-def test_record_is_diagnostics_only(tmp_path):
-    """The metrics-sink protocol must not move counters — settlement is
-    the authority."""
+def test_record_flushes_orphaned_inflight_conservatively(tmp_path):
+    """record() is the metrics sink + a safety net: an attempt still
+    in-flight when the call record arrives (consumer wired gate without
+    settle) is settled CONSERVATIVELY as unknown — never released as
+    zero."""
     b = _budget(tmp_path)
     tok = b.gate(1, 100)
     b.record(_rec(attempts=1, in_tok=9999, out_tok=9999))
     st = b.snapshot()
-    assert st["attempts"] == 0
-    assert st["input_tokens"] == 0
-    assert st["reserved_attempts_in_flight"] == 1  # still reserved
+    assert st["attempts"] == 1
+    assert st["input_tokens"] == 100  # reservation kept as the charge
+    assert st["reserved_attempts_in_flight"] == 0
+    # the flushed attempt cannot be re-settled with fabricated usage
     b.settle_attempt(tok, "ok", input_tokens=10, output_tokens=5)
+    assert b.snapshot()["input_tokens"] == 100
+
+
+def test_record_noop_when_settle_wired(tmp_path):
+    """With settle wired, no in-flight remains at record time → no-op."""
+    b = _budget(tmp_path)
+    tok = b.gate(1, 100)
+    b.settle_attempt(tok, "ok", input_tokens=10, output_tokens=5)
+    st_before = b.snapshot()
+    b.record(_rec(attempts=1, in_tok=9999, out_tok=9999))
+    st = b.snapshot()
+    assert st["attempts"] == st_before["attempts"] == 1
+    assert st["input_tokens"] == st_before["input_tokens"] == 10
 
 
 def test_settle_attempt_validation_and_idempotence(tmp_path):

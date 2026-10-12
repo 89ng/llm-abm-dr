@@ -299,7 +299,8 @@ async def test_tags_stage_and_request_records():
     client = make_client(ep, metrics=metrics)
     llm = make_adapter(client)
     llm.current_agent = "p7"
-    llm.current_tick = 42
+    llm.current_tick_id = 42
+    llm.current_elapsed_s = 12600
     try:
         await llm.atext_request(
             [{"role": "user", "content": f"{COMFORT_MARKER}\nchoose"}]
@@ -308,7 +309,8 @@ async def test_tags_stage_and_request_records():
         assert rec.tags == {
             "run_id": "r1",
             "person": "p7",
-            "tick": "42",
+            "tick_id": "42",
+            "elapsed_s": "12600",
             "stage": "comfort",
         }
         entry = llm._log_list[0]

@@ -334,6 +334,14 @@ def _make_live_as1_llm(llm_cfg: dict, live_ctx: dict, run_id: str) -> Any:
             "model — live calls are never assumed")
     profile = live_ctx["api_call_profile"]
     budget = live_ctx["budget"]
+    smoke_overrides = live_ctx.get("smoke_overrides") or {}
+    # ``omit_null_optionals`` is an approved smoke-only diff (D38): under
+    # "original" it is never applied — the wire keeps vendor-identical
+    # explicit nulls.
+    omit_null = (
+        profile == "llm-abm-smoke"
+        and bool(smoke_overrides.get("omit_null_optionals"))
+    )
     client = LLMClient(
         LLMClientConfig(
             model=llm_cfg["model"],
@@ -350,7 +358,12 @@ def _make_live_as1_llm(llm_cfg: dict, live_ctx: dict, run_id: str) -> Any:
             attempt_timeout_s=float(llm_cfg.get("attempt_timeout_s", 60.0)),
             retry=RetryPolicy(
                 max_attempts=int(llm_cfg.get("max_attempts", 3))),
+            # every provider attempt is gated + settled individually;
+            # the round wall clock bounds queueing, HTTP and backoff
             attempt_gate=budget.gate,
+            attempt_settle=budget.settle_attempt,
+            wall_clock=budget.wall_remaining_s,
+            omit_none_optionals=omit_null,
             metrics=live_ctx["metrics"],
             debug_payload_dir=live_ctx.get("debug_payload_dir"),
         ))
@@ -439,6 +452,7 @@ def build_live_ctx(wiring: dict, run_dir: Path, config_dir,
     — all stage configs point at the same file); the metrics fanout
     writes this run's per-call attribution log into its own run dir.
     """
+    from ..behavior.llm.as1_live import _validate_smoke_overrides
     from ..behavior.llm.live_budget import LiveBudget, LiveBudgetConfig
     from ..telemetry.llm.metrics import FanoutSink, JsonlMetricsSink
     from ..config import resolve_path
@@ -459,8 +473,13 @@ def build_live_ctx(wiring: dict, run_dir: Path, config_dir,
         max_input_tokens=int(bcfg.get("max_input_tokens", 1_000_000)),
         max_output_tokens=int(bcfg.get("max_output_tokens", 100_000)),
         wall_seconds=float(bcfg.get("wall_seconds", 1800.0)),
-        reserved_output_tokens=int(
-            bcfg.get("reserved_output_tokens", 1024)),
+        # declared per-request output ceiling when the caller omits
+        # max_tokens (covers reasoning tokens the service bills as
+        # output); ``reserved_output_tokens`` kept as a deprecated alias
+        default_output_ceiling=int(
+            bcfg.get("default_output_ceiling")
+            or bcfg.get("reserved_output_tokens")
+            or 2048),
         prior_attempts=int(bcfg.get("prior_attempts", 0)),
         prior_input_tokens=int(bcfg.get("prior_input_tokens", 0)),
         prior_output_tokens=int(bcfg.get("prior_output_tokens", 0)),
@@ -480,7 +499,9 @@ def build_live_ctx(wiring: dict, run_dir: Path, config_dir,
         "metrics": metrics,
         "api_call_profile": str(
             live_spec.get("api_call_profile") or "original"),
-        "smoke_overrides": dict(live_spec.get("smoke_overrides") or {}),
+        # validated at ctx build so unapproved paths fail before wiring
+        "smoke_overrides": _validate_smoke_overrides(
+            dict(live_spec.get("smoke_overrides") or {})),
         "debug_payload_dir": (
             str(resolve_path(str(live_spec["debug_payload_dir"]),
                              config_dir, repo_root))

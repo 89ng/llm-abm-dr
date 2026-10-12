@@ -128,7 +128,9 @@ closed_loop:
       max_input_tokens: 1000000
       max_output_tokens: 100000
       wall_seconds: 1800
-      reserved_output_tokens: 1024
+      # per-request output ceiling when caller omits max_tokens (covers
+      # reasoning tokens the service bills as output)
+      default_output_ceiling: 2048
       prior_attempts: 1
       prior_input_tokens: 0
       prior_output_tokens: 0

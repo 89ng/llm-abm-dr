@@ -52,9 +52,52 @@ API_CALL_PROFILES = ("original", "llm-abm-smoke")
 # module does not pull the heavy as1_runtime import chain at load time.
 COMFORT_MARKER = "AS1_COMFORT_CONTROL_DECISION"
 
-# allowlisted top-level keys of smoke_overrides (request-level diffs);
-# today only extra_body (= provider_options channel) may be injected.
-_ALLOWED_SMOKE_KEYS = frozenset({"extra_body"})
+# Allowlisted smoke diffs, exact to field path (M6-02). ``extra_body``
+# may ONLY carry ``chat_template_kwargs.enable_thinking`` — the SDK merges
+# extra_body into the top-level request body, so any other key could
+# hijack model/messages/tools/etc. ``omit_null_optionals`` is a dedicated
+# bool switch (translated by the runner into
+# ``LLMClientConfig.omit_none_optionals``) for endpoints that reject
+# explicit null scalars. Every other path is rejected before any send.
+_ALLOWED_SMOKE_TOP_LEVEL = frozenset({"extra_body", "omit_null_optionals"})
+_ALLOWED_SMOKE_EXTRA_BODY: dict[str, dict[str, type]] = {
+    "chat_template_kwargs": {"enable_thinking": bool},
+}
+
+
+def _validate_smoke_overrides(overrides: dict[str, Any]) -> dict[str, Any]:
+    """Reject unapproved smoke override paths before construction."""
+    unknown = set(overrides) - _ALLOWED_SMOKE_TOP_LEVEL
+    if unknown:
+        raise ValueError(
+            f"smoke_overrides key(s) not approved: {sorted(unknown)}; "
+            "allowed: extra_body.chat_template_kwargs.enable_thinking, "
+            "omit_null_optionals"
+        )
+    extra = overrides.get("extra_body")
+    if extra is not None:
+        if not isinstance(extra, dict):
+            raise ValueError("smoke_overrides['extra_body'] must be a dict")
+        for key, value in extra.items():
+            leaves = _ALLOWED_SMOKE_EXTRA_BODY.get(key)
+            if leaves is None or not isinstance(value, dict):
+                raise ValueError(
+                    f"extra_body.{key} is not an approved smoke override"
+                )
+            for leaf, leaf_value in value.items():
+                leaf_type = leaves.get(leaf)
+                if leaf_type is None or not isinstance(leaf_value, leaf_type):
+                    raise ValueError(
+                        f"extra_body.{key}.{leaf} is not an approved smoke "
+                        f"override (allowed leaves: {sorted(leaves)}, typed "
+                        f"bool)"
+                    )
+    if "omit_null_optionals" in overrides and not isinstance(
+        overrides["omit_null_optionals"], bool
+    ):
+        raise ValueError(
+            "omit_null_optionals override must be a bool")
+    return copy.deepcopy(overrides)
 
 
 def _deep_merge_caller_wins(base: dict, caller: dict) -> dict:
@@ -130,13 +173,9 @@ class RealAS1LLM(LLM):
         self.api_call_profile = api_call_profile
         self.run_id = run_id
         self.owns_client = owns_client
-        self.smoke_overrides = copy.deepcopy(smoke_overrides or {})
-        unknown = set(self.smoke_overrides) - _ALLOWED_SMOKE_KEYS
-        if unknown:
-            raise ValueError(
-                f"unsupported smoke_overrides keys {sorted(unknown)}; "
-                f"allowed: {sorted(_ALLOWED_SMOKE_KEYS)}"
-            )
+        self.smoke_overrides = _validate_smoke_overrides(
+            smoke_overrides or {}
+        )
         # The applied subset: smoke diffs may ONLY reach the wire under
         # the smoke profile — under "original" this stays empty even when
         # smoke_overrides is configured or explicitly passed.
@@ -146,16 +185,15 @@ class RealAS1LLM(LLM):
                 if profile_overrides_active is not None
                 else self.smoke_overrides
             )
-            self.profile_overrides_active = copy.deepcopy(active)
-            extra = self.profile_overrides_active.get("extra_body")
-            if extra is not None and not isinstance(extra, dict):
-                raise ValueError(
-                    "smoke_overrides['extra_body'] must be a dict"
-                )
+            self.profile_overrides_active = _validate_smoke_overrides(active)
+            # omit_null_optionals is consumed at client-construction time
+            # (runner maps it to LLMClientConfig.omit_none_optionals); it
+            # stays visible here so manifests record the effective diff.
         else:
             self.profile_overrides_active = {}
         self.current_agent: str | None = None
-        self.current_tick: int | str | None = None
+        self.current_tick_id: int | None = None
+        self.current_elapsed_s: int | None = None
         # optional explicit stage override (live-probe names its fixed
         # requests); when unset the stage is classified from the dialog
         self.current_stage: str | None = None
@@ -163,6 +201,7 @@ class RealAS1LLM(LLM):
         self._log_list: list[dict] = []
         self.prompt_tokens_used = 0
         self.completion_tokens_used = 0
+        self.last_result = None  # last LLMResult (probe finish_reason/usage)
         self._closed = False
 
     def _merge_options(
@@ -224,10 +263,21 @@ class RealAS1LLM(LLM):
         effective_options, sent_overrides = self._merge_options(
             provider_options
         )
+        # tick_id and elapsed_s are DISTINCT telemetry axes: tick 0 must
+        # stay "0", and elapsed seconds must never masquerade as tick id.
         tags = {
             "run_id": self.run_id,
             "person": str(self.current_agent or ""),
-            "tick": str(self.current_tick or ""),
+            "tick_id": (
+                str(self.current_tick_id)
+                if self.current_tick_id is not None
+                else ""
+            ),
+            "elapsed_s": (
+                str(self.current_elapsed_s)
+                if self.current_elapsed_s is not None
+                else ""
+            ),
             "stage": self.current_stage or _classify_stage(dialog),
         }
         result = await self.client.complete(
@@ -246,6 +296,7 @@ class RealAS1LLM(LLM):
             max_attempts=retries,
             tags=tags,
         )
+        self.last_result = result
         self.prompt_tokens_used += result.usage["input_tokens"]
         self.completion_tokens_used += result.usage["output_tokens"]
         self._log_list.append(
