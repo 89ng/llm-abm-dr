@@ -15,6 +15,7 @@ ready_for_codex_review / codex_approved / blocked。
 | M5 集成 | 协调者 | ready_for_codex_review | 0.1 | 207c56d | 全量 466 passed | — | R4-01/02 关闭（outputs/r4_verify/REPORT.md，探针复验）；vendor e3479ee；live-smoke/GPU/RCP 待外部资源 |
 | 数据审计 | 只读子智能体 898c4729 | completed | — | docs/progress/DATA_AUDIT.md | — | — | 已供 M3/M4 引用 |
 | 验证·接口/异步 | 只读子智能体 cea37b5b | completed | — | 报告已收（12 项确认缺陷） | — | — | 协调者侧已修（D16），M1/M3/M4 项已分派 |
+| M6 真实LLM小试准备 | 协调者+子智能体ae93b66c | ready_for_codex_review | 0.1 | ad8f3af (含 m6-llm-adapter 499d092) | 全量 501 passed | — | live-smoke入口/适配器/profile/预算已离线验证；真实推理由Codex主持（阶段A→B/C）；替身清单见 D37 |
 | 验证·物理/舒适 | 只读子智能体 174c5368 | completed | — | 报告已收（3 确认缺陷） | — | — | 已修 presence/词表 + JAX latch（D17，M2 a8bb7cc） |
 | M1 验证跟进 | 子智能体 27bd85fa | completed | — | merged main (c52a874) | +11 tests | — | 四项全部确认为真 bug 并已修复合并 |
 | M3 验证跟进 | 子智能体 38b8f352 | completed | — | merged main (c1c7d29) | +12 tests | — | 游标完整性校验 + gap 显式旗标已并入 |
