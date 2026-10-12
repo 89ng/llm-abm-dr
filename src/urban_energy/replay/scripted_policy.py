@@ -141,7 +141,8 @@ class ScriptedFeedbackPolicy:
                 if (po.dr_event.status == "offered"
                         and ev not in st.dr_answered):
                     rs.append("dr_offer")
-                elif ev in st.dr_accepted:
+                elif (ev in st.dr_accepted
+                        and po.dr_event.status == "accepted"):
                     disc = (po.comfort_state.continuous_discomfort_s
                             if po.comfort_state else 0)
                     if disc >= cfg.dr_withdraw_discomfort_s:
@@ -172,30 +173,21 @@ class ScriptedFeedbackPolicy:
                 st.dr_answered.add(ev)
                 if accept:
                     st.dr_accepted.add(ev)
-                    st.current_target_C = (
-                        po.dr_event.target_setpoint_C
-                        if po.dr_event.target_setpoint_C is not None
-                        else st.current_target_C - offered)
                 decisions.append(self._mk(
                     po, st, ActionType.ACCEPT_DR if accept
                     else ActionType.DECLINE_DR, now,
                     value=None, unit=None,
                     reason_code="dr_accept_within_tolerance" if accept
-                    else "dr_exceeds_tolerance"))
+                    else "dr_exceeds_tolerance",
+                    dr_event_id=ev))
                 continue
             if po.dr_event and "dr_withdraw_discomfort" in reasons:
                 ev = po.dr_event.event_id
                 st.dr_accepted.discard(ev)
-                st.current_target_C = min(
-                    cfg.target_max_C,
-                    max(cfg.target_min_C, cfg.T_pref_C))
                 decisions.append(self._mk(
                     po, st, ActionType.WITHDRAW_DR, now,
-                    reason_code="withdraw_due_to_discomfort"))
-                decisions.append(self._mk(
-                    po, st, ActionType.REQUEST_LOCAL_SETPOINT, now,
-                    value=st.current_target_C, unit="degC",
-                    reason_code="restore_target_after_withdraw"))
+                    reason_code="withdraw_due_to_discomfort",
+                    dr_event_id=ev))
                 continue
             if T is None:
                 continue
@@ -220,7 +212,8 @@ class ScriptedFeedbackPolicy:
 
     def _mk(self, po: Any, st: PersonState, action: ActionType, now: int,
             value: float | None = None, unit: str | None = None,
-            reason_code: str = "") -> Decision:
+            reason_code: str = "",
+            dr_event_id: str | None = None) -> Decision:
         st.decision_seq += 1
         rid = f"{po.person_id}:d{st.decision_seq:05d}"
         st.last_request_id = rid
@@ -230,7 +223,8 @@ class ScriptedFeedbackPolicy:
             requested_value=value, unit=unit,
             effective_from_s=now, valid_until_s=None,
             reason_code=reason_code, policy_kind=self.policy_kind,
-            decision_status=DecisionStatus.READY)
+            decision_status=DecisionStatus.READY,
+            dr_event_id=dr_event_id)
 
     # store reasons between advance() and decide() (same snapshot)
     def ingest_feedback(self, feedback: FeedbackBatch) -> None:

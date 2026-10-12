@@ -77,6 +77,10 @@ class PolicyKind(str, Enum):
     SCRIPTED_FEEDBACK = "scripted_feedback"
     STOCHASTIC_GENERATOR = "stochastic_generator"
     MOCK = "mock"
+    # coordinator-emitted DR companion controls (apply/restore). Not a
+    # resident policy; used so traces attribute the control request to the
+    # shared DR session layer rather than to any strategy (M6 DR repair).
+    DR_SESSION = "dr_session"
 
 
 class DecisionStatus(str, Enum):

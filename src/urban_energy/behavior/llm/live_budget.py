@@ -90,17 +90,34 @@ class LiveBudgetExhausted(RuntimeError):
 
 @dataclass
 class LiveBudgetConfig:
-    """Shared round limits — one allocation across stages and resume."""
+    """Shared round limits — one allocation across stages and resume.
 
-    max_attempts: int = 200
+    Budget layering (M6): attempt and wall-clock limits are HARD gates;
+    token limits are HARD only when ``enforce_tokens`` is set — the agreed
+    first-round RCP Basic smoke treats 1M-input/100k-output as MONITORING
+    thresholds (``enforce_tokens: false``) while keeping the 200-attempt /
+    1800 s envelope enforced. Formal multi-agent experiments declare their
+    own independent limits — they never inherit the smoke envelope — and
+    may pass ``max_attempts=None`` / ``wall_seconds=None`` for unlimited.
+    """
+
+    max_attempts: int | None = 200
     max_input_tokens: int = 1_000_000
     max_output_tokens: int = 100_000
-    wall_seconds: float = 1800.0
+    wall_seconds: float | None = 1800.0
+
+    # False => token thresholds are monitoring-only: the ledger still
+    # tracks/reserves them and reports crossings, but the gate never
+    # refuses on token grounds. Attempt/wall limits and the unbounded-
+    # generation refusal are unaffected.
+    enforce_tokens: bool = True
 
     # declared output bound used when a request carries no max_tokens of
-    # its own; must cover reasoning tokens too (services bill them as
-    # output). None + no per-request bound => the gate refuses with
-    # "output_bound_unknown" (unbounded generation is never sent).
+    # its own — a LOCAL ledger reservation estimate, never injected into
+    # the wire request and NOT a provider-side cap; must cover reasoning
+    # tokens too (services bill them as output). None + no per-request
+    # bound => the gate refuses with "output_bound_unknown" (unbounded
+    # generation is never sent).
     default_output_ceiling: int | None = None
 
     # DEPRECATED: former fixed per-attempt output reservation. Still
@@ -325,7 +342,8 @@ class LiveBudget:
             if st.stopped_reason:
                 raise LiveBudgetExhausted(
                     "stopped", f"round already stopped: {st.stopped_reason}")
-            if st.wall_started_at is not None:
+            if st.wall_started_at is not None and cfg.wall_seconds \
+                    is not None:
                 elapsed = time.time() - st.wall_started_at
                 if elapsed >= cfg.wall_seconds:
                     self._refuse(
@@ -347,24 +365,26 @@ class LiveBudget:
                 raise LiveBudgetExhausted(
                     "output_bound_unknown",
                     f"negative output bound {bound}")
-            if (st.attempts + st.reserved_attempts_in_flight
+            if (cfg.max_attempts is not None
+                    and st.attempts + st.reserved_attempts_in_flight
                     >= cfg.max_attempts):
                 self._refuse(
                     "max_attempts",
                     f"{st.attempts}+{st.reserved_attempts_in_flight} "
                     f">= {cfg.max_attempts}")
             reserved_in = max(0, int(est_input_tokens))
-            if (st.input_tokens + st.reserved_input_tokens + reserved_in
-                    > cfg.max_input_tokens):
-                self._refuse("max_input_tokens")
-            # the reservation must FIT — never clamp the caller's bound
-            if (st.output_tokens + st.reserved_output_tokens + bound
-                    > cfg.max_output_tokens):
-                self._refuse(
-                    "max_output_tokens",
-                    f"reserved {bound} > remaining "
-                    f"{cfg.max_output_tokens - st.output_tokens
-                       - st.reserved_output_tokens}")
+            if cfg.enforce_tokens:
+                if (st.input_tokens + st.reserved_input_tokens
+                        + reserved_in > cfg.max_input_tokens):
+                    self._refuse("max_input_tokens")
+                # the reservation must FIT — never clamp the caller's bound
+                if (st.output_tokens + st.reserved_output_tokens + bound
+                        > cfg.max_output_tokens):
+                    self._refuse(
+                        "max_output_tokens",
+                        f"reserved {bound} > remaining "
+                        f"{cfg.max_output_tokens - st.output_tokens
+                           - st.reserved_output_tokens}")
             if st.wall_started_at is None:
                 st.wall_started_at = time.time()
             st.attempt_seq += 1
@@ -376,6 +396,8 @@ class LiveBudget:
                 "status": "in_flight",
                 "est_input_tokens": reserved_in,
                 "reserved_output_tokens": bound,
+                "token_limits_mode": (
+                    "enforce" if cfg.enforce_tokens else "monitor"),
                 "gated_at": time.time(),
             })
             st.reserved_attempts_in_flight += 1
@@ -426,7 +448,8 @@ class LiveBudget:
         and stage switches share — and never reset — the round clock.
         """
         with self._lock:
-            if self._state.wall_started_at is None:
+            if (self._state.wall_started_at is None
+                    or self.config.wall_seconds is None):
                 return None
             return self.config.wall_seconds - (
                 time.time() - self._state.wall_started_at)
@@ -545,6 +568,8 @@ class LiveBudget:
             "cached_input_tokens": st.cached_input_tokens,
             "wall_elapsed_s": round(elapsed, 3),
             "wall_seconds": self.config.wall_seconds,
+            "token_limits_mode": (
+                "enforce" if self.config.enforce_tokens else "monitor"),
             "stopped_reason": st.stopped_reason,
             "stage_attempts": dict(st.stage_attempts),
             "reference_cost_chf": cost,

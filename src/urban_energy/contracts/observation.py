@@ -62,12 +62,20 @@ class DRSpec(ContractModel):
     event_id: str
     start_s: int | None = None
     end_s: int | None = None
-    offered_delta_K: float | None = None
+    offered_delta_K: float | None = None  # non-negative magnitude (D12)
+    direction: str | None = None  # "heating" lowers target, "cooling" raises
     target_setpoint_C: float | None = None
-    status: str | None = None  # offered | accepted | declined | withdrawn | expired
+    # per-person AUTHORITATIVE participation state projected by the shared
+    # DR session layer: offered | accepted | declined | withdrawn | expired
+    status: str | None = None
     reward: dict | None = None
     exit_conditions: dict | None = None
     allowed_forecast: dict | None = None
+    # confirmation/execution fields (set by the shared DR layer once the
+    # protocol decision is confirmed — never by intent alone)
+    confirmed_delta_K: float | None = None
+    confirmed_target_setpoint_C: float | None = None
+    control_state: str | None = None  # pending|applied|failed:*|skipped:*|no_control
 
 
 class PersonObservation(ContractModel):

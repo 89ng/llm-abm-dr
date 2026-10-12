@@ -48,6 +48,7 @@ from ..comfort.evaluator import ComfortEvaluator, ComfortSegment, PersonComfortP
 from ..parameters.thermal import params_from_scenario
 from ..thermal.backend import ThermalBackend, initial_state_from_scenario
 from .action_resolver import ActionResolverSkeleton
+from .dr_session import DRSessionManager
 from .sources import make_behavior_source
 
 
@@ -416,24 +417,6 @@ def policy_profiles(wiring: dict, scenario: ScenarioConfig) -> list[dict]:
 # ------------------------------------------------------------------ run spec
 
 
-def _active_dr(wiring: dict, elapsed_s: int) -> dict[str, DRSpec]:
-    """DR specs whose [start_s, end_s) window contains this tick."""
-    persons = wiring.get("_person_ids", [])
-    out: dict[str, DRSpec] = {}
-    for d in wiring.get("dr_events", []):
-        spec = DRSpec.model_validate(d)
-        start = spec.start_s or 0
-        end = spec.end_s if spec.end_s is not None else 2**63 - 1
-        if not (start <= elapsed_s < end):
-            continue
-        pid = d.get("person_id")
-        targets = [pid] if pid else persons
-        for t in targets:
-            if t is not None:
-                out[t] = spec
-    return out
-
-
 def _due_events(wiring: dict, elapsed_s: int, dt_s: int) -> list[SimEvent]:
     return [
         SimEvent.model_validate(e) for e in wiring.get("events", [])
@@ -468,11 +451,25 @@ def build_live_ctx(wiring: dict, run_dir: Path, config_dir,
     if state_path:
         state_path = str(resolve_path(
             str(state_path), config_dir, repo_root))
+
+    def _opt_int(key: str, default: int | None) -> int | None:
+        v = bcfg.get(key, default)
+        return None if v is None else int(v)
+
+    def _opt_float(key: str, default: float | None) -> float | None:
+        v = bcfg.get(key, default)
+        return None if v is None else float(v)
+
     budget = LiveBudget(LiveBudgetConfig(
-        max_attempts=int(bcfg.get("max_attempts", 200)),
+        # null in config = unlimited (formal experiments); the smoke
+        # envelope stays 200 attempts / 1800 s unless explicitly relaxed
+        max_attempts=_opt_int("max_attempts", 200),
         max_input_tokens=int(bcfg.get("max_input_tokens", 1_000_000)),
         max_output_tokens=int(bcfg.get("max_output_tokens", 100_000)),
-        wall_seconds=float(bcfg.get("wall_seconds", 1800.0)),
+        wall_seconds=_opt_float("wall_seconds", 1800.0),
+        # smoke round: token totals are agreed monitoring thresholds;
+        # formal experiments set enforce_tokens: true (or omit => strict)
+        enforce_tokens=bool(bcfg.get("enforce_tokens", True)),
         # declared per-request output ceiling when the caller omits
         # max_tokens (covers reasoning tokens the service bills as
         # output); ``reserved_output_tokens`` kept as a deprecated alias
@@ -671,6 +668,12 @@ async def run_closed_loop(
             person_caps[p.person_id] = sorted(set(acts), key=lambda a: a.value)
         wiring = dict(wiring)
         wiring["_person_ids"] = [p.person_id for p in scenario.persons]
+        # shared DR protocol state: ONE authoritative record per
+        # (person, event) — participations, confirmed magnitudes and
+        # companion controls live here, not inside any strategy (M6)
+        dr_mgr = DRSessionManager(run_id)
+        person_hh = {p.person_id: p.household_id for p in scenario.persons}
+        wiring_dr_events = wiring.get("dr_events") or []
 
         # Interval boundaries (spec: DR arrivals, event times and control
         # expiries must split the integration interval — review A D11).
@@ -742,6 +745,16 @@ async def run_closed_loop(
             control_expiries = set(
                 int(v) for v in resume_state.get("control_expiries_s", []))
             last_completed_delta = int(resume_state.get("last_completed_delta_s", dt))
+            # shared DR state: DR-enabled runs must carry their authoritative
+            # session record; pre-repair checkpoints that reconstructed DR
+            # from static wiring are REFUSED, not silently reinterpreted
+            if wiring_dr_events:
+                if resume_state.get("dr_sessions") is None:
+                    raise ValueError(
+                        "resume refused: checkpoint lacks dr_sessions for a "
+                        "DR-enabled run (pre-M6 checkpoints did not persist "
+                        "authoritative DR state); start a fresh run")
+                dr_mgr.restore(resume_state["dr_sessions"])
             # weather identity bound at each checkpoint: resume must see the
             # same loaded input (R2-06). describe() reports load-time identity.
             weather_now = weather_provider.describe()
@@ -832,7 +845,12 @@ async def run_closed_loop(
             bstate = backend.state
 
             # 2. observations (frozen: physics/comfort/permissions/DR/events)
-            dr_now = _active_dr(wiring, t)
+            targets_now = {
+                hid: st.room_target_C
+                for hid, st in bstate.households.items()}
+            dr_mgr.sync(
+                wiring_dr_events, t, wiring["_person_ids"],
+                person_hh, targets_now)
             persons_obs: list[PersonObservation] = []
             for p in scenario.persons:
                 hid = p.household_id
@@ -869,9 +887,13 @@ async def run_closed_loop(
                         wcc_offset_K=(getattr(bst, "wcc_offset_K", None)
                                       if bst is not None else None)),
                     previous_action_outcome=last_outcomes.get(p.person_id),
-                    control_capabilities=list(person_caps.get(p.person_id, [])),
+                    # device capabilities + phase-valid DR protocol actions
+                    # (the protocol layer is not a physical channel)
+                    control_capabilities=list(
+                        person_caps.get(p.person_id, []))
+                    + dr_mgr.protocol_capabilities(p.person_id),
                     control_permissions=perms,
-                    dr_event=dr_now.get(p.person_id),
+                    dr_event=dr_mgr.project(p.person_id),
                 ))
             obs = ObservationBatch(
                 schema_version=CONTRACT_VERSION, run_id=run_id,
@@ -926,10 +948,19 @@ async def run_closed_loop(
                         f"closed_loop.on_policy_failure {on_fail!r} unknown; "
                         "supported: degraded, halt")
 
+            # 4b. DR protocol layer: consume accept/decline/withdraw intents,
+            # confirm participation state, and mint the ONE companion
+            # control per accepted/restored participation — the companions
+            # go back through the normal device resolver path
+            decisions.decisions, dr_outcomes = dr_mgr.process(
+                decisions.decisions, obs, targets_now)
+
             # 5. deterministic resolve
-            controls, outcomes = resolver.resolve(decisions, obs, caps, [])
+            controls, dev_outcomes = resolver.resolve(decisions, obs, caps, [])
+            dr_mgr.note_outcomes(dev_outcomes)
+            outcomes = dev_outcomes + dr_outcomes
             emit("validated_controls", controls)
-            for o in outcomes:
+            for o in dev_outcomes:
                 if o.applied_action is not None and \
                         o.applied_action.valid_until_s is not None:
                     control_expiries.add(int(o.applied_action.valid_until_s))
@@ -964,8 +995,16 @@ async def run_closed_loop(
                 ))
             comfort_map = comfort.advance(comfort_map, segments)
 
-            # 8. feedback after the committed interval
-            dr_after = _active_dr(wiring, t + dt_eff)
+            # 8. feedback after the committed interval — DR projection is
+            # the authoritative participation state at the interval's end
+            # (boundary-splitting means t+dt can land exactly on an event
+            # edge; expiring there queues the restore for the next tick)
+            targets_after = {
+                hid: st.room_target_C
+                for hid, st in result.next_state.households.items()}
+            dr_mgr.sync(
+                wiring_dr_events, t + dt_eff, wiring["_person_ids"],
+                person_hh, targets_after)
             fb = FeedbackBatch(
                 schema_version=CONTRACT_VERSION, run_id=run_id,
                 tick_id=tick + 1, elapsed_s=t + dt_eff,
@@ -983,9 +1022,14 @@ async def run_closed_loop(
                     comfort_state=comfort_map.get(p.person_id),
                     current_applied_control=AppliedControl(
                         room_target_C=nxt[p.household_id].room_target_C),
-                    dr_event=dr_after.get(p.person_id),
+                    dr_event=dr_mgr.project(p.person_id),
                 ) for p in scenario.persons])
             emit("feedback", fb)
+            if dr_mgr.parts:
+                emit("dr_sessions", {
+                    "tick": tick, "elapsed_s": t,
+                    "participations": dr_mgr.trace_record(),
+                })
             policy.ingest_feedback(fb)
             for o in outcomes:
                 if o.requested_action is not None:
@@ -1018,6 +1062,7 @@ async def run_closed_loop(
                 "resident_policy": policy.snapshot(),
                 "behavior_source": source.snapshot(),
                 "action_resolver": resolver.snapshot(),
+                "dr_sessions": dr_mgr.snapshot(),
                 "control_expiries_s": sorted(control_expiries),
                 "last_completed_delta_s": dt_eff,
                 "weather": weather_provider.describe(),
@@ -1038,7 +1083,7 @@ async def run_closed_loop(
                 "snapshot_id": cp["snapshot_id"],
                 "components": ["thermal_backend", "comfort_evaluator",
                                "resident_policy", "behavior_source",
-                               "action_resolver"],
+                               "action_resolver", "dr_sessions"],
             })
 
             last_completed_delta = dt_eff

@@ -125,11 +125,18 @@ closed_loop:
     budget:
       state_path: "@root/outputs/live_smoke_round1/budget_state.json"
       max_attempts: 200
-      max_input_tokens: 1000000
-      max_output_tokens: 100000
+      max_input_tokens: 1000000   # monitoring threshold (see enforce_tokens)
+      max_output_tokens: 100000   # monitoring threshold (see enforce_tokens)
       wall_seconds: 1800
-      # per-request output ceiling when caller omits max_tokens (covers
-      # reasoning tokens the service bills as output)
+      # agreed first-round layering: attempt count + wall clock are HARD
+      # stops; the 1M/100k token totals are MONITORING thresholds (tracked
+      # and reported, not refused). Formal experiments declare their own
+      # independent limits and never inherit this envelope.
+      enforce_tokens: false
+      # LOCAL ledger reservation used only when a request omits
+      # max_tokens — an accounting estimate (covers reasoning tokens the
+      # service bills as output), NEVER injected into the wire request
+      # and NOT a provider-side output cap
       default_output_ceiling: 2048
       prior_attempts: 1
       prior_input_tokens: 0

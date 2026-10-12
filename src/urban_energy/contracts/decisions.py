@@ -24,6 +24,10 @@ class Decision(ContractModel):
     note: str | None = None  # optional short human-readable explanation
     policy_kind: PolicyKind
     decision_status: DecisionStatus
+    # explicit machine binding of the decision to a DR event; protocol
+    # decisions (accept/decline/withdraw) and DR companion controls set it.
+    # Event identity is never inferred from free-form notes (M6 DR repair).
+    dr_event_id: str | None = None
 
 
 class DecisionBatch(Envelope):
