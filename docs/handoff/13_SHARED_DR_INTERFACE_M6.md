@@ -182,3 +182,9 @@ Original (pre-repair) evidence is preserved under
   emit intent only; they never emit DR companion controls.
 - Parameterized task: CSV normalization / cohorts / batch orchestration /
   analysis on top of this interface.
+
+## 附录 C：策略侧请求身份与动作菜单（C-01/C-02，2026-10-14）
+
+**请求身份**：AS1 每个新决定周期分配 `<run>:<pid>:<key>:o<offer_seq>` 唯一 request_id。`<key>` 仅在事件 `status=offered` 且未应答时为 `dr:{event_id}`；一次性 sim 事件为 `evt:{ids}`；其余为 `chk:{reason}`。同一 pending offer 的 API/语义失败重试复用原 ID；`offer_seq` 入 policy 快照，resume 后续编号不撞号。DR 关联用 `dr_event_id` 保留——事件 ID 不再充当整段事件及后续动作的身份。LLM adapter 沿用 `run:pid:snapshot_id`（逐快照唯一）。
+
+**动作菜单**：`PersonObservation.control_capabilities` = 设备能力 + `DRSessionManager.protocol_capabilities` 相位集。策略层允许集 = `control_permissions` ∩ `control_capabilities` ∩ 本轮动作集，其中 DR 协议动作仅在能力表中出现时暴露（offered→accept/decline、accepted+事件有效→withdraw、其余相位无）。菜单与返回校验用同一集合；模型忽略菜单按 malformed 失败重试，manager 相位拒绝为最终保障。AS1 bridge 新增 `control_capabilities` 状态键（vendor `EnergyAgent.StatusAttributes` 已补槽位）。
