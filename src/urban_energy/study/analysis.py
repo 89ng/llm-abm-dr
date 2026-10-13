@@ -263,14 +263,16 @@ def plot_household(matrix, tasks, results, rows, out, plt):
     for event in events:
         action, reason = event["action"], event["reason"]
         if action == "request_local_setpoint":
-            label = {"dr_participation": "DR control", "dr_revoke": "Restore"}.get(reason, "Ordinary adjustment")
+            label = {"dr_participation": "DR control", "dr_revoke": "Restore",
+                     "dr_reduce_discomfort": "DR comfort relief"}.get(reason, "Daily comfort adjustment")
         else:
             label = {"accept_dr": "Accept", "decline_dr": "Decline", "withdraw_dr": "Withdraw"}.get(action, action)
         is_physical = action == "request_local_setpoint"
         marker = "o" if is_physical else "v"
         successful = (event.get("executed") == "True" if is_physical
                       else event["status"] == "accepted")
-        color = RED if label in ("DR control", "Accept") else BLUE if label == "Restore" else GREY
+        color = (RED if label in ("DR control", "Accept") else BLUE if label == "Restore"
+                 else "#9474ab" if label == "DR comfort relief" else GREY)
         t = (numeric(event,"elapsed_s")-start)/3600
         axes[3].scatter([t], [1.35 if is_physical else 1.9], marker=marker, s=44,
             facecolors=color if successful else "none", edgecolors=color, label=label if label not in labels else None, zorder=5)
@@ -346,14 +348,14 @@ def plot_reduction(matrix,tasks,results,rows,out,plt):
             jitter=np.linspace(-.13,.13,len(values)) if len(values)>1 else [0]
             ax.scatter(i+np.asarray(jitter),values,s=8,alpha=.35,color=GREY,zorder=2)
         ax.axhline(0,color=GREY,lw=.8)
-        ax.set_xticks([0,1,2],["Event\nsaved","Recovery\nextra","Full period\nsaved"])
+        ax.set_xticks([0,1,2],["Event heat\nreduction","Post-event\nextra heat","72 h heat\nreduction"])
         ax.set_ylabel("Paired heat (kWh thermal / hh)" if column==0 else "")
     for row_axes in axes:
         lower=min(ax.get_ylim()[0] for ax in row_axes)
         upper=max(ax.get_ylim()[1] for ax in row_axes)
         for ax in row_axes:
             ax.set_ylim(lower,upper)
-    fig.text(.05,.01,"Top: unweighted means across all households and repeats; non-electric HVAC contributes zero electricity. WCC = weather-compensated supply control.\nBottom: dots are household × replicate pairs; boxes show median and quartiles. Positive saved heat is beneficial; positive recovery extra is rebound.\nRepeats condition on one tiled simulated activity day and typical-year weather. The shaded interval is DR; final electricity and delivered heat remain separate.",fontsize=9,color=GREY)
+    fig.text(.05,.01,"Top: unweighted means across all households and repeats; non-electric HVAC contributes zero electricity. WCC = weather-compensated supply control.\nBottom: dots are household × replicate pairs; boxes show median and quartiles. Positive reduction means less heat within that window.\nThe 72 h difference includes changed targets and terminal stored heat. Post-event extra heat may be positive or negative. Shading marks DR.",fontsize=9,color=GREY)
     fig.tight_layout(rect=[.01,.075,1,.95])
     save_figure(fig,out,"02_reduction_and_recovery")
     plt.close(fig)

@@ -32,7 +32,7 @@ def report(matrix_path):
             f'{-measure(mode,"evaluation","hvac_electricity_kWh"):.3f}',
             f'{measure(mode,"evaluation","occupied_degree_hours"):+.3f}'])
     table = [["0.000" if cell == "-0.000" else cell for cell in row] for row in table]
-    headings = ["控制结构", "无 DR 供热", "有 DR 供热", "事件削减", "恢复补热", "72h 净削减", "72h 电耗削减", "舒适度时变化"]
+    headings = ["控制结构", "无 DR 供热", "有 DR 供热", "事件削减", "事件后多供热", "72h 少供热", "72h 少用电", "越界度时变化"]
     rows = list(csv.DictReader((root/"paired_metrics.csv").open()))
     grouped = defaultdict(list)
     for r in rows:
@@ -85,21 +85,24 @@ PYTHONPATH=src:../plot_deps /home/zhang/llm_abm/.venv/bin/python -m urban_energy
   --matrix {matrix_path}
 '''
     source = f"{root.parent}/worktree"
+    mechanism_path = out/"mechanism_notes.html"
+    mechanism_notes = mechanism_path.read_text(encoding="utf-8") if mechanism_path.exists() else ""
     body = f'''<header><p class="eyebrow">参数化住户 · 冬季供暖 · 离线机制研究</p>
 <h1>调温与需求响应：削减之后，多少能量会回来？</h1>
 <p class="lead">{html.escape(key_message)}</p>
 <p>对照相同家庭、活动输入、典型年天气和冻结画像，比较四种设备下的需求响应（DR）接受、执行、恢复及舒适代价。</p>
 <a class="button" href="#comparison">阅读四模式结果</a></header>
 <main><section id="comparison"><h2>事件内削减与完整观察期的结果</h2>
-<p>以下均值覆盖全部 {n} 户 × {reps} 次重复，包含拒绝、零幅度与不可执行情况；结果条件于 20°C 初温及冻结的 14 天预热历史，每户评价 72 小时。供热使用 kWhₜₕ，电耗使用 kWh，舒适变化使用有人冷、热偏离固定舒适带的合计 K·h。恢复补热为正表示 DR 组多用热，净削减为正表示少用能。</p>{table_content}
+<p>以下均值覆盖全部 {n} 户 × {reps} 次重复，包含拒绝、零幅度与不可执行情况；结果条件于 20°C 初温及冻结的 14 天预热历史，每户评价 72 小时。供热使用 kWhₜₕ，电耗使用 kWh，舒适变化使用有人冷、热偏离固定舒适带的合计 K·h。“少供热”为无 DR 减 DR，包含观察期末储热与持续目标差；事件后多供热为 DR 减无 DR。</p>{table_content}
 <p class="note">WCC 指室外温度补偿供水控制。比例末端是连续调节阀的等效结构；迟滞末端按温差阈值开关。表中的样本均值用于机制比较，采用载体与热惯性有目的选样。</p>
 <ul>{''.join('<li>'+html.escape(t)+'</li>' for t in findings[1:])}</ul></section>
 <section id="mechanism"><h2>WCC 比例末端下，居民怎样调温并改变恢复过程？</h2>
 <p>{html.escape(example_description)}</p>
 <p>蓝色为无 DR，红色为有 DR；浅色横带是固定舒适带，竖向阴影是两小时事件。在家时段、实际控制与居民动作同时展示，供热功率与最终电力分列。观察居民自主调温后目标与室温的演变，以及事件结束后的恢复路径。</p>
 <figure><img src="01_household_event.png" alt="WCC比例末端的DR与舒适调温机制示例"><figcaption>主过程图采用比例末端；四模式的全样本比较保留在下方。<a href="01_household_event.pdf">矢量 PDF</a></figcaption></figure>{example_story}</section>
+{mechanism_notes}
 <section><h2>削减、恢复补热与期末储热差分别有多大？</h2>
-<p>上两行保留两臂的绝对平均功率，横轴为距离 DR 开始的小时数；热功率与电功率使用各自单位。每行四种设备共用纵轴。底行给出家庭×重复的事件削减、恢复补热和全期净削减分布；箱体为中位数与四分位，点为配对结果。</p>
+<p>上两行保留两臂的绝对平均功率，横轴为距离 DR 开始的小时数；热功率与电功率使用各自单位。每行四种设备共用纵轴。底行给出家庭×重复的事件削减、事件后多供热和72小时少供热分布；箱体为中位数与四分位，点为配对结果。各时间窗的量同时受恢复路径和期末储热影响。</p>
 <figure><img src="02_reduction_and_recovery.png" alt="四种设备的绝对功率和配对削减恢复分布"><figcaption>最终电力均值包含非电供热家庭的零电力通道；其他载体在数据表中各自核算。<a href="02_reduction_and_recovery.pdf">矢量 PDF</a></figcaption></figure>
 {ptable}<p class="note">接受率分母是实际提供的 person-event；每人每事件去重。零幅度接受单列。退出分母可取接受数。期末温差超过 0.1 K 表示本观察窗内仍有状态差，应同时查看储热与目标状态。</p>
 <ul>{''.join('<li>'+html.escape(t)+'</li>' for t in adverse)}</ul></section>
