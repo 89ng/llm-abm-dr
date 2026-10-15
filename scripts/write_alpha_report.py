@@ -22,6 +22,12 @@ def _g(v, fmt="{:.3f}"):
     return fmt.format(v) if v is not None else "—"
 
 
+def comfort_number(value, signed=False):
+    if 0<abs(value)<.001:
+        return format(value,'+.2e' if signed else '.2e')
+    return format(value,'+.3f' if signed else '.3f')
+
+
 def report(matrix_path, archive_href=None, path_map=None, baseline_matrix=None, comfort_case_json=None):
     matrix_path = Path(matrix_path).resolve()
     root = matrix_path.parent
@@ -91,7 +97,7 @@ def report(matrix_path, archive_href=None, path_map=None, baseline_matrix=None, 
         f'In this cohort, the largest mean event heat reduction is '
         f'{-measure(lead_sid,"event"):.3f} kWh_th per household at {lead_identity}. '
         f'For that controller, occupied discomfort changes by '
-        f'{measure(lead_sid,"evaluation","occupied_degree_hours"):+.3f} K·h over the full observation window.')
+        f'{comfort_number(measure(lead_sid,"evaluation","occupied_degree_hours"),True)} K·h over the full observation window.')
     title = 'How room feedback changes household demand response'
 
     # --- main comparison table -------------------------------------------
@@ -107,7 +113,7 @@ def report(matrix_path, archive_href=None, path_map=None, baseline_matrix=None, 
             _g(-measure(sid, "event")), _g(measure(sid, "recovery")),
             _g(-measure(sid, "evaluation")),
             _g(-measure(sid, "evaluation", "hvac_electricity_kWh")),
-            f'{measure(sid, "evaluation", "occupied_degree_hours"):+.3f}'])
+            comfort_number(measure(sid, "evaluation", "occupied_degree_hours"),True)])
     table = [["0.000" if c == "-0.000" else c for c in row] for row in table]
 
     # --- participation table ----------------------------------------------
@@ -165,7 +171,11 @@ def report(matrix_path, archive_href=None, path_map=None, baseline_matrix=None, 
 
     if baseline_matrix and after_cold<=1e-9:
         warm_cases=[new for old,new in matched_evaluation if float(new['no_dr_occupied_hot_degree_hours'])>1e-9]
-        comfort_finding=f'Baseline occupied cold exposure is zero across all current cases. The {len(warm_cases)} remaining no-DR exposure cases are warm exposure, distinct from the DR-induced cold costs described below. '+comfort_finding
+        warm_households=', '.join(sorted({r['household_id'] for r in warm_cases}))
+        warm_values=[float(r['no_dr_occupied_hot_degree_hours']) for r in warm_cases]
+        comfort_finding=('No-DR occupied cold exposure is zero across all current cases. '
+                         + (f'The remaining warm exposure occurs in household {warm_households}: {len(warm_cases)} household × repeat × controller cases with {min(warm_values):.3g}–{max(warm_values):.3g} K·h. ' if warm_values else 'No-DR occupied warm exposure is also zero. ')
+                         + 'The DR-induced cold costs are described below.')
     context_headers = ["Controller", "Mean room temperature: no DR / DR (°C)",
                        "Occupied discomfort: no DR / DR (K·h)",
                        "End room-temperature gap: DR − no DR (K)",
@@ -369,8 +379,6 @@ PYTHONPATH=src /home/zhang/llm_abm/.venv/bin/python scripts/write_alpha_report.p
 <p>Report writer source: <code>{html.escape(str(source_root))}</code>. Matrix base commit: <code>{html.escape(matrix.get("base_commit", "recorded in frozen matrix"))}</code>. The frozen matrix records source and input hashes; each batch retains configs, profiles, seeds and final checkpoints.</p></details>
 <p class="note">{report_location_note}</p></section></main>'''
 
-    body = re.sub(r'<img src="([^"]+)"([^>]*)>',
-                  lambda m: f'<a href="{m[1]}" target="_blank" title="Open full resolution"><img src="{m[1]}"{m[2]}></a>', body)
     css = '''body{margin:0;background:#f5f4f0;color:#21312e;font:17px/1.75 system-ui,"Segoe UI","Microsoft YaHei",sans-serif}header,main{max-width:1140px;margin:auto;padding:48px 32px}header{padding-top:64px;padding-bottom:28px}h1{font-size:40px;line-height:1.3;max-width:860px;margin:10px 0 22px}h2{font-size:25px;line-height:1.4;margin:0 0 18px}h3{font-size:19px;margin:24px 0 10px}.eyebrow{font-size:14px;color:#50685d;letter-spacing:.06em}.lead{font-size:22px;max-width:1000px}.button{display:inline-block;background:#254f41;color:white;padding:10px 20px;border-radius:7px;text-decoration:none;margin:14px 0}section{background:white;padding:32px;margin:0 0 24px;border-radius:12px;border:1px solid #e0e5df}a{color:#235a73}img{display:block;width:100%;height:auto}figure{margin:22px -12px 8px}figcaption,.note{font-size:14px;color:#53645f}.note{overflow-wrap:anywhere}table{border-collapse:collapse;table-layout:fixed;width:100%;min-width:760px;font-size:14px;line-height:1.55}th,td{padding:11px 8px;text-align:right;border-bottom:1px solid #dfe5e0}td{white-space:nowrap}th{background:#eef3ef;white-space:normal;overflow-wrap:break-word;vertical-align:bottom}th:first-child,td:first-child{text-align:left;width:18%;white-space:normal;overflow-wrap:anywhere}.table{overflow-x:auto;margin:24px 0}li{margin:12px 0}details{border-top:1px solid #dfe5e0;padding:18px 0}summary{cursor:pointer;font-weight:650}pre{overflow:auto;background:#f3f5f3;padding:20px;font-size:13px;line-height:1.55}code{overflow-wrap:anywhere}@media(max-width:720px){header,main{padding:22px 16px}section{padding:22px 18px}h1{font-size:30px}.lead{font-size:19px}figure{margin:18px -8px}body{font-size:16px}}'''
     if baseline_matrix:
         from alpha_building_comparison import comparison_section
@@ -381,6 +389,8 @@ PYTHONPATH=src /home/zhang/llm_abm/.venv/bin/python scripts/write_alpha_report.p
         from alpha_comfort_case import case_section
         case = case_section(matrix_path, comfort_case_json, out, path_map)
         body = body.replace('<details><summary>Separate occupied cold and hot exposure</summary>', case + '<details><summary>Separate occupied cold and hot exposure</summary>',1)
+    body = re.sub(r'<img src="([^"]+)"([^>]*)>',
+                  lambda m: f'<a href="{m[1]}" target="_blank" title="Open full resolution"><img src="{m[1]}"{m[2]}></a>', body)
     document = (f'<!doctype html><html lang="en"><meta charset="utf-8">'
                 f'<meta name="viewport" content="width=device-width,initial-scale=1">'
                 f'<title>{title}</title><style>{css}</style>{body}</html>')
