@@ -16,7 +16,7 @@ from pathlib import Path
 import numpy as np
 import yaml
 
-from .metrics import CARRIERS
+from .metrics import CARRIERS, write_csv
 
 MODE_NAMES = {
     "ideal_room_tracking": "Ideal room tracking",
@@ -25,6 +25,76 @@ MODE_NAMES = {
     "wcc_hysteresis_terminal": "WCC: hysteresis terminal",
 }
 MODE_ORDER = list(MODE_NAMES)
+_PROP = "wcc_proportional_terminal"
+
+
+def scenario_key(row):
+    """Scenario identity of a metric/result row.
+
+    v2 matrices carry ``scenario_id`` (mode + terminal parameters); legacy
+    v1 rows only carried the equipment mode and keep it as their key.
+    """
+    return row.get("scenario_id") or row["mode"]
+
+
+def task_scenario(task):
+    return task.get("scenario_id") or task["mode"]
+
+
+def scenario_specs(matrix):
+    """scenario_id -> frozen scenario spec; legacy matrices synthesize
+    mode-only specs so every scenario identity stays explicit."""
+    declared = matrix.get("scenarios") or {}
+    specs = {sid: dict(spec) for sid, spec in declared.items()}
+    for task in matrix["tasks"]:
+        sid = task_scenario(task)
+        if sid not in specs:
+            specs[sid] = dict(task.get("scenario") or {"mode": task["mode"]})
+    return specs
+
+
+def scenario_label(spec, mode):
+    """Reader-facing name; alpha identities stay distinct, never pooled."""
+    if spec and spec.get("room_feedback_alpha") is not None:
+        return f"WCC proportional · alpha = {spec['room_feedback_alpha']:g}"
+    return MODE_NAMES.get(mode, mode)
+
+
+def scenario_order(spec, mode):
+    """Proportional-alpha scenarios first (by alpha), ideal as reference,
+    then remaining WCC structures."""
+    if mode == _PROP:
+        return (0, spec.get("room_feedback_alpha") or 0.0)
+    return (1 + (MODE_ORDER.index(mode) if mode in MODE_ORDER else 9), 0.0)
+
+
+def scenario_color(spec, mode):
+    """Consistent alpha shades; ideal tracking uses a distinct grey."""
+    if mode == _PROP:
+        alpha = (spec or {}).get("room_feedback_alpha")
+        if alpha is None:
+            return "#245b85"
+        # darker blue for stronger room feedback
+        t = max(0.0, min(1.0, alpha))
+        r = int(0x8f - (0x8f - 0x1a) * t)
+        g = int(0xb8 - (0xb8 - 0x45) * t)
+        b = int(0xcc - (0xcc - 0x70) * t)
+        return f"#{r:02x}{g:02x}{b:02x}"
+    if mode == "ideal_room_tracking":
+        return "#3f4a54"
+    return {"wcc_fixed_terminal": "#8a5b41",
+            "wcc_hysteresis_terminal": "#926bae"}.get(mode, "#245b85")
+
+
+def ordered_scenarios(matrix, rows):
+    specs = scenario_specs(matrix)
+    pairs = {}
+    for row in rows:
+        sid = scenario_key(row)
+        pairs.setdefault(sid, row["mode"])
+    return sorted(pairs, key=lambda sid: scenario_order(specs.get(sid) or {"mode": pairs[sid]}, pairs[sid]))
+
+
 BLUE, RED, GREY = "#245b85", "#bd4b37", "#697680"
 CARRIER_COLORS = dict(zip(CARRIERS, ("#007c91", "#b48a2c", "#8a5b41", "#926bae", "#51945b", "#d48152", "#626a75")))
 NUMERIC_METRICS = ("thermal_kWh", "hvac_final_kWh", "non_hvac_kWh",
@@ -93,12 +163,15 @@ def load_completed(matrix_path):
 
 
 def summarize(matrix, tasks, results, rows, statuses, carriers):
+    specs = scenario_specs(matrix)
     grouped = defaultdict(list)
     for row in rows:
-        grouped[row["mode"], row["window"]].append(row)
+        grouped[scenario_key(row), row["window"]].append(row)
     modes = {}
-    for mode in sorted({r["mode"] for r in rows}, key=MODE_ORDER.index):
-        output = {"windows": {}, "carriers": {}}
+    for mode in ordered_scenarios(matrix, rows):
+        spec = specs.get(mode) or {"mode": _PROP if mode.startswith(_PROP) else mode}
+        output = {"windows": {}, "carriers": {},
+                  "scenario": spec, "label": scenario_label(spec, spec.get("mode", mode))}
         for window in ("evaluation", "pre_event", "event", "recovery"):
             subset = grouped[mode, window]
             output["windows"][window] = {key: {
@@ -141,7 +214,7 @@ def summarize(matrix, tasks, results, rows, statuses, carriers):
         control_states, restore_states = Counter(), Counter()
         endpoints = []
         for tid, task in tasks.items():
-            if task["mode"] != mode:
+            if task_scenario(task) != mode:
                 continue
             config = yaml.safe_load(Path(task["with_dr_config"]).read_text())
             for event in config["closed_loop"]["dr_events"]:
@@ -168,7 +241,10 @@ def summarize(matrix, tasks, results, rows, statuses, carriers):
             "end_delta_temperature_C": distribution([e["delta_temperature_C"] for e in endpoints]),
             "residual_storage_kWh": distribution([e["residual_storage_kWh"] for e in endpoints])}
         modes[mode] = output
-    return {"version": "paired_study_analysis_v1", "complete": all(v == "completed" for v in statuses.values()),
+    return {"version": "paired_study_analysis_v2",
+        "scenarios": {mode: {"spec": specs.get(mode), "label": modes[mode]["label"]}
+                      for mode in modes},
+        "complete": all(v == "completed" for v in statuses.values()),
         "task_statuses": statuses, "sample_design": matrix["sample_design"], "windows_s": matrix["windows"],
         "evaluation_days": matrix["evaluation_days"], "warmup_days_excluded": matrix["warmup_days"],
         "interpretation": {
@@ -208,20 +284,26 @@ def save_figure(fig, directory, name):
 def plot_household(matrix, tasks, results, rows, out, plt):
     evaluation = sorted((r for r in rows if r["window"] == "evaluation"),
                         key=lambda r: (r["replicate_id"], int(r["household_id"]), r["task_id"]))
-    # The principal mechanism example uses the project's preferred mechanical
-    # TRV approximation, independently of the ordering of benchmark arms.
-    preferred = [r for r in evaluation if r["mode"] == "wcc_proportional_terminal"]
-    candidates = preferred or evaluation
+    specs = scenario_specs(matrix)
+    # The principal mechanism example uses the full room-feedback
+    # proportional terminal (alpha = 1, the project's preferred mechanical
+    # TRV approximation), independently of benchmark-arm ordering.
+    def is_full_feedback(row):
+        spec = specs.get(scenario_key(row)) or {}
+        return (spec.get("mode") == _PROP
+                and spec.get("room_feedback_alpha") == 1.0)
+    preferred = [r for r in evaluation if is_full_feedback(r)]
+    candidates = preferred or [r for r in evaluation if r["mode"] == _PROP] or evaluation
     accepted = [r for r in candidates if numeric(r, "dr_apply_executed") > 0]
     feedback_cases = [r for r in accepted if numeric(r, "dr_ordinary_applied") > 0]
     selected = (feedback_cases or accepted or candidates)[0]
     selection_rule = (
-        "preferred_proportional_wcc_executed_dr_and_resident_adjustment_stable_replicate_household_order"
+        "preferred_proportional_alpha1_executed_dr_and_resident_adjustment_stable_replicate_household_order"
         if preferred and feedback_cases else
-        "preferred_proportional_wcc_executed_dr_stable_replicate_household_order"
+        "preferred_proportional_alpha1_executed_dr_stable_replicate_household_order"
         if preferred and accepted else
-        "preferred_proportional_wcc_no_executed_dr_available"
-        if preferred else "available_mode_executed_dr_and_feedback_then_stable_order")
+        "preferred_proportional_alpha1_no_executed_dr_available"
+        if preferred else "available_scenario_executed_dr_and_feedback_then_stable_order")
     tid, hid = selected["task_id"], selected["household_id"]
     task, result = tasks[tid], results[tid]
     selected_config = yaml.safe_load(Path(task["with_dr_config"]).read_text())
@@ -233,7 +315,9 @@ def plot_household(matrix, tasks, results, rows, out, plt):
     events = [r for r in read_csv(Path(result["attempt_dir"])/"with_dr/events.csv") if r["household_id"] == hid]
     fig, axes = plt.subplots(4, 1, figsize=(11.8, 10.2), sharex=True,
                              gridspec_kw={"height_ratios": [2.1, 1.5, 2, 1.6]})
-    fig.suptitle(f"{MODE_NAMES[selected['mode']]}: DR and resident comfort feedback\nMechanism example · household {hid} · {selected['replicate_id']} · {carrier_label}",
+    sel_label = scenario_label(specs.get(scenario_key(selected)) or {"mode": selected["mode"]},
+                             selected["mode"])
+    fig.suptitle(f"{sel_label}: DR and resident comfort feedback\nMechanism example · household {hid} · {selected['replicate_id']} · {carrier_label}",
                  fontsize=15, x=.07, ha="left", y=.995)
     lo = max(-6., (matrix["windows"]["evaluation"][0]-start)/3600)
     hi = min(26., (matrix["windows"]["evaluation"][1]-start)/3600)
@@ -284,13 +368,14 @@ def plot_household(matrix, tasks, results, rows, out, plt):
         ax.axvspan(0,(end-start)/3600,color="#ead9be",alpha=.35,zorder=-1)
         ax.set_xlim(lo,hi)
         ax.legend(loc="upper right", fontsize=8, ncol=3)
-    selection_caption = ("Selection: preferred proportional-WCC structure; executed DR with resident adjustment where available."
-                         if preferred else "Selection: available structure; executed DR with resident adjustment where available.")
+    selection_caption = ("Selection: preferred alpha = 1 proportional-WCC scenario; executed DR with resident adjustment where available."
+                         if preferred else "Selection: available scenario; executed DR with resident adjustment where available.")
     fig.text(.07,.008,selection_caption+"\nStable replicate/household order; a mechanism illustration, not a population-typical case. Comfort band stays fixed.\nSolid power = delivered heat; dashed power = final HVAC electricity. Filled actions succeeded; hollow actions were rejected.",fontsize=9,color=GREY)
     fig.tight_layout(rect=[.02,.065,1,.94])
     save_figure(fig,out,"01_household_event")
     plt.close(fig)
     return {"task_id": tid, "household_id": hid, "mode": selected["mode"],
+            "scenario_id": scenario_key(selected),
             "replicate_id": selected["replicate_id"], "selection_rule": selection_rule,
             "example_purpose": "illustrate shared DR execution, resident comfort feedback and recovery ownership",
             "paired_full_window": selected}
@@ -300,7 +385,7 @@ def aggregate_series(tasks, results):
     collected = defaultdict(lambda: defaultdict(list))
     expected_counts=Counter()
     for tid, task in tasks.items():
-        expected_counts[task["mode"]]+=len(task["household_ids"])
+        expected_counts[task_scenario(task)]+=len(task["household_ids"])
         for arm in ("no_dr", "with_dr"):
             arm_rows=read_csv(Path(results[tid]["attempt_dir"])/arm/"timeseries.csv.gz")
             identities={(r["household_id"],r["elapsed_s"]) for r in arm_rows}
@@ -308,7 +393,7 @@ def aggregate_series(tasks, results):
                 raise ValueError(f"compact series is not complete all-step evidence: {tid}/{arm}")
             for row in arm_rows:
                 key = (int(numeric(row,"elapsed_s")),int(numeric(row,"interval_end_s")))
-                collected[task["mode"],arm][key].append((numeric(row,"heat_kW"),numeric(row,"hvac_electric_kW")))
+                collected[task_scenario(task),arm][key].append((numeric(row,"heat_kW"),numeric(row,"hvac_electric_kW")))
     for (mode,arm),values in collected.items():
         if any(len(v)!=expected_counts[mode] for v in values.values()):
             raise ValueError(f"inconsistent averaging coverage: {mode}/{arm}")
@@ -316,13 +401,14 @@ def aggregate_series(tasks, results):
 
 
 def plot_reduction(matrix,tasks,results,rows,out,plt):
-    modes = sorted({r["mode"] for r in rows},key=MODE_ORDER.index)
+    specs = scenario_specs(matrix)
+    modes = ordered_scenarios(matrix, rows)
     fig,axes = plt.subplots(3,len(modes),figsize=(max(7,4.4*len(modes)),10),squeeze=False)
     fig.suptitle("How much is reduced during DR, and how much returns afterward?",fontsize=16,x=.05,ha="left",y=.995)
     aggregate = aggregate_series(tasks,results)
     start,end = matrix["windows"]["event"]
     for column,mode in enumerate(modes):
-        axes[0,column].set_title(MODE_NAMES[mode],fontsize=11,pad=12)
+        axes[0,column].set_title(scenario_label(specs.get(mode), mode),fontsize=11,pad=12)
         for arm,color,label in (("no_dr",BLUE,"No DR"),("with_dr",RED,"DR")):
             vals = aggregate[mode,arm]
             grid = sorted(vals)
@@ -339,7 +425,7 @@ def plot_reduction(matrix,tasks,results,rows,out,plt):
         ax=axes[2,column]
         vals=[]
         for window,sign in (("event",-1),("recovery",1),("evaluation",-1)):
-            subset=[r for r in rows if r["mode"]==mode and r["window"]==window]
+            subset=[r for r in rows if scenario_key(r)==mode and r["window"]==window]
             vals.append([sign*numeric(r,"delta_thermal_kWh") for r in subset])
         bp=ax.boxplot(vals,positions=[0,1,2],widths=.4,patch_artist=True,showfliers=False)
         for box,color in zip(bp["boxes"],["#c9aa73","#94b2cd","#9db694"]):
@@ -362,16 +448,17 @@ def plot_reduction(matrix,tasks,results,rows,out,plt):
 
 
 def plot_heterogeneity(matrix,rows,carriers,out,plt):
-    modes=sorted({r["mode"] for r in rows},key=MODE_ORDER.index)
+    specs = scenario_specs(matrix)
+    modes=ordered_scenarios(matrix, rows)
     evaluation=[r for r in rows if r["window"]=="evaluation"]
     fig,axes=plt.subplots(3,len(modes),figsize=(max(7,4.4*len(modes)),15),squeeze=False,
                           gridspec_kw={"height_ratios":[1.15,1.15,1]})
     fig.suptitle("Which households save energy, and which experience more discomfort?",fontsize=16,x=.05,ha="left",y=.995)
     all_carriers=set()
     for column,mode in enumerate(modes):
-        subset=[r for r in evaluation if r["mode"]==mode]
+        subset=[r for r in evaluation if scenario_key(r)==mode]
         ids=sorted({r["household_id"] for r in subset},key=int)
-        axes[0,column].set_title(MODE_NAMES[mode],fontsize=11,pad=12)
+        axes[0,column].set_title(scenario_label(specs.get(mode), mode),fontsize=11,pad=12)
         for y,hid in enumerate(ids):
             hrows=[r for r in subset if r["household_id"]==hid]
             no=np.mean([numeric(r,"no_dr_thermal_kWh") for r in hrows])
@@ -420,6 +507,105 @@ def plot_heterogeneity(matrix,rows,carriers,out,plt):
     plt.close(fig)
 
 
+def _proportional_terminal_params(matrix, tasks):
+    """Distinct (alpha, T_ref, band, offset) tuples of proportional scenarios,
+    read from frozen scenario specs or, for legacy matrices, the frozen
+    household_overrides of the first completed task config."""
+    specs = scenario_specs(matrix)
+    found = {}
+    for sid, spec in specs.items():
+        if spec.get("room_feedback_alpha") is not None:
+            found[sid] = (
+                spec["room_feedback_alpha"],
+                spec.get("feedback_reference_C", 20.0),
+                spec.get("proportional_band_K", 2.0),
+                spec.get("close_offset_K", 0.0),
+            )
+    if found:
+        return found
+    # legacy fallback: read the frozen YAML terminal block
+    for tid, task in tasks.items():
+        if task["mode"] != _PROP:
+            continue
+        config = yaml.safe_load(Path(task["with_dr_config"]).read_text())
+        overrides = config["closed_loop"].get("household_overrides") or {}
+        terminal = (next(iter(overrides.values()), {}) or {}).get("terminal") or {}
+        found[task_scenario(task)] = (
+            terminal.get("room_feedback_alpha", 1.0),
+            terminal.get("feedback_reference_C", 20.0),
+            terminal.get("proportional_band_K", 2.0),
+            terminal.get("close_offset_K", 0.0),
+        )
+    return found
+
+
+def plot_room_feedback(matrix, tasks, out, plt):
+    """Two-view mechanism figure: u(T_room) at fixed setting and u(s) at
+    fixed room temperature, drawn from the frozen terminal parameters."""
+    params = _proportional_terminal_params(matrix, tasks)
+    if not params:
+        return None
+    specs = scenario_specs(matrix)
+    setting_fixed = 20.0
+    room_fixed = 21.0
+    fig, axes = plt.subplots(1, 2, figsize=(11.8, 4.9))
+    table_rows = []
+    for sid, (alpha, tref, band, offset) in sorted(
+            params.items(), key=lambda kv: kv[1][0]):
+        color = scenario_color(specs.get(sid), _PROP)
+        label = f"alpha = {alpha:g}"
+        # Panel A: fixed local setting, room temperature varies
+        t_room = np.linspace(14.0, 26.0, 481)
+        u_a = np.clip((setting_fixed + offset - (tref + alpha * (t_room - tref))) / band, 0.0, 1.0)
+        axes[0].plot(t_room, u_a, color=color, lw=2.0, label=label)
+        # Panel B: fixed room temperature, local setting varies
+        setting = np.linspace(17.0, 24.0, 281)
+        u_b = np.clip((setting + offset - (tref + alpha * (room_fixed - tref))) / band, 0.0, 1.0)
+        axes[1].plot(setting, u_b, color=color, lw=2.0, label=label)
+        for x, u in zip(t_room, u_a):
+            table_rows.append(dict(panel="A_fixed_setting_20C", alpha=alpha,
+                t_ref_C=tref, band_K=band, offset_K=offset,
+                x_label="room_temperature_C", x=float(x), u=float(u)))
+        for x, u in zip(setting, u_b):
+            table_rows.append(dict(panel="B_fixed_room_21C", alpha=alpha,
+                t_ref_C=tref, band_K=band, offset_K=offset,
+                x_label="local_setting_C", x=float(x), u=float(u)))
+    any_spec = next(iter(params.values()))
+    _, tref, band, offset = any_spec
+    for ax in axes:
+        ax.axvline(tref, color=GREY, lw=0.9, ls=":", zorder=0)
+    axes[0].annotate(f"T_ref = {tref:g}°C", (tref, 1.02), fontsize=8, color=GREY,
+                     ha="center", annotation_clip=False)
+    axes[1].annotate(f"T_ref = {tref:g}°C", (tref, 1.02), fontsize=8, color=GREY,
+                     ha="center", annotation_clip=False)
+    axes[0].set_title("Room feedback at a fixed setting (s = 20°C)", fontsize=12)
+    axes[0].set_xlabel("Room temperature (°C)")
+    axes[0].set_ylabel("Conducting ratio u (0–1)")
+    axes[0].set_xlim(14, 26)
+    axes[0].set_ylim(-0.03, 1.05)
+    axes[0].legend(fontsize=9, loc="upper right")
+    axes[1].set_title("Manual adjustment at a fixed room temperature (T_room = 21°C)", fontsize=12)
+    axes[1].set_xlabel("Local setting s (°C)")
+    axes[1].set_ylabel("Conducting ratio u (0–1)")
+    axes[1].set_xlim(17, 24)
+    axes[1].set_ylim(-0.03, 1.05)
+    axes[1].legend(fontsize=9, loc="lower right")
+    fig.suptitle("How does room feedback change the valve response?", fontsize=15, x=0.04, ha="left")
+    fig.text(0.04, 0.012,
+        f"T_eff = T_ref + alpha × (T_room − T_ref);  u = clip((s + {offset:g} K − T_eff) / {band:g} K, 0, 1). "
+        "The setting stays at 20°C in the left panel; the room stays at 21°C in the right panel.",
+        fontsize=9, color=GREY)
+    fig.tight_layout(rect=[0.0, 0.06, 1.0, 0.93])
+    save_figure(fig, out, "04_room_feedback")
+    plt.close(fig)
+    write_csv(out / "04_room_feedback_values.csv", table_rows)
+    return {"figure": "04_room_feedback.png",
+            "table": "04_room_feedback_values.csv",
+            "alphas": sorted(p[0] for p in params.values()),
+            "t_ref_C": tref, "band_K": band, "offset_K": offset,
+            "setting_fixed_C": setting_fixed, "room_fixed_C": room_fixed}
+
+
 def analyze(matrix_path,output_dir=None,plots=True):
     matrix_path=Path(matrix_path)
     out=Path(output_dir) if output_dir else matrix_path.parent/"analysis"
@@ -432,6 +618,7 @@ def analyze(matrix_path,output_dir=None,plots=True):
         summary["representative"]=plot_household(matrix,tasks,results,rows,out,plt)
         plot_reduction(matrix,tasks,results,rows,out,plt)
         plot_heterogeneity(matrix,rows,carriers,out,plt)
+        summary["room_feedback"]=plot_room_feedback(matrix,tasks,out,plt)
     (out/"summary.json").write_text(json.dumps(summary,indent=2,allow_nan=False),encoding="utf-8")
     print(json.dumps({"complete":summary["complete"],"completed_tasks":len(results),
                       "paired_metric_rows":len(rows),"analysis_dir":str(out)}))

@@ -11,7 +11,7 @@ import hashlib
 import json
 import math
 from collections import Counter, defaultdict
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from statistics import median
@@ -80,7 +80,140 @@ class EngineeringPriors:
     fixed_opening: float = 1.0
     proportional_band_K: float = 2.0
     close_offset_K: float = 1.0
+    room_feedback_alpha: float = 1.0
+    feedback_reference_C: float = 20.0
     hysteresis_half_band_K: float = 0.5
+
+
+_PROP = EquipmentMode.WCC_PROPORTIONAL_TERMINAL.value
+_HYST = EquipmentMode.WCC_HYSTERESIS_TERMINAL.value
+
+
+def _num(value: float | None) -> str:
+    if value is None:
+        return "na"
+    return f"{value:g}"
+
+
+@dataclass(frozen=True)
+class TerminalScenario:
+    """Device-control identity for one experimental scenario.
+
+    ``None`` means "not applicable to this mode" and is never silently
+    aliased to a number — the ideal controller has no valve alpha at all.
+    ``scenario_id`` is the single stable key shared by the task id, warmup
+    identity, result rows, CSVs, summaries, figures and downloads.
+    """
+
+    mode: str
+    room_feedback_alpha: float | None = None
+    feedback_reference_C: float | None = None
+    proportional_band_K: float | None = None
+    close_offset_K: float | None = None
+    hysteresis_half_band_K: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.mode not in MODES:
+            raise ValueError(f"unknown equipment mode: {self.mode!r}")
+        for name in ("room_feedback_alpha", "feedback_reference_C",
+                     "proportional_band_K", "close_offset_K",
+                     "hysteresis_half_band_K"):
+            value = getattr(self, name)
+            if value is not None and not math.isfinite(value):
+                raise ValueError(f"{name} must be finite, got {value!r}")
+        if (self.room_feedback_alpha is not None
+                and not 0.0 <= self.room_feedback_alpha <= 1.0):
+            raise ValueError("room_feedback_alpha must lie in [0, 1]")
+
+    def resolved(self, priors: "EngineeringPriors") -> "TerminalScenario":
+        """Fill mode-applicable fields from declared priors (never alpha/na)."""
+        if self.mode == _PROP:
+            pick = lambda v, d: d if v is None else v
+            return replace(
+                self,
+                room_feedback_alpha=pick(
+                    self.room_feedback_alpha, priors.room_feedback_alpha),
+                feedback_reference_C=pick(
+                    self.feedback_reference_C, priors.feedback_reference_C),
+                proportional_band_K=pick(
+                    self.proportional_band_K, priors.proportional_band_K),
+                close_offset_K=pick(
+                    self.close_offset_K, priors.close_offset_K),
+            )
+        if self.mode == _HYST:
+            return replace(self, hysteresis_half_band_K=(
+                priors.hysteresis_half_band_K
+                if self.hysteresis_half_band_K is None
+                else self.hysteresis_half_band_K))
+        return self
+
+    def priors_for(self, base: "EngineeringPriors") -> "EngineeringPriors":
+        """Priors that reproduce this scenario's terminal parameters."""
+        updates = {
+            name: getattr(self, name)
+            for name in ("room_feedback_alpha", "feedback_reference_C",
+                         "proportional_band_K", "close_offset_K",
+                         "hysteresis_half_band_K")
+            if getattr(self, name) is not None
+        }
+        return replace(base, **updates)
+
+    def scenario_id(self) -> str:
+        """Stable identity string; requires resolved mode-relevant fields."""
+        if self.mode == _PROP:
+            missing = [
+                n for n in ("room_feedback_alpha", "feedback_reference_C",
+                            "proportional_band_K", "close_offset_K")
+                if getattr(self, n) is None
+            ]
+            if missing:
+                raise ValueError(
+                    f"proportional scenario not resolved: {missing}")
+            return (
+                f"{self.mode}-a{_num(self.room_feedback_alpha)}"
+                f"-tref{_num(self.feedback_reference_C)}"
+                f"-b{_num(self.proportional_band_K)}"
+                f"-o{_num(self.close_offset_K)}"
+            )
+        if self.mode == _HYST:
+            if self.hysteresis_half_band_K is None:
+                raise ValueError("hysteresis scenario not resolved")
+            return f"{self.mode}-hb{_num(self.hysteresis_half_band_K)}"
+        return self.mode
+
+    def to_dict(self) -> dict:
+        return {k: v for k, v in asdict(self).items() if v is not None}
+
+    @classmethod
+    def from_dict(cls, value: Mapping[str, Any]) -> "TerminalScenario":
+        return cls(mode=str(value["mode"]), **{
+            k: value[k] for k in ("room_feedback_alpha", "feedback_reference_C",
+                                  "proportional_band_K", "close_offset_K",
+                                  "hysteresis_half_band_K") if k in value})
+
+
+_SCENARIO_KEYS = {
+    "a": "room_feedback_alpha", "alpha": "room_feedback_alpha",
+    "tref": "feedback_reference_C",
+    "b": "proportional_band_K", "band": "proportional_band_K",
+    "o": "close_offset_K", "offset": "close_offset_K",
+    "hb": "hysteresis_half_band_K",
+}
+
+
+def parse_scenario(spec: str) -> TerminalScenario:
+    """Parse ``mode[:k=v,k=v...]`` CLI specs, e.g.
+    ``wcc_proportional_terminal:a=0.25,tref=20,b=2.5,o=1.25``."""
+    mode, _, rest = spec.partition(":")
+    fields: dict[str, float] = {}
+    if rest:
+        for item in rest.split(","):
+            key, _, value = item.partition("=")
+            field = _SCENARIO_KEYS.get(key.strip())
+            if field is None or not value:
+                raise ValueError(f"unknown scenario parameter: {item!r}")
+            fields[field] = float(value)
+    return TerminalScenario(mode=mode.strip(), **fields)
 
 
 def thermal_record(row: Mapping[str, Any], priors: EngineeringPriors | None = None) -> dict:
@@ -151,7 +284,10 @@ def thermal_record(row: Mapping[str, Any], priors: EngineeringPriors | None = No
                     "fixed_opening":p.fixed_opening,
                     "provenance":f"{p.version}:size_at_allocated_capacity;Tr={p.design_room_C};Tout={p.design_outdoor_C};Ts={ts_design}"},
         "terminal": {"proportional_band_K":p.proportional_band_K,
-                     "close_offset_K":p.close_offset_K,"half_band_K":p.hysteresis_half_band_K,
+                     "close_offset_K":p.close_offset_K,
+                     "room_feedback_alpha":p.room_feedback_alpha,
+                     "feedback_reference_C":p.feedback_reference_C,
+                     "half_band_K":p.hysteresis_half_band_K,
                      "on_target_change":"reevaluate","t_proxy":"room_air",
                      "manual_terminal_override":False,"provenance":p.version},
     }

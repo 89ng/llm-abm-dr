@@ -96,6 +96,18 @@ class TerminalParams(ContractModel):
     # T_close = room_target + close_offset_K: u=0 at/above T_close, u=1 below
     # T_close - proportional_band_K.
     close_offset_K: float = 0.0
+    # proportional terminal room-feedback strength:
+    #   T_eff = feedback_reference_C + room_feedback_alpha*(T_proxy - feedback_reference_C)
+    #   u = clip((T_close - T_eff)/proportional_band_K, 0, 1)
+    # alpha=1 preserves the original T_proxy path exactly; alpha=0 removes the
+    # room-temperature contribution while the manual target keeps full effect.
+    # T_eff is used ONLY for the valve response; emitter heat keeps real T_air.
+    room_feedback_alpha: float = Field(
+        default=1.0, ge=0.0, le=1.0, allow_inf_nan=False
+    )
+    # fixed device parameter anchoring the feedback law; never re-assigned per
+    # step, DR target, comfort band or current room temperature.
+    feedback_reference_C: float = Field(default=20.0, allow_inf_nan=False)
     # hysteresis terminal: deadband is +/- half_band_K around the target.
     # half_band_K and the total band are deliberately different names.
     half_band_K: float = Field(default=0.5, gt=0.0)

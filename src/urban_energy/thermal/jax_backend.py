@@ -81,6 +81,8 @@ class _HouseholdArrays(NamedTuple):
     fixed_u: np.ndarray
     band_K: np.ndarray
     close_offset_K: np.ndarray
+    fb_alpha: np.ndarray
+    fb_ref_C: np.ndarray
     half_band_K: np.ndarray
     latch_rule: np.ndarray  # 0 reeval 1 open 2 closed 3 hold
     hyst_open_u: np.ndarray
@@ -198,6 +200,8 @@ def _build_household_arrays(params: ThermalParameterSet) -> _HouseholdArrays:
         fixed_u=arr(lambda hp: hp.emitter.fixed_opening if hp.emitter else 0.0),
         band_K=arr(lambda hp: hp.terminal.proportional_band_K),
         close_offset_K=arr(lambda hp: hp.terminal.close_offset_K),
+        fb_alpha=arr(lambda hp: hp.terminal.room_feedback_alpha),
+        fb_ref_C=arr(lambda hp: hp.terminal.feedback_reference_C),
         half_band_K=arr(lambda hp: hp.terminal.half_band_K),
         latch_rule=np.asarray(
             [_LATCH_RULE_INT[params.households[i].terminal.on_target_change.value]
@@ -274,8 +278,14 @@ def _core_substep(
     latch = xp.where(is_hyst & has_target, latch_new, latch)
 
     # --- terminal openings (manual override wins, like the CPU path) ---
+    # T_eff = T_ref + alpha*(T - T_ref); alpha == 1 selects the original
+    # room-air operand directly so the extra rounding cannot alter the
+    # legacy trajectory. T_eff only drives u; the emitter below keeps T.
+    t_eff = xp.where(
+        p.fb_alpha >= 1.0, T, p.fb_ref_C + p.fb_alpha * (T - p.fb_ref_C)
+    )
     u_prop = xp.clip(
-        (const["target"] + p.close_offset_K - T) / p.band_K, 0.0, 1.0
+        (const["target"] + p.close_offset_K - t_eff) / p.band_K, 0.0, 1.0
     )
     u = xp.where(
         mode == 1, p.fixed_u,

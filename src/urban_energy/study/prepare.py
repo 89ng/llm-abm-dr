@@ -11,22 +11,49 @@ from pathlib import Path
 
 import yaml
 
-from .cohort import (MODES, EngineeringPriors, audit_cohort, build_run_config,
+from .cohort import (MODES, EngineeringPriors, TerminalScenario, audit_cohort,
+                     build_run_config, parse_scenario,
                      select_representative_households, study_windows)
 from .experiment import save_json, sha256
 from .normalization import PreferencePrior, freeze_profile, load_inputs, study_policy_parameters
 
+_PRIOR_KEYS = ("proportional_band_K", "close_offset_K", "room_feedback_alpha",
+               "feedback_reference_C", "hysteresis_half_band_K")
+
 
 def prepare(*, data_root, output_dir, repo_root, count=20, households=None,
-            replicates=10, modes=MODES, warmup_days=7, evaluation_days=3,
-            decision_check_s=900, physics_substep_s=60, variant="main",
-            preference=None, policy_overrides=None, initial_offset=0.,
-            profile_version="predicted", base_seed=20261013, retain_full=False):
+            replicates=10, modes=None, scenarios=None, warmup_days=7,
+            evaluation_days=3, decision_check_s=900, physics_substep_s=60,
+            variant="main", preference=None, policy_overrides=None,
+            initial_offset=0., profile_version="predicted",
+            base_seed=20261013, retain_full=False, priors=None,
+            proportional_band_K=None, close_offset_K=None,
+            room_feedback_alpha=None, feedback_reference_C=None,
+            hysteresis_half_band_K=None):
     data_root, output_dir, repo_root = map(lambda p: Path(p).resolve(), (data_root, output_dir, repo_root))
     matrix_path = output_dir / "matrix.json"
     if output_dir.exists() and any(output_dir.iterdir()):
         raise FileExistsError(f"output directory is not empty; choose a new directory: {output_dir}")
-    audit = audit_cohort(data_root, output_dir / "cohort")
+    base_priors = priors or EngineeringPriors()
+    overrides = {"proportional_band_K": proportional_band_K,
+                 "close_offset_K": close_offset_K,
+                 "room_feedback_alpha": room_feedback_alpha,
+                 "feedback_reference_C": feedback_reference_C,
+                 "hysteresis_half_band_K": hysteresis_half_band_K}
+    import dataclasses
+    base_priors = dataclasses.replace(
+        base_priors, **{k: v for k, v in overrides.items() if v is not None})
+    if scenarios is not None:
+        specs = [s if isinstance(s, TerminalScenario)
+                 else parse_scenario(s) if isinstance(s, str)
+                 else TerminalScenario.from_dict(s)
+                 for s in scenarios]
+    else:
+        specs = [TerminalScenario(mode=m) for m in (modes or MODES)]
+    specs = [s.resolved(base_priors) for s in specs]
+    if len({s.scenario_id() for s in specs}) != len(specs):
+        raise ValueError("duplicate scenario_id in requested scenarios")
+    audit = audit_cohort(data_root, output_dir / "cohort", priors=base_priors)
     inputs = load_inputs(data_root)
     ids = list(map(str, households)) if households else select_representative_households(audit, count)
     if not ids or not set(ids).issubset(audit["summary"]["eligible_ids"]):
@@ -53,19 +80,22 @@ def prepare(*, data_root, output_dir, repo_root, count=20, households=None,
         profiles = [freeze_profile(normalized[hid], rid, base_seed,
                     preference=preference, parameters=params) for hid in ids]
         save_json(output_dir / "profiles" / f"{rid}.json", [f.to_dict() for f in profiles])
-        for mode in modes:
-            task_id = f"{variant}-{mode}-{rid}"
+        for spec in specs:
+            sid = spec.scenario_id()
+            task_id = f"{variant}-{sid}-{rid}"
             root = output_dir / "runs" / task_id
-            cfg = build_run_config(ids, profiles, mode, rid, root,
+            cfg = build_run_config(ids, profiles, spec.mode, rid, root,
                 data_root=data_root, dr_enabled=False, warmup_days=warmup_days,
                 evaluation_days=evaluation_days, decision_check_s=decision_check_s,
                 physics_substep_s=physics_substep_s, run_id=task_id,
                 initial_temperature_offset_K=initial_offset, policy_params=params,
-                base_seed=base_seed)
+                base_seed=base_seed, priors=spec.priors_for(base_priors))
             dr = copy.deepcopy(cfg)
             dr["closed_loop"]["dr_events"] = [{"event_id": "winter-evening-001",
                 "start_s": e, "end_s": f, "offered_delta_K": 2., "direction": "heating"}]
-            task = dict(task_id=task_id, mode=mode, replicate_id=rid, household_ids=ids,
+            task = dict(task_id=task_id, scenario_id=sid, mode=spec.mode,
+                        scenario=spec.to_dict(), replicate_id=rid,
+                        household_ids=ids,
                         output_dir=str(root), windows=windows, repo_root=str(repo_root),
                         variant=variant, retain_full=retain_full or replicate == 0)
             for arm, config in (("no_dr", cfg), ("with_dr", dr)):
@@ -80,7 +110,9 @@ def prepare(*, data_root, output_dir, repo_root, count=20, households=None,
         destination = output_dir / "source_snapshot" / relative
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(repo_root/relative, destination)
-    matrix = dict(version="parameterized_paired_study_v1", tasks=tasks, input_hashes=path_hashes,
+    matrix = dict(version="parameterized_paired_study_v2", tasks=tasks,
+                  scenarios={s.scenario_id(): s.to_dict() for s in specs},
+                  input_hashes=path_hashes,
                   source_hashes=source_hashes,
                   base_commit=subprocess.check_output(["git","-C",str(repo_root),"rev-parse","HEAD"], text=True).strip(),
                   eligible_count=audit["summary"]["eligible_households"], selected_ids=ids,
@@ -102,7 +134,15 @@ def main(argv=None):
     p.add_argument("--count", type=int, default=20)
     p.add_argument("--households", nargs="+")
     p.add_argument("--replicates", type=int, default=10)
-    p.add_argument("--modes", nargs="+", choices=MODES, default=MODES)
+    p.add_argument("--modes", nargs="+", choices=MODES, default=None)
+    p.add_argument("--scenario", action="append", default=None,
+        help="device scenario spec 'mode[:k=v,...]', repeatable; "
+             "keys: a|alpha, tref, b|band, o|offset, hb; overrides --modes")
+    p.add_argument("--proportional-band-K", type=float, default=None)
+    p.add_argument("--close-offset-K", type=float, default=None)
+    p.add_argument("--room-feedback-alpha", type=float, default=None)
+    p.add_argument("--feedback-reference-C", type=float, default=None)
+    p.add_argument("--hysteresis-half-band-K", type=float, default=None)
     p.add_argument("--warmup-days", type=int, default=7)
     p.add_argument("--evaluation-days", type=int, default=3)
     p.add_argument("--decision-check-s", type=int, default=900)
@@ -117,6 +157,9 @@ def main(argv=None):
     p.add_argument("--retain-full", action="store_true")
     args = p.parse_args(argv)
     kwargs = vars(args)
+    kwargs["scenarios"] = kwargs.pop("scenario")
+    for name in _PRIOR_KEYS:
+        kwargs[name] = kwargs.pop(name)
     tp, lo, hi = [kwargs.pop(k) for k in ("preference_C", "low_offset_K", "high_offset_K")]
     kwargs["preference"] = PreferencePrior(mean_C=tp, low_offset_K=lo, high_offset_K=hi)
     kwargs["initial_offset"] = kwargs.pop("initial_offset_K")

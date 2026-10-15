@@ -63,10 +63,34 @@ def retain_trace(run_dir, *, full, metrics_processed=True):
     return sum(r["bytes"] for r in records)
 
 
-def run_pair(task):
+def _resolve_task(task, base_dir):
+    """Resolve bundle-relative task paths against the matrix directory.
+
+    Portable bundles store config/output/repo/shared-warmup paths relative
+    to the matrix location so the whole bundle can be relocated. Absolute
+    paths (the local authoritative study) pass through unchanged.
+    """
+    if base_dir is None:
+        return task
+    task = copy.deepcopy(task)
+    base = Path(base_dir)
+    def rel(value):
+        p = Path(str(value))
+        return str(p if p.is_absolute() else (base / p).resolve())
+    for key in ("output_dir", "no_dr_config", "with_dr_config", "repo_root"):
+        task[key] = rel(task[key])
+    shared = task.get("shared_warmup")
+    if shared:
+        shared["checkpoint"] = rel(shared["checkpoint"])
+        shared["config"] = rel(shared["config"])
+    return task
+
+
+def run_pair(task, *, base_dir=None):
     unhashed = {k:v for k,v in task.items() if k != "task_sha256"}
     if hashlib.sha256(json.dumps(unhashed, sort_keys=True).encode()).hexdigest() != task["task_sha256"]:
         raise ValueError("frozen task fingerprint changed")
+    task = _resolve_task(task, base_dir)
     for arm in ("no_dr", "with_dr"):
         if sha256(task[f"{arm}_config"]) != task[f"{arm}_sha256"]:
             raise ValueError(f"frozen {arm} config changed")
@@ -86,6 +110,7 @@ def run_pair(task):
     work.mkdir()
     started = time.perf_counter()
     result = dict(task_id=task["task_id"], task_sha256=task["task_sha256"],
+                  scenario_id=task.get("scenario_id", task["mode"]),
                   mode=task["mode"], replicate_id=task["replicate_id"],
                   household_ids=task["household_ids"], attempt=attempt,
                   attempt_dir=str(work), status="running")
@@ -113,6 +138,8 @@ def run_pair(task):
         s0 = time.perf_counter()
         if task.get("shared_warmup"):
             shared = task["shared_warmup"]
+            if shared.get("scenario_id") not in (None, task.get("scenario_id", task["mode"])):
+                raise ValueError("shared warmup scenario identity mismatch")
             source = Path(shared["checkpoint"])
             if sha256(source) != shared["sha256"]:
                 raise ValueError("shared warmup checkpoint changed")
@@ -157,7 +184,8 @@ def run_pair(task):
             result["raw_trace_bytes"] += retain_trace(arm_dir, full=task.get("retain_full", False))
             result[f"{arm}_steps"] = status["steps"]
         pairs = pair_metrics(metrics["no_dr"], metrics["with_dr"], metadata=dict(
-            task_id=task["task_id"], mode=task["mode"],
+            task_id=task["task_id"], scenario_id=task.get("scenario_id", task["mode"]),
+            mode=task["mode"],
             replicate_id=task["replicate_id"], variant=task.get("variant", "main")))
         # Mechanical paired invariants before promotion to the result table.
         for row in pairs:
@@ -203,12 +231,15 @@ def run_matrix(matrix_path, workers=2):
         if sha256(repo/relative) != digest:
             raise ValueError(f"study source changed since freeze: {relative}; use frozen source snapshot")
     for path, digest in matrix["input_hashes"].items():
-        if sha256(path) != digest:
+        candidate = Path(path)
+        if not candidate.is_absolute():
+            candidate = matrix_path.parent / candidate
+        if sha256(candidate) != digest:
             raise ValueError(f"study input changed since freeze: {path}")
     tasks = matrix["tasks"]
     results = []
     with ProcessPoolExecutor(max_workers=workers) as pool:
-        futures = {pool.submit(run_pair, t): t["task_id"] for t in tasks}
+        futures = {pool.submit(run_pair, t, base_dir=matrix_path.parent): t["task_id"] for t in tasks}
         for future in as_completed(futures):
             r = future.result()
             results.append(r)

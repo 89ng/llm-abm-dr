@@ -52,7 +52,8 @@ def rebranch(matrix_path, output_dir, decision_check_s=300):
             raise ValueError(f"source pair is not completed: {old['task_id']}")
         task = copy.deepcopy(old)
         task["variant"] = f"evaluation_{decision_check_s}s"
-        task["task_id"] = f"{task['variant']}-{task['mode']}-{task['replicate_id']}"
+        task["task_id"] = (f"{task['variant']}-"
+            f"{task.get('scenario_id', task['mode'])}-{task['replicate_id']}")
         task["output_dir"] = str(output_dir/"runs"/task["task_id"])
         attempt = Path(result["attempt_dir"])
         cp = attempt/"warmup/checkpoint.json"
@@ -60,6 +61,7 @@ def rebranch(matrix_path, output_dir, decision_check_s=300):
         task["shared_warmup"] = dict(checkpoint=str(cp), sha256=sha256(cp),
             config=str(config), config_sha256=sha256(config),
             decision_check_s=original["decision_check_s"],
+            scenario_id=task.get("scenario_id", task["mode"]),
             rationale="fixed common operational initial state; same policy/device with a coarser declared warmup grid")
         matrix["input_hashes"][str(cp)] = sha256(cp)
         matrix["input_hashes"][str(config)] = sha256(config)

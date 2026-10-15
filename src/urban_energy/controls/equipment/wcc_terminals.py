@@ -5,9 +5,11 @@ differ only in how the terminal opening is determined:
 
 * fixed        — constant preset opening; the equipment does NOT regulate on
   room-temperature error and never back-computes a target-reaching heat;
-* proportional — u = clip((T_close - T_proxy)/proportional_band_K, 0, 1)
-  with T_close = target + close_offset_K; intermediate openings and
-  saturation both occur; opening is not a power fraction;
+* proportional — u = clip((T_close - T_eff)/proportional_band_K, 0, 1)
+  with T_close = target + close_offset_K and
+  T_eff = feedback_reference_C + room_feedback_alpha*(T_proxy - feedback_reference_C);
+  intermediate openings and saturation both occur; opening is not a power
+  fraction;
 * hysteresis   — open when T_proxy <= target - half_band_K, closed when
   T_proxy >= target + half_band_K, otherwise keep the previous latch; the
   latch is part of the authoritative state and checkpoint.
@@ -40,9 +42,21 @@ def fixed_terminal_opening(params: HouseholdThermalParams) -> float:
 def proportional_opening(
     t_proxy_C: float, target_C: float, terminal: TerminalParams
 ) -> float:
-    """Continuous saturating proportional opening in [0, 1]."""
+    """Continuous saturating proportional opening in [0, 1].
+
+    The valve responds to the effective temperature
+    T_eff = T_ref + alpha*(T_proxy - T_ref). alpha = 1 keeps the original
+    room-air arithmetic path bit-identical; alpha = 0 removes the room
+    feedback contribution while the manual target keeps its full effect.
+    T_eff never reaches the emitter: delivered heat keeps real T_air.
+    """
     t_close = target_C + terminal.close_offset_K
-    u = (t_close - t_proxy_C) / terminal.proportional_band_K
+    alpha = terminal.room_feedback_alpha
+    t_eff = (
+        t_proxy_C if alpha >= 1.0 else
+        terminal.feedback_reference_C + alpha * (t_proxy_C - terminal.feedback_reference_C)
+    )
+    u = (t_close - t_eff) / terminal.proportional_band_K
     return min(1.0, max(0.0, u))
 
 
