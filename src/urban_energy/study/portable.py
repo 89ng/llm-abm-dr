@@ -35,7 +35,7 @@ from pathlib import Path
 import yaml
 
 from ..behavior.adapters.hvac15min import APPLIANCE_COLS
-from .cohort import HOUSEHOLD_FILE, TRACE_FILE, WEATHER_FILE
+from .cohort import HOUSEHOLD_FILE, TRACE_FILE, WEATHER_FILE, thermal_record
 from .experiment import save_json, sha256
 
 # Household-table fields the run actually consumes (strict thermal mapping,
@@ -63,7 +63,69 @@ def _bound_path(raw, base):
     return path if path.is_absolute() else base / path
 
 
-def _verify_frozen(matrix, source_dir, data_root):
+def _verified_building_assignments(matrix, source_dir, data_root):
+    """Bind the optional native assignment bundle before authorizing rebinding."""
+    raw = matrix.get("building_assignments")
+    if raw is None:
+        return None
+    bundle = _bound_path(raw, source_dir).resolve()
+    bindings = {str(_bound_path(p, source_dir).resolve()): digest
+                for p, digest in matrix["input_hashes"].items()}
+    for name in ("manifest.json", "assignments.json", "households_with_reassigned_qbuildings.csv"):
+        path = bundle / name
+        if bindings.get(str(path)) != sha256(path):
+            raise ValueError("building assignment file is not bound by the frozen matrix: " + name)
+    from ..building_assignment import load_verified_bundle
+    rows, unresolved, manifest = load_verified_bundle(bundle, data_root)
+    selected = set(matrix["selected_ids"])
+    if selected & unresolved or not selected.issubset(rows):
+        raise ValueError("selected building assignment is unresolved or missing")
+    records = json.loads((bundle / "assignments.json").read_text())
+    return dict(root=bundle, rows=rows, manifest=manifest, records=records,
+                by_id={r["household_id"]: r for r in records})
+
+
+def _runtime_profile_values(profiles, config, assignment):
+    """Permit only declared building_id changes, checked against physical inputs."""
+    expected = copy.deepcopy(profiles)
+    if assignment is not None:
+        households = {h["household_id"]: h for h in config["scenario"]["households"]}
+        if len(households) != len(profiles):
+            raise ValueError("corrected household/profile coverage differs")
+        for profile in expected:
+            hid = profile["scenario_person"]["household_id"]
+            row = assignment["rows"][hid]
+            physical = thermal_record(row)
+            actual = households[hid]
+            for key in ("building_id", "C_J_K", "UA_W_K", "heating_capacity_W"):
+                if actual.get(key) != physical[key]:
+                    raise ValueError(f"corrected building config differs from verified assignment: {hid}:{key}")
+            for field in ("policy_profile", "scenario_person"):
+                if "building_id" in profile[field]:
+                    if profile[field]["building_id"] != assignment["by_id"][hid]["original_egid"]:
+                        raise ValueError(f"frozen profile building reference differs from canonical assignment: {hid}:{field}")
+                    profile[field]["building_id"] = physical["building_id"]
+    return expected
+
+
+def _assignment_audit(assignment, selected_ids):
+    """Selected proxy IDs and hash chain only; no geographic or survey detail."""
+    manifest, root = assignment["manifest"], assignment["root"]
+    by_id = {r["household_id"]: r for r in assignment["records"]}
+    return dict(schema="portable_building_assignment_audit_v1", selected_ids=selected_ids,
+                rules=manifest["rules"],
+                source_hashes={name: item["sha256"] for name, item in manifest["sources"].items()},
+                assignment_bundle_hashes={name: sha256(root / name) for name in
+                    ("manifest.json", "assignments.json", "households_with_reassigned_qbuildings.csv")},
+                crosswalk_sha256=manifest["crosswalk_verification"]["crosswalk_sha256"],
+                matcher_sha256=manifest["matcher_implementation"]["sha256"],
+                runtime_reference_policy="Only runtime building_id follows the verified proxy; frozen behavior profiles stay unchanged",
+                assignments=[{key: by_id[hid][key] for key in
+                    ("household_id", "original_egid", "selected_egid", "status", "thermal")}
+                    for hid in selected_ids])
+
+
+def _verify_frozen(matrix, source_dir, data_root, assignment=None):
     """Check the original identity before transforming any paths or bytes."""
     profile_verification = {}
     bound_inputs = {str(_bound_path(raw, source_dir).resolve())
@@ -107,10 +169,12 @@ def _verify_frozen(matrix, source_dir, data_root):
             # Older matrices did not hash profile files. Their consumed values
             # are already bound by each arm's verified config checksum.
             profiles = json.loads(profile_path.read_text())
-            config = yaml.safe_load(_bound_path(task["no_dr_config"], source_dir).read_text())
-            if ([p["policy_profile"] for p in profiles] != config["closed_loop"]["policy"]["profiles"]
-                    or [p["scenario_person"] for p in profiles] != config["scenario"]["persons"]):
-                raise ValueError(f"frozen profile/config mismatch: {profile_path}")
+            for arm in ("no_dr", "with_dr"):
+                config = yaml.safe_load(_bound_path(task[f"{arm}_config"], source_dir).read_text())
+                expected = _runtime_profile_values(profiles, config, assignment)
+                if ([p["policy_profile"] for p in expected] != config["closed_loop"]["policy"]["profiles"]
+                        or [p["scenario_person"] for p in expected] != config["scenario"]["persons"]):
+                    raise ValueError(f"frozen profile/config mismatch: {profile_path}:{arm}")
         shared = task.get("shared_warmup")
         if shared:
             if shared.get("scenario_id") != task.get("scenario_id", task["mode"]):
@@ -162,14 +226,16 @@ def export_portable(matrix_path, output_dir, *, data_root):
     matrix = json.loads(matrix_path.read_text())
     selected = set(matrix.get("selected_ids") or
                    {h for t in matrix["tasks"] for h in t["household_ids"]})
-    profile_verification = _verify_frozen(matrix, source_dir, data_root)
+    assignment = _verified_building_assignments(matrix, source_dir, data_root)
+    profile_verification = _verify_frozen(matrix, source_dir, data_root, assignment)
     output_dir.mkdir(parents=True)
     (output_dir / "inputs").mkdir()
     (output_dir / "configs").mkdir()
 
     # consumed-field-only inputs -------------------------------------------
     n_hh = _filtered_csv(
-        data_root / "raw/households" / HOUSEHOLD_FILE,
+        (assignment["root"] / "households_with_reassigned_qbuildings.csv" if assignment
+         else data_root / "raw/households" / HOUSEHOLD_FILE),
         output_dir / "inputs/households.csv", HOUSEHOLD_FIELDS, selected)
     n_rows = _filtered_csv(
         data_root / "raw/households" / TRACE_FILE,
@@ -191,6 +257,10 @@ def export_portable(matrix_path, output_dir, *, data_root):
         src = source_dir / name
         if src.exists():
             shutil.copyfile(src, output_dir / name)
+
+    if assignment is not None:
+        save_json(output_dir / "cohort/building_assignment_audit.json",
+                  _assignment_audit(assignment, matrix["selected_ids"]))
 
     # source snapshot: reuse the frozen copy; rebuild only when absent -----
     snapshot_src = source_dir / "source_snapshot"
@@ -261,10 +331,18 @@ def export_portable(matrix_path, output_dir, *, data_root):
         path_convention="bundle_relative_to_matrix_dir",
         inputs="consumed_fields_only; identities/survey text excluded",
     )
+    if assignment is not None:
+        # The native absolute bundle is preparation-only. The selected audit
+        # remains relative and follows cohort/ through evaluation rebranching.
+        bundle.pop("building_assignments", None)
+        bundle["building_assignment_audit"] = "cohort/building_assignment_audit.json"
     bundle["input_hashes"] = {
         f"inputs/{name}": sha256(output_dir / "inputs" / name)
         for name in ("households.csv", "activity.csv", "weather.epw")
     }
+    if assignment is not None:
+        audit_path = "cohort/building_assignment_audit.json"
+        bundle["input_hashes"][audit_path] = sha256(output_dir / audit_path)
     for profile in sorted((output_dir / "profiles").glob("*.json")) \
             if (output_dir / "profiles").is_dir() else []:
         bundle["input_hashes"][f"profiles/{profile.name}"] = sha256(profile)
