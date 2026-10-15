@@ -42,7 +42,8 @@ def report(matrix_path, archive_href=None, path_map=None, baseline_matrix=None, 
     rec_h = (rec_s[1] - rec_s[0]) / 3600.0
     ev_start_h = (ev_s[0] - eval_s[0]) / 3600.0
     source_root = Path(__file__).resolve().parents[1]
-    archive = Path('/home/zhang/llm_abm/outputs/parameterized_study_2026-10-13/current300/analysis/report.html')
+    archive = (Path(baseline_matrix).resolve().parent / 'analysis/report.html' if baseline_matrix
+               else Path('/home/zhang/llm_abm/outputs/parameterized_study_2026-10-13/current300/analysis/report.html'))
     archive_link = archive_href if archive_href is not None else os.path.relpath(archive, out)
     first_task = matrix["tasks"][0]
     config_path = Path(first_task["no_dr_config"])
@@ -287,6 +288,23 @@ PYTHONPATH=src /home/zhang/llm_abm/.venv/bin/python scripts/write_alpha_report.p
 
         report_location_note = ("Authoritative report: " + html.escape(str(out / 'report.html'))
                                 + ". Windows preview copies are for reading only; computation and records stay in WSL.")
+
+    if baseline_matrix or comfort_case_json:
+        publication_args = ['--matrix', str(matrix_path)]
+        if baseline_matrix:
+            publication_args += ['--baseline-matrix', str(Path(baseline_matrix).resolve())]
+        if comfort_case_json:
+            publication_args += ['--comfort-case-json', str(Path(comfort_case_json).resolve())]
+        if path_map:
+            publication_args += ['--path-map', *map(str,path_map)]
+        if archive_href is not None:
+            publication_args += ['--archive-href',archive_href]
+        publication_command = ('# Local WSL Bash — re-render the enhanced publication from downloaded results\n'
+            + 'cd ' + shlex.quote(str(source_root)) + '\n'
+            + 'PYTHONPATH=' + shlex.quote(str(source_root/'src')+':/home/zhang/llm_abm/outputs/parameterized_study_2026-10-13/plot_deps')
+            + ' /home/zhang/llm_abm/.venv/bin/python ' + shlex.quote(str(Path(__file__).resolve()))
+            + ' ' + ' '.join(map(shlex.quote,publication_args)) + '\n')
+        commands += '\n' + publication_command
 
     body = f'''<header><p class="eyebrow">Parameterized residents · winter heating · offline mechanism study</p>
 <h1>{title}</h1>
