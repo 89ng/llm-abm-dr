@@ -20,7 +20,7 @@ def _g(v, fmt="{:.3f}"):
     return fmt.format(v) if v is not None else "—"
 
 
-def report(matrix_path):
+def report(matrix_path, archive_href=None):
     matrix_path = Path(matrix_path).resolve()
     root = matrix_path.parent
     out = root / "analysis"
@@ -42,7 +42,7 @@ def report(matrix_path):
     ev_start_h = (ev_s[0] - eval_s[0]) / 3600.0
     source_root = Path(__file__).resolve().parents[1]
     archive = Path('/home/zhang/llm_abm/outputs/parameterized_study_2026-10-13/current300/analysis/report.html')
-    archive_link = os.path.relpath(archive, out)
+    archive_link = archive_href if archive_href is not None else os.path.relpath(archive, out)
     first_task = matrix["tasks"][0]
     config = yaml.safe_load(Path(first_task["no_dr_config"]).read_text())
     physics_s = matrix.get("physics_substep_s", config["scenario"].get("physics_substep_s"))
@@ -70,22 +70,19 @@ def report(matrix_path):
         return s["modes"][sid]["windows"][window][metric][arm][stat]
 
     # --- headline --------------------------------------------------------
-    lead_sid = prop[-1][0] if prop else (ideal[0] if ideal else next(iter(s["modes"])))
-    lead_label = label[lead_sid]
-    key_message = (
-        f"Across the frozen {n}-household cohort, {lead_label} has a mean event heat reduction of "
-        f"{-measure(lead_sid,'event'):.3f} kWh_th per household during the {event_h:g}-hour DR event, "
-        f"post-event extra heat of {measure(lead_sid,'recovery'):.3f} kWh_th over the "
-        f"{rec_h:g}-hour recovery, and a full-window heat difference of {-measure(lead_sid,'evaluation'):.3f} kWh_th over "
-        f"{eval_hours} hours. Positive event/full-window differences mean less heat with DR; positive recovery values mean more heat.")
     if prop:
-        alpha_values = ", ".join(f'{m["scenario"]["room_feedback_alpha"]:g}' for _, m in prop)
-        event_values = ", ".join(f'{-measure(sid,"event"):.3f}' for sid, _ in prop)
-        recovery_values = ", ".join(f'{measure(sid,"recovery"):.3f}' for sid, _ in prop)
-        full_values = ", ".join(f'{-measure(sid,"evaluation"):.3f}' for sid, _ in prop)
-        key_message = (f'At alpha = {alpha_values}, mean event heat reductions are {event_values} kWh_th per household, '
-                       f'respectively. Post-event extra heat is {recovery_values} kWh_th; the full {eval_hours}-hour '
-                       f'heat differences are {full_values} kWh_th. These comparisons include all cohort cases.')
+        lead_sid, lead_mode = max(prop, key=lambda pair: -measure(pair[0], "event"))
+        lead_alpha = lead_mode["scenario"]["room_feedback_alpha"]
+        lead_identity = f'alpha = {lead_alpha:g}, among the tested WCC valves'
+    else:
+        lead_sid = ideal[0] if ideal else next(iter(s["modes"]))
+        lead_identity = label[lead_sid]
+    key_message = (
+        f'In this cohort, the largest mean event heat reduction is '
+        f'{-measure(lead_sid,"event"):.3f} kWh_th per household at {lead_identity}. '
+        f'For that controller, occupied discomfort changes by '
+        f'{measure(lead_sid,"evaluation","occupied_degree_hours"):+.3f} K·h over the full observation window.')
+    title = 'How room feedback changes household demand response'
 
     # --- main comparison table -------------------------------------------
     headings = ["Controller", "No-DR heat (kWh_th/hh)", "DR heat (kWh_th/hh)",
@@ -243,7 +240,7 @@ PYTHONPATH=src /home/zhang/llm_abm/.venv/bin/python scripts/write_alpha_report.p
 '''
 
     body = f'''<header><p class="eyebrow">Parameterized residents · winter heating · offline mechanism study</p>
-<h1>Room feedback and demand response: how much heat is reduced, and how much returns?</h1>
+<h1>{title}</h1>
 <p class="lead">{html.escape(key_message)}</p>
 <p>Compare weather-compensated control (WCC) with proportional valves at <a href="#mechanism" title="Alpha controls how strongly room temperature changes the valve opening; see the response curves and equation.">alpha = 0, 0.25 and 1 ⓘ</a>, alongside ideal room tracking. Paired runs use the same frozen household inputs.</p>
 <a class="button" href="#results">Explore the results</a></header>
@@ -294,10 +291,10 @@ PYTHONPATH=src /home/zhang/llm_abm/.venv/bin/python scripts/write_alpha_report.p
     css = '''body{margin:0;background:#f5f4f0;color:#21312e;font:17px/1.75 system-ui,"Segoe UI","Microsoft YaHei",sans-serif}header,main{max-width:1140px;margin:auto;padding:48px 32px}header{padding-top:64px;padding-bottom:28px}h1{font-size:40px;line-height:1.3;max-width:860px;margin:10px 0 22px}h2{font-size:25px;line-height:1.4;margin:0 0 18px}h3{font-size:19px;margin:24px 0 10px}.eyebrow{font-size:14px;color:#50685d;letter-spacing:.06em}.lead{font-size:22px;max-width:1000px}.button{display:inline-block;background:#254f41;color:white;padding:10px 20px;border-radius:7px;text-decoration:none;margin:14px 0}section{background:white;padding:32px;margin:0 0 24px;border-radius:12px;border:1px solid #e0e5df}a{color:#235a73}img{display:block;width:100%;height:auto}figure{margin:22px -12px 8px}figcaption,.note{font-size:14px;color:#53645f}table{border-collapse:collapse;width:100%;font-size:14px;line-height:1.55}th,td{padding:11px 10px;text-align:right;border-bottom:1px solid #dfe5e0;white-space:nowrap}th:first-child,td:first-child{text-align:left}th{background:#eef3ef}.table{overflow-x:auto;margin:24px 0}li{margin:12px 0}details{border-top:1px solid #dfe5e0;padding:18px 0}summary{cursor:pointer;font-weight:650}pre{overflow:auto;background:#f3f5f3;padding:20px;font-size:13px;line-height:1.55}code{overflow-wrap:anywhere}@media(max-width:720px){header,main{padding:22px 16px}section{padding:22px 18px}h1{font-size:30px}.lead{font-size:19px}figure{margin:18px -8px}body{font-size:16px}}'''
     document = (f'<!doctype html><html lang="en"><meta charset="utf-8">'
                 f'<meta name="viewport" content="width=device-width,initial-scale=1">'
-                f'<title>Room feedback and demand response</title><style>{css}</style>{body}</html>')
+                f'<title>{title}</title><style>{css}</style>{body}</html>')
     (out / "report.html").write_text(document, encoding="utf-8")
 
-    md = ["# Room feedback and demand response — pilot results", "", *findings, "",
+    md = [f"# {title}", "", *findings, "",
           f"Study: {n} households × {reps} repeats × {len(s['modes'])} controllers × DR/no DR; "
           f"{warmup_days}-day warmup, {eval_hours}-hour evaluation.", "",
           "|" + "|".join(headings) + "|", "|" + "|".join(["---"] * len(headings)) + "|"]
@@ -313,4 +310,6 @@ PYTHONPATH=src /home/zhang/llm_abm/.venv/bin/python scripts/write_alpha_report.p
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--matrix", required=True, type=Path)
-    print(report(p.parse_args().matrix))
+    p.add_argument("--archive-href", help="Archive destination for a hosted preview; defaults to a relative link to the authoritative WSL archive")
+    args = p.parse_args()
+    print(report(args.matrix, archive_href=args.archive_href))
