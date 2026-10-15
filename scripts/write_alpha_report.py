@@ -155,7 +155,7 @@ def report(matrix_path, archive_href=None, path_map=None, baseline_matrix=None, 
         after_cold=sum(float(new['no_dr_occupied_cold_degree_hours']) for old,new in matched_evaluation)
         baseline_finding=('Corrected building inputs remove baseline occupied cold exposure.' if before_cold>1e-9 and after_cold<=1e-9 else 'The building correction changes baseline occupied cold exposure.')
         case_text=(f'The largest remaining DR comfort costs concentrate in household {hid} at α = {alpha:g}: {len(values)} repeats add {min(values):.2f}–{max(values):.2f} K·h' + (', mainly during recovery.' if recovery_share>.5 else '.') if alpha is not None and values else '')
-        key_message=baseline_finding+' '+case_text+higher_text+' '+key_message
+        key_message=baseline_finding+' '+case_text+higher_text
     grouped = defaultdict(list)
     for r in rows:
         if r["window"] == "evaluation":
