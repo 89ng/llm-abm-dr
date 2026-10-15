@@ -61,6 +61,9 @@ def comparison_section(current, baseline, out):
                 raise ValueError(f'Missing comparison window {window}')
             for version, color, offset, index in [('Before', '#3b75a3', -.17, 0), ('After', '#cf6d35', .17, 1)]:
                 values = np.array([sign * float(pair[index][metric]) for pair in selected])
+                # Stable jitter exposes rare costs and retains the full observed range.
+                jitter = np.random.default_rng(17 + i * 2 + index).uniform(-.055,.055,len(values))
+                ax.scatter(i+offset+jitter,values,color=color,s=9,alpha=.22,linewidths=0,zorder=1)
                 q = np.quantile(values, [.1, .25, .5, .75, .9])
                 ax.plot([i+offset]*2, [q[0], q[4]], color=color, lw=1)
                 ax.plot([i+offset]*2, [q[1], q[3]], color=color, lw=6, alpha=.5)
@@ -116,10 +119,20 @@ def comparison_section(current, baseline, out):
             values=[mean('event','mean_temperature_C',arm) for arm in ('no_dr','dr')]+[mean('evaluation','occupied_degree_hours',arm) for arm in ('no_dr','dr')]
             table_rows.append('<tr><td>'+html.escape(short)+' · '+version+'</td>'+''.join(f'<td>{v:.3f}</td>' for v in values)+'</tr>')
     table = '<div class="table"><table><thead><tr><th>Controller / inputs</th><th>Event temperature: no DR (°C)</th><th>Event temperature: DR (°C)</th><th>72 h exposure: no DR (K·h/hh)</th><th>72 h exposure: DR (K·h/hh)</th></tr></thead><tbody>'+''.join(table_rows)+'</tbody></table></div>'
+    cost_rows=[]
+    for sid in scenarios:
+        short=sid.replace('wcc_proportional_terminal-','').replace('-tref20-b2.5-o1.25','').replace('ideal_room_tracking','Ideal')
+        cells=[]
+        for index in (0,1):
+            values=[float((o,n)[index]['delta_occupied_degree_hours']) for k,o,n in evaluation if k[0]==sid]
+            cells.extend([f'{sum(v>1e-9 for v in values)}/{len(values)}',f'{max(0,max(values)):.3f}'])
+        cost_rows.append('<tr><td>'+html.escape(short)+'</td>'+''.join('<td>'+c+'</td>' for c in cells)+'</tr>')
+    costs='<div class="table"><table><thead><tr><th>Controller</th><th>Before: positive Δ count</th><th>Before: maximum Δ (K·h/hh)</th><th>After: positive Δ count</th><th>After: maximum Δ (K·h/hh)</th></tr></thead><tbody>'+''.join(cost_rows)+'</tbody></table></div>'
     return f'''<section id="building-comparison"><h2>What changes when building inputs are corrected?</h2>
 <p>The comparison matches {len(ids)} households × {len(reps)} repeats per controller by household ID, repeat and scenario. Before uses the archived building inputs; After uses the corrected matches. Each plotted value is a paired DR effect within one version.</p>
 <p>Over the full 72-hour evaluation after correction, occupied exposure outside the fixed 19–22°C band occurs in {cold_baseline} of {len(evaluation)} cases without DR and {cold_new} with DR; {increased} cases show a DR-induced increase above 10⁻⁹ K·h. The largest absolute change in the 2-hour event mean room temperature between DR and no DR is {max_temp:.3f}°C. Temperature can move within the fixed band while occupied exposure stays zero.</p>
-<figure><img src="05_building_comparison.png" alt="Matched before and after distributions of DR heat, recovery, room temperature and occupied exposure"><figcaption>Blue = Before; orange = After. Diamonds show means, small dots medians, thick lines the 25th–75th percentiles and thin lines the 10th–90th percentiles. All matched cases enter these distributions. Positive event reduction means less heat delivered during the event; positive recovery means extra heat; positive exposure means greater occupied discomfort over 72 hours. <a href="05_building_comparison.pdf">Vector PDF</a>.</figcaption></figure>
+<figure><img src="05_building_comparison.png" alt="Matched before and after distributions of DR heat, recovery, room temperature and occupied exposure"><figcaption>Blue = Before; orange = After. Faint points show every household × repeat observation with horizontal jitter; diamonds show means, small solid dots medians, thick lines the 25th–75th percentiles and thin lines the 10th–90th percentiles. Axis limits include every observation. Positive event reduction means less heat delivered during the event (kWh_th/hh); positive recovery means extra heat (kWh_th/hh); positive temperature means a warmer 2-hour event mean (°C); positive exposure means greater occupied discomfort over 72 hours (K·h/hh). <a href="05_building_comparison.pdf">Vector PDF</a>.</figcaption></figure>
+<p>DR-induced occupied discomfort: Δ is DR minus no DR over 72 hours. Positive counts use Δ &gt; 10⁻⁹ K·h; maximum increases retain rare costs even when most cases remain at zero.</p>{costs}
 <p>The table retains absolute temperature during the event and occupied exposure over 72 hours, so both the baseline correction and the DR change remain visible.</p>{table}
 <details><summary>Applied events, thermally responsive cases and absolute levels</summary><p>Applied selects cases with an executed DR setting change in the event window, then follows those same cases into recovery and evaluation. Event-heat-responsive selects cases with event heat reduction above 10⁻⁹ kWh_th and follows that fixed group across heat, temperature and comfort. Metric-nonzero is a separate per-metric diagnostic using an absolute threshold of 10⁻⁹ in that metric’s units. The distribution table reports counts, means, positive counts and 10th/50th/90th percentiles; empty groups retain empty statistics. Absolute levels retain both arms for heat, heating-system electricity, mean room temperature and occupied exposure in every window, including 72-hour mean temperature.</p><p><a href="building_comparison_distributions.csv">Matched distribution table (CSV)</a> · <a href="building_comparison_absolute_levels.csv">Before/after absolute levels (CSV)</a></p></details></section>'''
 
