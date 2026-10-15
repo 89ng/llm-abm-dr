@@ -363,14 +363,14 @@ def plot_household(matrix, tasks, results, rows, out, plt):
         labels.add(label)
     axes[3].set_yticks([.25,.85,1.35,1.9], ["At home", "Limited", "Device", "Decision"])
     axes[3].set_ylim(-.1,2.2)
-    axes[3].set_xlabel("Hours from DR start (shaded interval = 2-hour event)")
+    axes[3].set_xlabel(f"Hours from DR start (shaded interval = {(end-start)/3600:g}-hour event)")
     for ax in axes:
         ax.axvspan(0,(end-start)/3600,color="#ead9be",alpha=.35,zorder=-1)
         ax.set_xlim(lo,hi)
         ax.legend(loc="upper right", fontsize=8, ncol=3)
     selection_caption = ("Selection: preferred alpha = 1 proportional-WCC scenario; executed DR with resident adjustment where available."
                          if preferred else "Selection: available scenario; executed DR with resident adjustment where available.")
-    fig.text(.07,.008,selection_caption+"\nStable replicate/household order; a mechanism illustration, not a population-typical case. Comfort band stays fixed.\nSolid power = delivered heat; dashed power = final HVAC electricity. Filled actions succeeded; hollow actions were rejected.",fontsize=9,color=GREY)
+    fig.text(.07,.008,selection_caption+"\nStable replicate/household order; illustrates DR and resident actions. Comfort band stays fixed.\nSolid power = delivered heat; dashed power = final HVAC electricity. Filled actions succeeded; hollow actions were rejected.",fontsize=9,color=GREY)
     fig.tight_layout(rect=[.02,.065,1,.94])
     save_figure(fig,out,"01_household_event")
     plt.close(fig)
@@ -434,14 +434,14 @@ def plot_reduction(matrix,tasks,results,rows,out,plt):
             jitter=np.linspace(-.13,.13,len(values)) if len(values)>1 else [0]
             ax.scatter(i+np.asarray(jitter),values,s=8,alpha=.35,color=GREY,zorder=2)
         ax.axhline(0,color=GREY,lw=.8)
-        ax.set_xticks([0,1,2],["Event heat\nreduction","Post-event\nextra heat","72 h heat\nreduction"])
+        ax.set_xticks([0,1,2],["Event heat\nreduction","Post-event\nextra heat",f"{matrix['evaluation_days']*24:g} h heat\ndifference"])
         ax.set_ylabel("Paired heat (kWh thermal / hh)" if column==0 else "")
     for row_axes in axes:
         lower=min(ax.get_ylim()[0] for ax in row_axes)
         upper=max(ax.get_ylim()[1] for ax in row_axes)
         for ax in row_axes:
             ax.set_ylim(lower,upper)
-    fig.text(.05,.01,"Top: unweighted means across all households and repeats; non-electric HVAC contributes zero electricity. WCC = weather-compensated supply control.\nBottom: dots are household × replicate pairs; boxes show median and quartiles. Positive reduction means less heat within that window.\nThe 72 h difference includes changed targets and terminal stored heat. Post-event extra heat may be positive or negative. Shading marks DR.",fontsize=9,color=GREY)
+    fig.text(.05,.01,"Top: unweighted means across all households and repeats; non-electric HVAC contributes zero electricity. WCC = weather-compensated supply control.\nBottom: dots are household × replicate pairs; boxes show median and quartiles. Positive reduction means less heat within that window.\nThe full-window difference includes changed targets and terminal stored heat. Positive post-event extra heat means more heat with DR. Shading marks DR.",fontsize=9,color=GREY)
     fig.tight_layout(rect=[.01,.075,1,.95])
     save_figure(fig,out,"02_reduction_and_recovery")
     plt.close(fig)

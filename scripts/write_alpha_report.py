@@ -8,9 +8,12 @@ import argparse
 import csv
 import html
 import json
+import os
 import re
 from collections import defaultdict
 from pathlib import Path
+
+import yaml
 
 
 def _g(v, fmt="{:.3f}"):
@@ -37,6 +40,24 @@ def report(matrix_path):
     event_h = (ev_s[1] - ev_s[0]) / 3600.0
     rec_h = (rec_s[1] - rec_s[0]) / 3600.0
     ev_start_h = (ev_s[0] - eval_s[0]) / 3600.0
+    source_root = Path(__file__).resolve().parents[1]
+    archive = Path('/home/zhang/llm_abm/outputs/parameterized_study_2026-10-13/current300/analysis/report.html')
+    archive_link = os.path.relpath(archive, out)
+    first_task = matrix["tasks"][0]
+    config = yaml.safe_load(Path(first_task["no_dr_config"]).read_text())
+    physics_s = matrix.get("physics_substep_s", config["scenario"].get("physics_substep_s"))
+    decision_s = matrix.get("decision_check_s", config["scenario"]["decision_check_s"])
+    warmup_decision_s = matrix.get("warmup_decision_check_s", decision_s)
+    preference = (matrix.get("assumptions") or {}).get("preference") or {}
+    if preference.get("mean_C") is not None:
+        preference_C = preference["mean_C"]
+        comfort_text = (f'The declared comfort prior uses a preferred temperature of {preference_C:g}°C, '
+                        f'a lower threshold of {preference_C-preference.get("low_offset_K", 0):g}°C and '
+                        f'an upper threshold of {preference_C+preference.get("high_offset_K", 0):g}°C'
+                        + (f', with preference half-range {preference.get("half_range_K", 0):g} K.'
+                           if preference.get("half_range_K") else '.'))
+    else:
+        comfort_text = 'The fixed household comfort thresholds are recorded in the frozen profiles and compact series.'
     prop = sorted(
         ((sid, m) for sid, m in s["modes"].items()
          if (m.get("scenario") or {}).get("room_feedback_alpha") is not None),
@@ -52,16 +73,24 @@ def report(matrix_path):
     lead_sid = prop[-1][0] if prop else (ideal[0] if ideal else next(iter(s["modes"])))
     lead_label = label[lead_sid]
     key_message = (
-        f"Across the frozen {n}-household cohort, {lead_label} reduced delivered heat by "
+        f"Across the frozen {n}-household cohort, {lead_label} has a mean event heat reduction of "
         f"{-measure(lead_sid,'event'):.3f} kWh_th per household during the {event_h:g}-hour DR event, "
-        f"returned {measure(lead_sid,'recovery'):.3f} kWh_th of additional heat over the "
-        f"{rec_h:g}-hour recovery, and netted {-measure(lead_sid,'evaluation'):.3f} kWh_th over the "
-        f"full {eval_hours}-hour window.")
+        f"post-event extra heat of {measure(lead_sid,'recovery'):.3f} kWh_th over the "
+        f"{rec_h:g}-hour recovery, and a full-window heat difference of {-measure(lead_sid,'evaluation'):.3f} kWh_th over "
+        f"{eval_hours} hours. Positive event/full-window differences mean less heat with DR; positive recovery values mean more heat.")
+    if prop:
+        alpha_values = ", ".join(f'{m["scenario"]["room_feedback_alpha"]:g}' for _, m in prop)
+        event_values = ", ".join(f'{-measure(sid,"event"):.3f}' for sid, _ in prop)
+        recovery_values = ", ".join(f'{measure(sid,"recovery"):.3f}' for sid, _ in prop)
+        full_values = ", ".join(f'{-measure(sid,"evaluation"):.3f}' for sid, _ in prop)
+        key_message = (f'At alpha = {alpha_values}, mean event heat reductions are {event_values} kWh_th per household, '
+                       f'respectively. Post-event extra heat is {recovery_values} kWh_th; the full {eval_hours}-hour '
+                       f'heat differences are {full_values} kWh_th. These comparisons include all cohort cases.')
 
     # --- main comparison table -------------------------------------------
     headings = ["Controller", "No-DR heat (kWh_th/hh)", "DR heat (kWh_th/hh)",
                 "Event reduction (kWh_th)", "Post-event extra heat (kWh_th)",
-                f"{eval_hours} h heat difference (kWh_th)", f"{eval_hours} h HVAC electricity (kWh)",
+                f"{eval_hours} h heat difference (kWh_th)", f"{eval_hours} h electricity reduction (kWh)",
                 "Occupied discomfort change (K·h)"]
     table = []
     for sid, m in prop + [(sid, s["modes"][sid]) for sid in ideal]:
@@ -77,7 +106,7 @@ def report(matrix_path):
     # --- participation table ----------------------------------------------
     pheaders = ["Controller", "Accepted / offered", "Zero-magnitude accepts",
                 "DR applied", "DR rejected", "Withdrawals",
-                "Restores executed", "End gap > 0.1 K"]
+                "Restores executed", "|End temperature gap| > 0.1 K"]
     participation = []
     adverse = []
     for sid, m in s["modes"].items():
@@ -88,7 +117,7 @@ def report(matrix_path):
             str(p["dr_apply_rejected"]), str(p["dr_withdrawn"]),
             str(p["restore_executed"]), str(r["censored_at_0_1C_pairs"])])
         adverse.append(
-            f'{label[sid]}: {a["higher_total_final_energy_pairs"]} pairs ended with higher total final energy, '
+            f'{label[sid]}: {a["higher_total_final_energy_pairs"]} pairs used more final HVAC energy over the evaluation, '
             f'{a["higher_occupied_discomfort_pairs"]} pairs with higher occupied discomfort; '
             f'mean end-of-window stored-heat gap {r["residual_storage_kWh"]["mean"]:+.3f} kWh_th per household.')
 
@@ -98,10 +127,37 @@ def report(matrix_path):
     for r in rows:
         if r["window"] == "evaluation":
             grouped[r["household_id"]].append(float(r["no_dr_occupied_degree_hours"]))
-    worst = sorted(((sum(v) / len(v), h) for h, v in grouped.items()), reverse=True)[:3]
+    worst = sorted(((sum(v) / len(v), h) for h, v in grouped.items()
+                    if sum(v) / len(v) > 1e-8), reverse=True)[:3]
     worst_text = "; ".join(
         f"household {h} ({v:.1f} K·h, mean across controllers and repeats)"
         for v, h in worst)
+    comfort_finding = (f"The highest no-DR occupied discomfort levels occur in {worst_text}. "
+                       "Read the DR-induced changes alongside these baseline levels."
+                       if worst else "No-DR occupied discomfort is zero across this completed cohort and all controller scenarios. The paired changes show any exposure introduced by DR.")
+
+    context_headers = ["Controller", "Mean room temperature: no DR / DR (°C)",
+                       "Occupied discomfort: no DR / DR (K·h)",
+                       "End room-temperature gap: DR − no DR (K)",
+                       "End stored-heat gap: DR − no DR (kWh_th)"]
+    context_rows, comfort_components, action_rows, electricity_rows = [], [], [], []
+    for sid, m in s["modes"].items():
+        context_rows.append([label[sid],
+            f'{measure(sid,"evaluation","mean_temperature_C","no_dr"):.2f} / {measure(sid,"evaluation","mean_temperature_C","dr"):.2f}',
+            f'{measure(sid,"evaluation","occupied_degree_hours","no_dr"):.3f} / {measure(sid,"evaluation","occupied_degree_hours","dr"):.3f}',
+            f'{m["recovery"]["end_delta_temperature_C"]["mean"]:+.3f}',
+            f'{m["recovery"]["residual_storage_kWh"]["mean"]:+.3f}'])
+        comfort_components.append([label[sid], *[
+            f'{measure(sid,"evaluation",metric,arm):.3f}'
+            for metric in ("occupied_cold_degree_hours", "occupied_hot_degree_hours")
+            for arm in ("no_dr", "dr")]])
+        action_rows.append([label[sid], *[
+            f'{measure(sid,"evaluation",metric,arm):.2f}'
+            for metric in ("ordinary_requests", "ordinary_applied")
+            for arm in ("no_dr", "dr")]])
+        electricity_rows.append([label[sid], *[
+            f'{measure(sid,"evaluation","hvac_electricity_kWh",arm):.3f}'
+            for arm in ("no_dr", "dr")]])
 
     # --- representative example --------------------------------------------
     example = s.get("representative", {})
@@ -120,7 +176,8 @@ def report(matrix_path):
         if ev_rows and eval_row:
             er = ev_rows[0]
             example_story = (
-                f'<p>In this pair the household accepted the event: heat fell by '
+                f'<p>In this pair, {int(float(eval_row["dr_accepted"]))} event acceptance and '
+                f'{int(float(eval_row["dr_apply_executed"]))} executed DR application are recorded. The event heat reduction is '
                 f'{-float(er["delta_thermal_kWh"]):.3f} kWh_th during the {event_h:g} hours, while the '
                 f'full-window heat difference is {-float(eval_row["delta_thermal_kWh"]):.3f} kWh_th and occupied '
                 f'discomfort changed by {float(eval_row["delta_occupied_degree_hours"]):+.3f} K·h. '
@@ -131,6 +188,14 @@ def report(matrix_path):
     mech_params = (
         f'B = {mechanism["band_K"]:g} K, closing offset = {mechanism["offset_K"]:g} K, '
         f'T_ref = {mechanism["t_ref_C"]:g}°C' if mechanism else "B = 2.5 K, offset = 1.25 K, T_ref = 20°C")
+    band, offset, tref = (mechanism.get("band_K", 2.5), mechanism.get("offset_K", 1.25), mechanism.get("t_ref_C", 20))
+    fixed_setting = mechanism.get("setting_fixed_C", 20)
+    fixed_room = mechanism.get("room_fixed_C", 21)
+    u0 = max(0, min(1, (fixed_setting + offset - tref) / band))
+    open1, closed1 = fixed_setting + offset - band, fixed_setting + offset
+    open025 = tref + (fixed_setting + offset - band - tref) / .25
+    closed025 = tref + (fixed_setting + offset - tref) / .25
+    middle_settings = [tref + alpha * (fixed_room - tref) + band / 2 - offset for alpha in (0, .25, 1)]
 
     def table_html(headers, data):
         return ('<div class="table"><table><thead><tr>' +
@@ -140,20 +205,19 @@ def report(matrix_path):
                         for row in data) + '</tbody></table></div>')
 
     findings = [key_message,
-        f"alpha = 1 and ideal room tracking are reported as separate columns; alpha = 0 keeps the "
-        f"manual setpoint effective — residents and DR can still move the local target.",
-        f"Absolute comfort exposure concentrates in a few households: {worst_text}. Paired changes "
-        f"should be read together with these baseline levels."]
+        "At alpha = 0 residents and DR can still change the local setting. Alpha = 1 uses full proportional room feedback; ideal room tracking is a separate reference.",
+        comfort_finding]
 
     mechanism_copy = f'''
 <h3>How does room feedback change the valve response?</h3>
 <p>The local setting, <em>s</em>, changes the radiator's conducting ratio, <em>u</em>. This ratio runs from 0 (closed) to 1 (fully open). The parameter alpha sets how strongly room temperature feeds back into that response. At alpha = 0, the ratio follows the manual setting. At alpha = 0.25, room temperature adds partial feedback. At alpha = 1, the valve uses the full proportional response to room temperature.</p>
 <p>For this study, the proportional band B is {mechanism.get("band_K", 2.5):g} K, the closing offset is {mechanism.get("offset_K", 1.25):g} K, and the reference temperature T_ref is {mechanism.get("t_ref_C", 20):g}°C. The effective temperature and conducting ratio are:</p>
+<details><summary>ⓘ What do alpha, B, the closing offset and T_ref change?</summary><p>Alpha controls the strength of room-temperature feedback. B is the effective-temperature interval between a fully open and fully closed valve. The closing offset places the fully closed point at T_eff = s + offset. T_ref anchors the room-temperature feedback term. The local setting s can change through resident actions and DR; the comfort thresholds evaluate occupied temperature exposure.</p></details>
 <pre>T_eff = T_ref + alpha × (T_room − T_ref)
 u = clip((s + {mechanism.get("offset_K", 1.25):g} K − T_eff) / {mechanism.get("band_K", 2.5):g} K, 0, 1)</pre>
 <p>Here, clip limits the result to the range from 0 to 1. Temperature differences use kelvin; the setting, room temperature and reference temperature use degrees Celsius.</p>
-<p><strong>With the setting held at 20°C</strong>, alpha = 0 keeps u at 0.5 as room temperature changes. Increasing alpha makes the valve close more strongly as the room warms and open more strongly as it cools. At alpha = 1, the valve moves from fully open at 18.75°C to fully closed at 21.25°C. Alpha = 0.25 spreads the same change over a wider room-temperature range, from 15°C to 25°C.</p>
-<p><strong>With room temperature held at 21°C</strong>, raising the setting opens the valve for every alpha. The curves have the same slope through their proportional region. Alpha changes their horizontal position: the setting for u = 0.5 is 20°C at alpha = 0, 20.25°C at alpha = 0.25, and 21°C at alpha = 1. This view shows that manual adjustment remains effective at all three feedback strengths.</p>
+<p><strong>With the setting held at {fixed_setting:g}°C</strong>, alpha = 0 keeps u at {u0:g} as room temperature changes. Increasing alpha makes the valve close more strongly as the room warms and open more strongly as it cools. At alpha = 1, the valve moves from fully open at {open1:g}°C to fully closed at {closed1:g}°C. Alpha = 0.25 spreads the same change over a wider room-temperature range, from {open025:g}°C to {closed025:g}°C.</p>
+<p><strong>With room temperature held at {fixed_room:g}°C</strong>, raising the setting opens the valve for every alpha. The curves have the same slope through their proportional region. Alpha changes their horizontal position: the setting for u = 0.5 is {middle_settings[0]:g}°C at alpha = 0, {middle_settings[1]:g}°C at alpha = 0.25, and {middle_settings[2]:g}°C at alpha = 1. This view shows that manual adjustment remains effective at all three feedback strengths.</p>
 <p>T_ref anchors the response equation. The comfort band defines the temperatures used to evaluate occupied exposure, and remains fixed during a DR event. The resident's current setting is a third quantity: residents and DR control can change it over time. Weather-compensated control (WCC) sets the supply-water temperature in response to outdoor conditions. The local valve then sets u; delivered radiator heat also depends on supply temperature, room temperature and the radiator model.</p>
 <p>Alpha = 1 is the strongest room feedback in this family. Its proportional band permits a steady temperature offset while the radiator supplies heat. Ideal room tracking provides a separate comparison in which the controller targets the requested room temperature subject to the model's capacity limits. Interpret the results using each controller's achieved baseline temperature and comfort exposure.</p>'''
 
@@ -167,12 +231,12 @@ u = clip((s + {mechanism.get("offset_K", 1.25):g} K − T_eff) / {mechanism.get(
 </ul>
 <p class="note">Means include all cohort cases — accepted, declined, withdrawn and unexecuted events alike — unless a figure states otherwise.</p>'''
 
-    commands = f'''# Local WSL Bash — full reproduction without touching existing outputs
-cd /home/zhang/llm_abm/outputs/parameterized_alpha_2026-10-15/implementation
+    commands = f'''# Local WSL Bash — run the full pilot recipe in a new output root
+cd {source_root}
 bash scripts/run_alpha_study.sh /home/zhang/llm_abm/outputs/parameterized_alpha_pilot21_reproduction
 
 # Re-render figures and this report only (no physics re-run)
-PYTHONPATH=src /home/zhang/llm_abm/.venv/bin/python -m urban_energy.study.analysis \\
+PYTHONPATH=src:/home/zhang/llm_abm/outputs/parameterized_study_2026-10-13/plot_deps /home/zhang/llm_abm/.venv/bin/python -m urban_energy.study.analysis \\
   --matrix {matrix_path}
 PYTHONPATH=src /home/zhang/llm_abm/.venv/bin/python scripts/write_alpha_report.py \\
   --matrix {matrix_path}
@@ -181,40 +245,48 @@ PYTHONPATH=src /home/zhang/llm_abm/.venv/bin/python scripts/write_alpha_report.p
     body = f'''<header><p class="eyebrow">Parameterized residents · winter heating · offline mechanism study</p>
 <h1>Room feedback and demand response: how much heat is reduced, and how much returns?</h1>
 <p class="lead">{html.escape(key_message)}</p>
-<p>Paired DR and no-DR runs on the same frozen cohort ({n} households × {reps} repeats), comparing WCC proportional valves at alpha = 0, 0.25 and 1 with ideal room tracking as a separate capacity-limited reference.</p>
+<p>Compare weather-compensated control (WCC) with proportional valves at <a href="#mechanism" title="Alpha controls how strongly room temperature changes the valve opening; see the response curves and equation.">alpha = 0, 0.25 and 1 ⓘ</a>, alongside ideal room tracking. Paired runs use the same frozen household inputs.</p>
 <a class="button" href="#results">Explore the results</a></header>
 <main><section id="results"><h2>Demand response: reduction, recovery and comfort</h2>
-<p>Means cover all {n} households × {reps} repeats, including declined and unexecuted events. Results are conditional on the declared initial temperature and the frozen {warmup_days}-day warmup history; each household is evaluated for {eval_hours} hours. Heat uses kWh_th, electricity kWh, and comfort change the sum of occupied cold and hot degree-hours (K·h). "Reduction" is no DR minus DR and includes end-of-window stored-heat and target differences; "post-event extra heat" is DR minus no DR.</p>
+<p>Means cover all {n} households × {reps} repeats, including declined and unexecuted events. Heat uses kWh_th, electricity kWh, and comfort change the sum of occupied cold and hot degree-hours (K·h). Event reduction and full-window heat difference use no DR minus DR: positive values mean less heat with DR. Post-event extra heat uses DR minus no DR: positive values mean more recovery heat. The {eval_hours}-hour heat difference includes any remaining stored-heat difference at the observation end.</p>
 {table_html(headings, table)}
-<ul>{''.join('<li>' + html.escape(t) + '</li>' for t in findings[1:])}</ul></section>
+<p>{html.escape(findings[1])}</p></section>
 <section><h2>How much heat is reduced, and how much returns?</h2>
 <p>The top two rows keep the absolute mean power of both arms; the x-axis is hours from DR start and the shaded band is the {event_h:g}-hour event. Each row shares one y-axis across controllers. The bottom row shows household × repeat pairs of event reduction, post-event extra heat and the {eval_hours}-hour difference; boxes show medians and quartiles, dots are pairs.</p>
-<figure><img src="02_reduction_and_recovery.png" alt="Absolute power trajectories and paired reduction/recovery distributions across controllers"><figcaption>Final-electricity means include the zero electricity channel of non-electric households; other carriers are accounted separately in the data table. <a href="02_reduction_and_recovery.pdf">Vector PDF</a></figcaption></figure>
+<figure><img src="02_reduction_and_recovery.png" alt="Absolute power trajectories and paired reduction/recovery distributions across controllers"><figcaption>Final-electricity means include the zero electricity channel of non-electric households; carrier-specific final energy is available in the summary JSON and paired CSV. <a href="02_reduction_and_recovery.pdf">Vector PDF</a></figcaption></figure>
+<details><summary>Absolute HVAC electricity over {eval_hours} hours</summary>{table_html(["Controller", "No DR (kWh/hh)", "DR (kWh/hh)"], electricity_rows)}</details>
 {table_html(pheaders, participation)}
-<p class="note">Acceptance is counted against actually offered person-events; each person's decision is deduplicated per event. Zero-magnitude acceptances are separate. Withdrawal fractions use acceptances as denominator. An end gap above 0.1 K marks unrecovered state at the observation end — read it together with stored heat and target state.</p>
-<ul>{''.join('<li>' + html.escape(t) + '</li>' for t in adverse)}</ul></section>
+<p class="note">Acceptance is counted against actually offered person-events; each person's decision is deduplicated per event. DR application and restoration columns count executed or rejected device requests. The last column counts household × repeat pairs whose absolute end room-temperature difference exceeds 0.1 K. Read it together with the end-state gaps below.</p>
+</section>
 <section><h2>Which households face comfort costs?</h2>
 <p>Columns are the controllers. The first row gives absolute {eval_hours}-hour delivered heat per household, the second absolute occupied discomfort; the third links the paired energy change to the paired comfort change. Pale dots are stochastic repeats; larger dots are household means. These are descriptive selected-cohort distributions, not population confidence intervals.</p>
-<figure><img src="03_household_energy_comfort.png" alt="Absolute household heat, comfort and paired differences"><figcaption>Absolute levels reveal pre-existing underheating that differences alone would hide. <a href="03_household_energy_comfort.pdf">Vector PDF</a></figcaption></figure></section>
+<p>{html.escape(comfort_finding)} {html.escape(comfort_text)} The comfort band remains fixed during DR and is separate from the current local setting and the device reference temperature T_ref.</p>
+<figure><img src="03_household_energy_comfort.png" alt="Absolute household heat, comfort and paired differences"><figcaption>Blue dots = no DR; red crosses = DR in the absolute-level rows. In the bottom row, left means lower final HVAC energy and up means more discomfort with DR; carrier colors identify the energy source. <a href="03_household_energy_comfort.pdf">Vector PDF</a></figcaption></figure>
+{table_html(context_headers, context_rows)}
+<p class="note">Room-temperature means include all evaluation hours. End-state gaps use DR minus no DR; a negative gap means a cooler room or less stored heat with DR.</p>
+<ul>{''.join('<li>' + html.escape(t) + '</li>' for t in adverse)}</ul>
+<details><summary>Separate occupied cold and hot exposure</summary>{table_html(["Controller", "Cold: no DR (K·h)", "Cold: DR (K·h)", "Hot: no DR (K·h)", "Hot: DR (K·h)"], comfort_components)}</details></section>
 <section><h2>When do residents adjust the setting?</h2>
-<p>{html.escape(f'The synchronized example uses {example_label}, household {example.get("household_id", "—")}, repeat {example_row.get("replicate_id", "—")}. ')}The declared selection rule prefers the alpha = 1 proportional-WCC scenario with an executed DR application and a resident comfort adjustment, then orders stably by repeat and household; it is a mechanism illustration, not a population-typical case.</p>
+<p>{html.escape(f'The synchronized example uses {example_label}, household {example.get("household_id", "—")}, repeat {example_row.get("replicate_id", "—")}. ')}The selection rule prefers the alpha = 1 proportional-WCC scenario with an executed DR application and a resident comfort adjustment, then orders stably by repeat and household. This case illustrates how DR and resident actions interact.</p>
 <figure><img src="01_household_event.png" alt="Synchronized temperature, setting, heat and action timeline for the selected pair"><figcaption>Blue = no DR, red = DR. The pale band is the fixed comfort band; the shaded interval is the event. Filled actions succeeded; hollow actions were rejected. <a href="01_household_event.pdf">Vector PDF</a></figcaption></figure>
-{example_story}</section>
+{example_story}
+<details><summary>Cohort resident setting changes</summary><p>Means per household over {eval_hours} hours. Resident requests include ordinary comfort feedback and DR comfort relief. Executed changes are the successful subset; automatic restoration and participation decisions are counted separately above.</p>{table_html(["Controller", "Requests: no DR", "Requests: DR", "Executed: no DR", "Executed: DR"], action_rows)}</details></section>
 <section id="mechanism"><h2>Room feedback and the valve mechanism</h2>
 {mechanism_copy}
-<figure><img src="04_room_feedback.png" alt="Conducting ratio versus room temperature and versus setting for the three alpha values"><figcaption>Left: the setting stays at 20°C — alpha = 0 keeps the conducting ratio at 0.5 while stronger feedback sharpens the response to warming and cooling. Right: the room stays at 21°C — raising the setting opens the valve at every alpha. Sampled values: <a href="04_room_feedback_values.csv">CSV table</a>. <a href="04_room_feedback.pdf">Vector PDF</a></figcaption></figure>
+<figure><img src="04_room_feedback.png" alt="Conducting ratio versus room temperature and versus setting for the three alpha values"><figcaption>Left: the setting stays at {fixed_setting:g}°C — alpha = 0 keeps the conducting ratio at {u0:g} while stronger feedback sharpens the response to warming and cooling. Right: the room stays at {fixed_room:g}°C — raising the setting opens the valve at every alpha. Sampled values: <a href="04_room_feedback_values.csv">CSV table</a>. <a href="04_room_feedback.pdf">Vector PDF</a></figcaption></figure>
 <details><summary>Definitions beside the results</summary>{definitions}</details></section>
 <section><h2>Study conditions and definitions</h2>
+<details><summary>Inputs, comfort prior and simulation timing</summary>
 <p>The input is one supplied simulated day of parameterized stochastic occupancy and appliance load, replayed day by day, with Lausanne TMY weather. Each household has one representative decision-maker; household load and gains are counted once. Temperature preference and comfort limits are declared priors, separate from surveyed comfort labels.</p>
-<p>Results fork from the same {warmup_days}-day warmup checkpoint per pair: physics substeps are 60 s and evaluation decision checks follow the matrix (300 s in the pilot recipe; 900 s warmup checks where a rebanched matrix records them). Ordinary comfort feedback stays on in both arms. The DR event starts {ev_start_h:g} h into the evaluation window, lasts {event_h:g} h, and {rec_h:g} recovery hours are observed. Warmup energy and comfort accumulation are excluded from all metrics. Study terminal parameters: {html.escape(mech_params)}.</p>
+<p>Results fork from the same {warmup_days}-day warmup checkpoint per pair, with {physics_s:g} s physics substeps, {warmup_decision_s:g} s warmup decision checks and {decision_s:g} s evaluation decision checks. Ordinary comfort feedback stays on in both arms. The DR event starts {ev_start_h:g} h into the evaluation window, lasts {event_h:g} h, and {rec_h:g} recovery hours are observed. Warmup energy and comfort accumulation are excluded from all metrics. Study terminal parameters: {html.escape(mech_params)}.</p></details>
 <details><summary>Cohort selection, verification and shared-layer provenance</summary>
-<p>The cohort is the frozen {n}-household selection (the pilot matrix uses the 21-household sample described in planning as the 20-building test) from the parameterized study, reusing its profiles, random-stream semantics and input hashes. Duplicate EGIDs stay independent building prototypes with no shared heat source. The shared runner, DRSessionManager, arbitration and thermal backend are the accepted shared implementation; protocol participation and device execution are recorded separately.</p>
+<p>The cohort is the frozen {n}-household selection from the parameterized study, reusing its profiles, random-stream semantics and input hashes. Households are the reporting unit. Duplicate EGIDs stay independent building prototypes with no shared heat source. Protocol participation and device execution are recorded separately by the shared runner, DR session manager, arbitration and thermal backend.</p>
 <p>Historical results under <code>parameterized_study_2026-10-13</code> used different terminal parameters (B = 2 K, offset = 1 K); their numbers are compatibility references only and are not pooled with this matrix. The archived report stays available in that output directory.</p></details></section>
 <section><h2>Downloads and reproduction</h2>
 <p><a href="../paired_metrics.csv">Complete paired metrics CSV</a> · <a href="summary.json">Carrier and distribution summary JSON</a> · <a href="../matrix.json">Frozen experiment matrix</a></p>
-<p>Archived earlier study: <code>/home/zhang/llm_abm/outputs/parameterized_study_2026-10-13/current300/analysis/report.html</code> (retained unchanged; separate terminal parameters).</p>
+<p><a href="{html.escape(archive_link)}">Archived earlier study</a> — separate terminal parameters.</p>
 <details><summary>Local WSL Bash reproduction commands and source location</summary><pre>{html.escape(commands)}</pre>
-<p>Study source: <code>{html.escape(str(matrix_path.parent.parent / 'implementation'))}</code>. Fixed baseline main d3377d3 / vendor 2cf86db; each batch keeps its own source snapshot, configs, profiles, seeds, input digests and final checkpoints.</p></details>
+<p>Report writer source: <code>{html.escape(str(source_root))}</code>. Matrix base commit: <code>{html.escape(matrix.get("base_commit", "recorded in frozen matrix"))}</code>. The frozen matrix records source and input hashes; each batch retains configs, profiles, seeds and final checkpoints.</p></details>
 <p class="note">Authoritative report: {html.escape(str(out / 'report.html'))}. Windows preview copies are for reading only; computation and records stay in WSL.</p></section></main>'''
 
     body = re.sub(r'<img src="([^"]+)"([^>]*)>',
