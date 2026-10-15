@@ -21,7 +21,7 @@ def _g(v, fmt="{:.3f}"):
     return fmt.format(v) if v is not None else "—"
 
 
-def report(matrix_path, archive_href=None, path_map=None):
+def report(matrix_path, archive_href=None, path_map=None, baseline_matrix=None):
     matrix_path = Path(matrix_path).resolve()
     root = matrix_path.parent
     out = root / "analysis"
@@ -330,6 +330,10 @@ PYTHONPATH=src /home/zhang/llm_abm/.venv/bin/python scripts/write_alpha_report.p
     body = re.sub(r'<img src="([^"]+)"([^>]*)>',
                   lambda m: f'<a href="{m[1]}" target="_blank" title="Open full resolution"><img src="{m[1]}"{m[2]}></a>', body)
     css = '''body{margin:0;background:#f5f4f0;color:#21312e;font:17px/1.75 system-ui,"Segoe UI","Microsoft YaHei",sans-serif}header,main{max-width:1140px;margin:auto;padding:48px 32px}header{padding-top:64px;padding-bottom:28px}h1{font-size:40px;line-height:1.3;max-width:860px;margin:10px 0 22px}h2{font-size:25px;line-height:1.4;margin:0 0 18px}h3{font-size:19px;margin:24px 0 10px}.eyebrow{font-size:14px;color:#50685d;letter-spacing:.06em}.lead{font-size:22px;max-width:1000px}.button{display:inline-block;background:#254f41;color:white;padding:10px 20px;border-radius:7px;text-decoration:none;margin:14px 0}section{background:white;padding:32px;margin:0 0 24px;border-radius:12px;border:1px solid #e0e5df}a{color:#235a73}img{display:block;width:100%;height:auto}figure{margin:22px -12px 8px}figcaption,.note{font-size:14px;color:#53645f}.note{overflow-wrap:anywhere}table{border-collapse:collapse;table-layout:fixed;width:100%;min-width:760px;font-size:14px;line-height:1.55}th,td{padding:11px 8px;text-align:right;border-bottom:1px solid #dfe5e0}td{white-space:nowrap}th{background:#eef3ef;white-space:normal;overflow-wrap:break-word;vertical-align:bottom}th:first-child,td:first-child{text-align:left;width:18%;white-space:normal;overflow-wrap:anywhere}.table{overflow-x:auto;margin:24px 0}li{margin:12px 0}details{border-top:1px solid #dfe5e0;padding:18px 0}summary{cursor:pointer;font-weight:650}pre{overflow:auto;background:#f3f5f3;padding:20px;font-size:13px;line-height:1.55}code{overflow-wrap:anywhere}@media(max-width:720px){header,main{padding:22px 16px}section{padding:22px 18px}h1{font-size:30px}.lead{font-size:19px}figure{margin:18px -8px}body{font-size:16px}}'''
+    if baseline_matrix:
+        from alpha_building_comparison import comparison_section
+        comparison = comparison_section(matrix_path, baseline_matrix, out)
+        body = body.replace('<section><h2>How much heat', comparison + '<section><h2>How much heat', 1)
     document = (f'<!doctype html><html lang="en"><meta charset="utf-8">'
                 f'<meta name="viewport" content="width=device-width,initial-scale=1">'
                 f'<title>{title}</title><style>{css}</style>{body}</html>')
@@ -354,5 +358,6 @@ if __name__ == "__main__":
     p.add_argument("--archive-href", help="Archive destination for a hosted preview; defaults to a relative link to the authoritative WSL archive")
     p.add_argument("--path-map", nargs=2, metavar=("CONTAINER_PREFIX", "LOCAL_PREFIX"),
                    help="Resolve config reads under a container prefix from a downloaded local tree; frozen files remain unchanged")
+    p.add_argument("--baseline-matrix", type=Path, help="Archived baseline; compare only exact current household/repeat/scenario keys")
     args = p.parse_args()
-    print(report(args.matrix, archive_href=args.archive_href, path_map=args.path_map))
+    print(report(args.matrix, archive_href=args.archive_href, path_map=args.path_map, baseline_matrix=args.baseline_matrix))
