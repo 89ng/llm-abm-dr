@@ -10,6 +10,7 @@ import html
 import json
 import os
 import re
+import shlex
 from collections import defaultdict
 from pathlib import Path
 
@@ -228,7 +229,31 @@ u = clip((s + {mechanism.get("offset_K", 1.25):g} K − T_eff) / {mechanism.get(
 </ul>
 <p class="note">Means include all cohort cases — accepted, declined, withdrawn and unexecuted events alike — unless a figure states otherwise.</p>'''
 
-    commands = f'''# Local WSL Bash — run the full pilot recipe in a new output root
+    portable = bool(matrix.get("portable"))
+    command_environment = "Container Bash" if portable else "Local WSL Bash"
+    if portable:
+        # The wrapper creates current300 with its frozen source snapshot.
+        writer_path = Path(__file__).resolve()
+        cpu_python = "/scratch/ETHOS-students/yufzhang/llm_abm/parameterized_alpha_2026-10-15/envs/cpu-np1264-jax0430-v1/bin/python"
+        archive_arg = (" --archive-href " + shlex.quote(archive_href)
+                       if archive_href is not None else "")
+        commands = f'''# Container Bash — re-render this completed portable study
+cd {shlex.quote(str(root))}
+STUDY_PYTHON={shlex.quote(cpu_python)}
+export JAX_PLATFORMS=cpu CUDA_VISIBLE_DEVICES='' PYTHONNOUSERSITE=1
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 MPLBACKEND=Agg
+export MPLCONFIGDIR="$(mktemp -d)"
+PYTHONPATH=source_snapshot/src "$STUDY_PYTHON" -s -m urban_energy.study.analysis --matrix matrix.json
+PYTHONPATH=source_snapshot/src "$STUDY_PYTHON" -s {shlex.quote(str(writer_path))} --matrix matrix.json{archive_arg}
+'''
+        wrapper = root.parents[1] / "scripts/run_workload.sh"
+        if root.name == "current300" and root.parent.name in ("smoke", "pilot"):
+            commands += ("\n# Container Bash — resume the complete frozen workload with its acceptance checks\n"
+                         f"bash {shlex.quote(str(wrapper))} {root.parent.name}\n")
+        report_location_note = ("Report and analysis artifacts: "
+                                + html.escape(str(out)) + ".")
+    else:
+        commands = f'''# Local WSL Bash — run the full pilot recipe in a new output root
 cd {source_root}
 bash scripts/run_alpha_study.sh /home/zhang/llm_abm/outputs/parameterized_alpha_pilot21_reproduction
 
@@ -238,6 +263,9 @@ PYTHONPATH=src:/home/zhang/llm_abm/outputs/parameterized_study_2026-10-13/plot_d
 PYTHONPATH=src /home/zhang/llm_abm/.venv/bin/python scripts/write_alpha_report.py \\
   --matrix {matrix_path}
 '''
+
+        report_location_note = ("Authoritative report: " + html.escape(str(out / 'report.html'))
+                                + ". Windows preview copies are for reading only; computation and records stay in WSL.")
 
     body = f'''<header><p class="eyebrow">Parameterized residents · winter heating · offline mechanism study</p>
 <h1>{title}</h1>
@@ -282,9 +310,9 @@ PYTHONPATH=src /home/zhang/llm_abm/.venv/bin/python scripts/write_alpha_report.p
 <section><h2>Downloads and reproduction</h2>
 <p><a href="../paired_metrics.csv">Complete paired metrics CSV</a> · <a href="summary.json">Carrier and distribution summary JSON</a> · <a href="../matrix.json">Frozen experiment matrix</a></p>
 <p><a href="{html.escape(archive_link)}">Archived earlier study</a> — separate terminal parameters.</p>
-<details><summary>Local WSL Bash reproduction commands and source location</summary><pre>{html.escape(commands)}</pre>
+<details><summary>{command_environment} reproduction commands and source location</summary><pre>{html.escape(commands)}</pre>
 <p>Report writer source: <code>{html.escape(str(source_root))}</code>. Matrix base commit: <code>{html.escape(matrix.get("base_commit", "recorded in frozen matrix"))}</code>. The frozen matrix records source and input hashes; each batch retains configs, profiles, seeds and final checkpoints.</p></details>
-<p class="note">Authoritative report: {html.escape(str(out / 'report.html'))}. Windows preview copies are for reading only; computation and records stay in WSL.</p></section></main>'''
+<p class="note">{report_location_note}</p></section></main>'''
 
     body = re.sub(r'<img src="([^"]+)"([^>]*)>',
                   lambda m: f'<a href="{m[1]}" target="_blank" title="Open full resolution"><img src="{m[1]}"{m[2]}></a>', body)
@@ -302,7 +330,7 @@ PYTHONPATH=src /home/zhang/llm_abm/.venv/bin/python scripts/write_alpha_report.p
     md += ["", "Units: heat kWh_th/hh; electricity kWh/hh; comfort change K·h/hh. "
            "Repeats are conditional on the same tiled activity replay.", "", *adverse, "",
            f"Full report and figures: {out / 'report.html'}", "",
-           "Local WSL Bash:", "```bash", commands, "```"]
+           f"{command_environment}:", "```bash", commands, "```"]
     (out / "REPORT.md").write_text("\n".join(md), encoding="utf-8")
     return out / "report.html"
 
