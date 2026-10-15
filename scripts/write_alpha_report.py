@@ -21,7 +21,7 @@ def _g(v, fmt="{:.3f}"):
     return fmt.format(v) if v is not None else "—"
 
 
-def report(matrix_path, archive_href=None, path_map=None, baseline_matrix=None):
+def report(matrix_path, archive_href=None, path_map=None, baseline_matrix=None, comfort_case_json=None):
     matrix_path = Path(matrix_path).resolve()
     root = matrix_path.parent
     out = root / "analysis"
@@ -128,6 +128,14 @@ def report(matrix_path, archive_href=None, path_map=None, baseline_matrix=None):
 
     # --- absolute comfort concentration ------------------------------------
     rows = list(csv.DictReader((root / "paired_metrics.csv").open()))
+    if baseline_matrix:
+        from alpha_building_comparison import matched_rows
+        matched_evaluation=[(old,new) for key,old,new in matched_rows(matrix_path,baseline_matrix) if key[3]=='evaluation']
+        before=sum(float(old['no_dr_occupied_degree_hours'])>1e-9 for old,new in matched_evaluation)
+        after=sum(float(new['no_dr_occupied_degree_hours'])>1e-9 for old,new in matched_evaluation)
+        costs=sum(float(new['delta_occupied_degree_hours'])>1e-9 for old,new in matched_evaluation)
+        key_message=(f'After the building correction, baseline occupied exposure outside 19–22°C occurs in {after} of {len(matched_evaluation)} household × repeat × controller cases, compared with {before} before correction. '
+                     f'DR increases occupied exposure in {costs} current cases. '+key_message)
     grouped = defaultdict(list)
     for r in rows:
         if r["window"] == "evaluation":
@@ -334,6 +342,11 @@ PYTHONPATH=src /home/zhang/llm_abm/.venv/bin/python scripts/write_alpha_report.p
         from alpha_building_comparison import comparison_section
         comparison = comparison_section(matrix_path, baseline_matrix, out)
         body = body.replace('<section><h2>How much heat', comparison + '<section><h2>How much heat', 1)
+        body = body.replace('Archived earlier study</a> — separate terminal parameters.', 'Before building correction</a> — the same alpha controls with the archived building inputs.')
+    if comfort_case_json:
+        from alpha_comfort_case import case_section
+        case = case_section(matrix_path, comfort_case_json, out, path_map)
+        body = body.replace('<details><summary>Separate occupied cold and hot exposure</summary>', case + '<details><summary>Separate occupied cold and hot exposure</summary>',1)
     document = (f'<!doctype html><html lang="en"><meta charset="utf-8">'
                 f'<meta name="viewport" content="width=device-width,initial-scale=1">'
                 f'<title>{title}</title><style>{css}</style>{body}</html>')
@@ -359,5 +372,6 @@ if __name__ == "__main__":
     p.add_argument("--path-map", nargs=2, metavar=("CONTAINER_PREFIX", "LOCAL_PREFIX"),
                    help="Resolve config reads under a container prefix from a downloaded local tree; frozen files remain unchanged")
     p.add_argument("--baseline-matrix", type=Path, help="Archived baseline; compare only exact current household/repeat/scenario keys")
+    p.add_argument("--comfort-case-json", type=Path, help="Verified case evidence; must match the current paired metrics")
     args = p.parse_args()
-    print(report(args.matrix, archive_href=args.archive_href, path_map=args.path_map, baseline_matrix=args.baseline_matrix))
+    print(report(args.matrix, archive_href=args.archive_href, path_map=args.path_map, baseline_matrix=args.baseline_matrix, comfort_case_json=args.comfort_case_json))
