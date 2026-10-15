@@ -206,6 +206,13 @@ def report(matrix_path, archive_href=None, path_map=None, baseline_matrix=None, 
                               example.get("scenario_id", "controller"))
     ex_ev = float(example_row.get("delta_thermal_kWh", 0.0)) if example_row else None
     example_story = ""
+    selection_rule=example.get('selection_rule','')
+    has_resident_requests=float(example_row.get('dr_ordinary_requests',0))>0
+    example_selection=('The selection prioritizes alpha = 1 with an executed DR application, then uses stable repeat and household order. '
+                       + ('This case includes resident comfort requests and shows how they interact with DR and recovery.' if has_resident_requests else
+                          'This case has no resident comfort request; it shows the automatic response to the DR setting change and subsequent restoration.'))
+    if 'resident_adjustment' in selection_rule:
+        example_selection='The selection prioritizes alpha = 1 with an executed DR application and resident adjustment, then uses stable repeat and household order. This case shows how resident actions interact with DR and recovery.'
     if example_row:
         ev_rows = [r for r in rows if r["task_id"] == example["task_id"]
                    and r["household_id"] == example["household_id"]
@@ -356,8 +363,8 @@ PYTHONPATH=src /home/zhang/llm_abm/.venv/bin/python scripts/write_alpha_report.p
 <p class="note">Room-temperature means include all evaluation hours. End-state gaps use DR minus no DR; a negative gap means a cooler room or less stored heat with DR.</p>
 <ul>{''.join('<li>' + html.escape(t) + '</li>' for t in adverse)}</ul>
 <details><summary>Separate occupied cold and hot exposure</summary>{table_html(["Controller", "Cold: no DR (K·h)", "Cold: DR (K·h)", "Hot: no DR (K·h)", "Hot: DR (K·h)"], comfort_components)}</details></section>
-<section><h2>When do residents adjust the setting?</h2>
-<p>{html.escape(f'The synchronized example uses {example_label}, household {example.get("household_id", "—")}, repeat {example_row.get("replicate_id", "—")}. ')}The selection rule prefers the alpha = 1 proportional-WCC scenario with an executed DR application and a resident comfort adjustment, then orders stably by repeat and household. This case illustrates how DR and resident actions interact.</p>
+<section><h2>How do setting changes and room feedback shape recovery?</h2>
+<p>{html.escape(f'The synchronized example uses {example_label}, household {example.get("household_id", "—")}, repeat {example_row.get("replicate_id", "—")}. ')}{html.escape(example_selection)}</p>
 <figure><img src="01_household_event.png" alt="Synchronized temperature, setting, heat and action timeline for the selected pair"><figcaption>Blue = no DR, red = DR. The pale band is the fixed comfort band; the shaded interval is the event. Filled actions succeeded; hollow actions were rejected. <a href="01_household_event.pdf">Vector PDF</a></figcaption></figure>
 {example_story}
 <details><summary>Cohort resident setting changes</summary><p>Means per household over {eval_hours} hours. Resident requests include ordinary comfort feedback and DR comfort relief. Executed changes are the successful subset; automatic restoration and participation decisions are counted separately above.</p>{table_html(["Controller", "Requests: no DR", "Requests: DR", "Executed: no DR", "Executed: DR"], action_rows)}</details></section>
