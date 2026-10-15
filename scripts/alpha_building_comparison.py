@@ -129,16 +129,24 @@ def comparison_section(current, baseline, out):
         cells=[]
         for index in (0,1):
             values=[float((o,n)[index]['delta_occupied_degree_hours']) for k,o,n in evaluation if k[0]==sid]
-            cells.extend([f'{sum(v>1e-9 for v in values)}/{len(values)}',f'{max(0,max(values)):.3f}'])
+            maximum=max(0,max(values))
+            cells.extend([f'{sum(v>1e-9 for v in values)}/{len(values)}',f'{maximum:.2e}' if 0<maximum<.001 else f'{maximum:.3f}'])
         cost_rows.append('<tr><td>'+html.escape(short)+'</td>'+''.join('<td>'+c+'</td>' for c in cells)+'</tr>')
     costs='<div class="table"><table><thead><tr><th>Controller</th><th>Before: positive Δ count</th><th>Before: maximum Δ (K·h/hh)</th><th>After: positive Δ count</th><th>After: maximum Δ (K·h/hh)</th></tr></thead><tbody>'+''.join(cost_rows)+'</tbody></table></div>'
+    tiny_feedback=[]
+    for sid in scenarios:
+        if scenario_metadata[sid].get('room_feedback_alpha')==1:
+            maximum=max(float(n['delta_occupied_degree_hours']) for k,o,n in evaluation if k[0]==sid)
+            if 0<maximum<1e-6:
+                tiny_feedback.append(f'At α = 1, the maximum added exposure is {maximum:.2e} K·h, below 10⁻⁶ K·h; strict positive counts retain these very small numerical differences.')
+    tiny_note='<p>'+html.escape(' '.join(tiny_feedback))+'</p>' if tiny_feedback else ''
     correction_context=('<p>Residential eligibility and dwelling-area coverage changed 14 of the 21 selected building proxies; 7 retained their proxies. The supplied thermal capacitance and heat-loss units stay unchanged, while radiator capacity is recomputed consistently from the selected proxy and dwelling area.</p>' if len(ids)==21 else '')
     return f'''<section id="building-comparison"><h2>What changes when building inputs are corrected?</h2>
 <p>The comparison matches {len(ids)} households × {len(reps)} repeats per controller by household ID, repeat and scenario. Before uses the archived building inputs; After uses the corrected matches. Each plotted value is a paired DR effect within one version.</p>
 {correction_context}
 <p>Over the full 72-hour evaluation after correction, occupied exposure outside the fixed 19–22°C band occurs in {cold_baseline} of {len(evaluation)} cases without DR and {cold_new} with DR; {increased} cases show a DR-induced increase above 10⁻⁹ K·h. The largest absolute change in the 2-hour event mean room temperature between DR and no DR is {max_temp:.3f}°C. Temperature can move within the fixed band while occupied exposure stays zero.</p>
 <figure><img src="05_building_comparison.png" alt="Matched before and after distributions of DR heat, recovery, room temperature and occupied exposure"><figcaption>Blue = Before; orange = After. Faint points show every household × repeat observation with horizontal jitter; diamonds show means, small solid dots medians, thick lines the 25th–75th percentiles and thin lines the 10th–90th percentiles. Axis limits include every observation. Positive event reduction means less heat delivered during the event (kWh_th/hh); positive recovery means extra heat (kWh_th/hh); positive temperature means a warmer 2-hour event mean (°C); positive exposure means greater occupied discomfort over 72 hours (K·h/hh). <a href="05_building_comparison.pdf">Vector PDF</a>.</figcaption></figure>
-<p>DR-induced occupied discomfort: Δ is DR minus no DR over 72 hours. Positive counts use Δ &gt; 10⁻⁹ K·h; maximum increases retain rare costs even when most cases remain at zero.</p>{costs}
+<p>DR-induced occupied discomfort: Δ is DR minus no DR over 72 hours. Positive counts use Δ &gt; 10⁻⁹ K·h; maximum increases retain rare costs even when most cases remain at zero.</p>{costs}{tiny_note}
 <p>The table retains absolute temperature during the event and occupied exposure over 72 hours, so both the baseline correction and the DR change remain visible.</p>{table}
 <details><summary>Applied events, thermally responsive cases and absolute levels</summary><p>Applied selects cases with an executed DR setting change in the event window, then follows those same cases into recovery and evaluation. Event-heat-responsive selects cases with event heat reduction above 10⁻⁹ kWh_th and follows that fixed group across heat, temperature and comfort. Metric-nonzero is a separate per-metric diagnostic using an absolute threshold of 10⁻⁹ in that metric’s units. The distribution table reports counts, means, positive counts and 10th/50th/90th percentiles; empty groups retain empty statistics. Absolute levels retain both arms for heat, heating-system electricity, mean room temperature and occupied exposure in every window, including 72-hour mean temperature.</p><p><a href="building_comparison_distributions.csv">Matched distribution table (CSV)</a> · <a href="building_comparison_absolute_levels.csv">Before/after absolute levels (CSV)</a></p></details></section>'''
 

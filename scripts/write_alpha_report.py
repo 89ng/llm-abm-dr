@@ -8,6 +8,7 @@ import argparse
 import csv
 import html
 import json
+import math
 import os
 import re
 import shlex
@@ -135,8 +136,20 @@ def report(matrix_path, archive_href=None, path_map=None, baseline_matrix=None, 
         before=sum(float(old['no_dr_occupied_degree_hours'])>1e-9 for old,new in matched_evaluation)
         after=sum(float(new['no_dr_occupied_degree_hours'])>1e-9 for old,new in matched_evaluation)
         costs=sum(float(new['delta_occupied_degree_hours'])>1e-9 for old,new in matched_evaluation)
-        key_message=(f'After the building correction, baseline occupied exposure outside 19–22°C occurs in {after} of {len(matched_evaluation)} household × repeat × controller cases, compared with {before} before correction. '
-                     f'DR increases occupied exposure in {costs} current cases. '+key_message)
+        largest=max((new for old,new in matched_evaluation),key=lambda r:float(r['delta_occupied_degree_hours']))
+        sid=largest['scenario_id']; hid=largest['household_id']
+        alpha=matrix['scenarios'][sid].get('room_feedback_alpha')
+        concentrated=[new for old,new in matched_evaluation if new['scenario_id']==sid and new['household_id']==hid and float(new['delta_occupied_degree_hours'])>1e-9]
+        values=[float(r['delta_occupied_degree_hours']) for r in concentrated]
+        recovery_by_key={(r['scenario_id'],r['replicate_id'],r['household_id']):float(r['delta_occupied_degree_hours']) for r in rows if r['window']=='recovery'}
+        recovery_share=sum(recovery_by_key[(r['scenario_id'],r['replicate_id'],r['household_id'])] for r in concentrated)/sum(values) if sum(values)>0 else 0
+        higher=[float(new['delta_occupied_degree_hours']) for old,new in matched_evaluation if alpha is not None and (matrix['scenarios'][new['scenario_id']].get('room_feedback_alpha') or 0)>alpha]
+        higher_text=(f' Higher-feedback cases stay below {math.ceil(max(higher)*1000)/1000:.3f} K·h of added exposure.' if higher and max(higher)>0 else '')
+        before_cold=sum(float(old['no_dr_occupied_cold_degree_hours']) for old,new in matched_evaluation)
+        after_cold=sum(float(new['no_dr_occupied_cold_degree_hours']) for old,new in matched_evaluation)
+        baseline_finding=('Corrected building inputs remove baseline occupied cold exposure.' if before_cold>1e-9 and after_cold<=1e-9 else 'The building correction changes baseline occupied cold exposure.')
+        case_text=(f'The largest remaining DR comfort costs concentrate in household {hid} at α = {alpha:g}: {len(values)} repeats add {min(values):.2f}–{max(values):.2f} K·h' + (', mainly during recovery.' if recovery_share>.5 else '.') if alpha is not None and values else '')
+        key_message=baseline_finding+' '+case_text+higher_text+' '+key_message
     grouped = defaultdict(list)
     for r in rows:
         if r["window"] == "evaluation":
@@ -150,6 +163,9 @@ def report(matrix_path, archive_href=None, path_map=None, baseline_matrix=None, 
                        "Read the DR-induced changes alongside these baseline levels."
                        if worst else "No-DR occupied discomfort is zero across this completed cohort and all controller scenarios. The paired changes show any exposure introduced by DR.")
 
+    if baseline_matrix and after_cold<=1e-9:
+        warm_cases=[new for old,new in matched_evaluation if float(new['no_dr_occupied_hot_degree_hours'])>1e-9]
+        comfort_finding=f'Baseline occupied cold exposure is zero across all current cases. The {len(warm_cases)} remaining no-DR exposure cases are warm exposure, distinct from the DR-induced cold costs described below. '+comfort_finding
     context_headers = ["Controller", "Mean room temperature: no DR / DR (°C)",
                        "Occupied discomfort: no DR / DR (K·h)",
                        "End room-temperature gap: DR − no DR (K)",
