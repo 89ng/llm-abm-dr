@@ -122,7 +122,7 @@ def report(matrix_path, archive_href=None, path_map=None):
             str(p["dr_apply_rejected"]), str(p["dr_withdrawn"]),
             str(p["restore_executed"]), str(r["censored_at_0_1C_pairs"])])
         adverse.append(
-            f'{label[sid]}: {a["higher_total_final_energy_pairs"]} pairs used more final HVAC energy over the evaluation, '
+            f'{label[sid]}: {a["higher_total_final_energy_pairs"]} pairs used more final heating-system energy over the evaluation, '
             f'{a["higher_occupied_discomfort_pairs"]} pairs with higher occupied discomfort; '
             f'mean end-of-window stored-heat gap {r["residual_storage_kWh"]["mean"]:+.3f} kWh_th per household.')
 
@@ -291,8 +291,8 @@ PYTHONPATH=src /home/zhang/llm_abm/.venv/bin/python scripts/write_alpha_report.p
 <p>{html.escape(findings[1])}</p></section>
 <section><h2>How much heat is reduced, and how much returns?</h2>
 <p>The top two rows keep the absolute mean power of both arms; the x-axis is hours from DR start and the shaded band is the {event_h:g}-hour event. Each row shares one y-axis across controllers. The bottom row shows household × repeat pairs of event reduction, post-event extra heat and the {eval_hours}-hour difference; boxes show medians and quartiles, dots are pairs.</p>
-<figure><img src="02_reduction_and_recovery.png" alt="Absolute power trajectories and paired reduction/recovery distributions across controllers"><figcaption>Final-electricity means include the zero electricity channel of non-electric households; carrier-specific final energy is available in the summary JSON and paired CSV. <a href="02_reduction_and_recovery.pdf">Vector PDF</a></figcaption></figure>
-<details><summary>Absolute HVAC electricity over {eval_hours} hours</summary>{table_html(["Controller", "No DR (kWh/hh)", "DR (kWh/hh)"], electricity_rows)}</details>
+<figure><img src="02_reduction_and_recovery.png" alt="Absolute power trajectories and paired reduction/recovery distributions across controllers"><figcaption>Heating, ventilation and air conditioning (HVAC) energy covers the heating-system channel in this winter experiment. Final-electricity means include the zero electricity channel of non-electric households; carrier-specific final energy is available in the summary JSON and paired CSV. <a href="02_reduction_and_recovery.pdf">Vector PDF</a></figcaption></figure>
+<details><summary>Heating-system electricity over {eval_hours} hours</summary>{table_html(["Controller", "No DR (kWh/hh)", "DR (kWh/hh)"], electricity_rows)}</details>
 {table_html(pheaders, participation)}
 <p class="note">Acceptance is counted against actually offered person-events; each person's decision is deduplicated per event. DR application and restoration columns count executed or rejected device requests. The last column counts household × repeat pairs whose absolute end room-temperature difference exceeds 0.1 K. Read it together with the end-state gaps below.</p>
 </section>
