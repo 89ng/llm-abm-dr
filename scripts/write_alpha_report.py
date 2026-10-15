@@ -21,7 +21,7 @@ def _g(v, fmt="{:.3f}"):
     return fmt.format(v) if v is not None else "—"
 
 
-def report(matrix_path, archive_href=None):
+def report(matrix_path, archive_href=None, path_map=None):
     matrix_path = Path(matrix_path).resolve()
     root = matrix_path.parent
     out = root / "analysis"
@@ -45,7 +45,14 @@ def report(matrix_path, archive_href=None):
     archive = Path('/home/zhang/llm_abm/outputs/parameterized_study_2026-10-13/current300/analysis/report.html')
     archive_link = archive_href if archive_href is not None else os.path.relpath(archive, out)
     first_task = matrix["tasks"][0]
-    config = yaml.safe_load(Path(first_task["no_dr_config"]).read_text())
+    config_path = Path(first_task["no_dr_config"])
+    if not config_path.is_absolute():
+        config_path = root / config_path
+    elif path_map:
+        container_prefix, local_prefix = map(Path, path_map)
+        if config_path.is_relative_to(container_prefix):
+            config_path = local_prefix / config_path.relative_to(container_prefix)
+    config = yaml.safe_load(config_path.read_text())
     physics_s = matrix.get("physics_substep_s", config["scenario"].get("physics_substep_s"))
     decision_s = matrix.get("decision_check_s", config["scenario"]["decision_check_s"])
     warmup_decision_s = matrix.get("warmup_decision_check_s", decision_s)
@@ -232,13 +239,19 @@ u = clip((s + {mechanism.get("offset_K", 1.25):g} K − T_eff) / {mechanism.get(
     portable = bool(matrix.get("portable"))
     command_environment = "Container Bash" if portable else "Local WSL Bash"
     if portable:
-        # The wrapper creates current300 with its frozen source snapshot.
+        # Infer the original current300 root before applying read-only mapping.
+        # Publication copies retain the frozen container config paths.
+        command_root = root
         writer_path = Path(__file__).resolve()
+        original_config = Path(first_task["no_dr_config"])
+        if path_map and original_config.is_absolute():
+            command_root = original_config.parent.parent
+            writer_path = command_root.parents[1] / "scripts/write_alpha_report.py"
         cpu_python = "/scratch/ETHOS-students/yufzhang/llm_abm/parameterized_alpha_2026-10-15/envs/cpu-np1264-jax0430-v1/bin/python"
         archive_arg = (" --archive-href " + shlex.quote(archive_href)
                        if archive_href is not None else "")
         commands = f'''# Container Bash — re-render this completed portable study
-cd {shlex.quote(str(root))}
+cd {shlex.quote(str(command_root))}
 STUDY_PYTHON={shlex.quote(cpu_python)}
 export JAX_PLATFORMS=cpu CUDA_VISIBLE_DEVICES='' PYTHONNOUSERSITE=1
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 MPLBACKEND=Agg
@@ -246,10 +259,10 @@ export MPLCONFIGDIR="$(mktemp -d)"
 PYTHONPATH=source_snapshot/src "$STUDY_PYTHON" -s -m urban_energy.study.analysis --matrix matrix.json
 PYTHONPATH=source_snapshot/src "$STUDY_PYTHON" -s {shlex.quote(str(writer_path))} --matrix matrix.json{archive_arg}
 '''
-        wrapper = root.parents[1] / "scripts/run_workload.sh"
-        if root.name == "current300" and root.parent.name in ("smoke", "pilot"):
+        wrapper = command_root.parents[1] / "scripts/run_workload.sh"
+        if command_root.name == "current300" and command_root.parent.name in ("smoke", "pilot"):
             commands += ("\n# Container Bash — resume the complete frozen workload with its acceptance checks\n"
-                         f"bash {shlex.quote(str(wrapper))} {root.parent.name}\n")
+                         f"bash {shlex.quote(str(wrapper))} {command_root.parent.name}\n")
         report_location_note = ("Report and analysis artifacts: "
                                 + html.escape(str(out)) + ".")
     else:
@@ -284,7 +297,7 @@ PYTHONPATH=src /home/zhang/llm_abm/.venv/bin/python scripts/write_alpha_report.p
 <p class="note">Acceptance is counted against actually offered person-events; each person's decision is deduplicated per event. DR application and restoration columns count executed or rejected device requests. The last column counts household × repeat pairs whose absolute end room-temperature difference exceeds 0.1 K. Read it together with the end-state gaps below.</p>
 </section>
 <section><h2>Which households face comfort costs?</h2>
-<p>Columns are the controllers. The first row gives absolute {eval_hours}-hour delivered heat per household, the second absolute occupied discomfort; the third links the paired energy change to the paired comfort change. Pale dots are stochastic repeats; larger dots are household means. These are descriptive selected-cohort distributions, not population confidence intervals.</p>
+<p>Columns are the controllers. The first row gives absolute {eval_hours}-hour delivered heat per household, the second absolute occupied discomfort; the third links the paired energy change to the paired comfort change. Pale dots are stochastic repeats; larger dots are household means. Repeated points describe stochastic variation within this selected cohort.</p>
 <p>{html.escape(comfort_finding)} {html.escape(comfort_text)} The comfort band remains fixed during DR and is separate from the current local setting and the device reference temperature T_ref.</p>
 <figure><img src="03_household_energy_comfort.png" alt="Absolute household heat, comfort and paired differences"><figcaption>Blue dots = no DR; red crosses = DR in the absolute-level rows. In the bottom row, left means lower final HVAC energy and up means more discomfort with DR; carrier colors identify the energy source. <a href="03_household_energy_comfort.pdf">Vector PDF</a></figcaption></figure>
 {table_html(context_headers, context_rows)}
@@ -316,7 +329,7 @@ PYTHONPATH=src /home/zhang/llm_abm/.venv/bin/python scripts/write_alpha_report.p
 
     body = re.sub(r'<img src="([^"]+)"([^>]*)>',
                   lambda m: f'<a href="{m[1]}" target="_blank" title="Open full resolution"><img src="{m[1]}"{m[2]}></a>', body)
-    css = '''body{margin:0;background:#f5f4f0;color:#21312e;font:17px/1.75 system-ui,"Segoe UI","Microsoft YaHei",sans-serif}header,main{max-width:1140px;margin:auto;padding:48px 32px}header{padding-top:64px;padding-bottom:28px}h1{font-size:40px;line-height:1.3;max-width:860px;margin:10px 0 22px}h2{font-size:25px;line-height:1.4;margin:0 0 18px}h3{font-size:19px;margin:24px 0 10px}.eyebrow{font-size:14px;color:#50685d;letter-spacing:.06em}.lead{font-size:22px;max-width:1000px}.button{display:inline-block;background:#254f41;color:white;padding:10px 20px;border-radius:7px;text-decoration:none;margin:14px 0}section{background:white;padding:32px;margin:0 0 24px;border-radius:12px;border:1px solid #e0e5df}a{color:#235a73}img{display:block;width:100%;height:auto}figure{margin:22px -12px 8px}figcaption,.note{font-size:14px;color:#53645f}table{border-collapse:collapse;width:100%;font-size:14px;line-height:1.55}th,td{padding:11px 10px;text-align:right;border-bottom:1px solid #dfe5e0;white-space:nowrap}th:first-child,td:first-child{text-align:left}th{background:#eef3ef}.table{overflow-x:auto;margin:24px 0}li{margin:12px 0}details{border-top:1px solid #dfe5e0;padding:18px 0}summary{cursor:pointer;font-weight:650}pre{overflow:auto;background:#f3f5f3;padding:20px;font-size:13px;line-height:1.55}code{overflow-wrap:anywhere}@media(max-width:720px){header,main{padding:22px 16px}section{padding:22px 18px}h1{font-size:30px}.lead{font-size:19px}figure{margin:18px -8px}body{font-size:16px}}'''
+    css = '''body{margin:0;background:#f5f4f0;color:#21312e;font:17px/1.75 system-ui,"Segoe UI","Microsoft YaHei",sans-serif}header,main{max-width:1140px;margin:auto;padding:48px 32px}header{padding-top:64px;padding-bottom:28px}h1{font-size:40px;line-height:1.3;max-width:860px;margin:10px 0 22px}h2{font-size:25px;line-height:1.4;margin:0 0 18px}h3{font-size:19px;margin:24px 0 10px}.eyebrow{font-size:14px;color:#50685d;letter-spacing:.06em}.lead{font-size:22px;max-width:1000px}.button{display:inline-block;background:#254f41;color:white;padding:10px 20px;border-radius:7px;text-decoration:none;margin:14px 0}section{background:white;padding:32px;margin:0 0 24px;border-radius:12px;border:1px solid #e0e5df}a{color:#235a73}img{display:block;width:100%;height:auto}figure{margin:22px -12px 8px}figcaption,.note{font-size:14px;color:#53645f}table{border-collapse:collapse;table-layout:fixed;width:100%;min-width:760px;font-size:14px;line-height:1.55}th,td{padding:11px 8px;text-align:right;border-bottom:1px solid #dfe5e0}td{white-space:nowrap}th{background:#eef3ef;white-space:normal;overflow-wrap:break-word;vertical-align:bottom}th:first-child,td:first-child{text-align:left;width:18%;white-space:normal;overflow-wrap:anywhere}.table{overflow-x:auto;margin:24px 0}li{margin:12px 0}details{border-top:1px solid #dfe5e0;padding:18px 0}summary{cursor:pointer;font-weight:650}pre{overflow:auto;background:#f3f5f3;padding:20px;font-size:13px;line-height:1.55}code{overflow-wrap:anywhere}@media(max-width:720px){header,main{padding:22px 16px}section{padding:22px 18px}h1{font-size:30px}.lead{font-size:19px}figure{margin:18px -8px}body{font-size:16px}}'''
     document = (f'<!doctype html><html lang="en"><meta charset="utf-8">'
                 f'<meta name="viewport" content="width=device-width,initial-scale=1">'
                 f'<title>{title}</title><style>{css}</style>{body}</html>')
@@ -339,5 +352,7 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--matrix", required=True, type=Path)
     p.add_argument("--archive-href", help="Archive destination for a hosted preview; defaults to a relative link to the authoritative WSL archive")
+    p.add_argument("--path-map", nargs=2, metavar=("CONTAINER_PREFIX", "LOCAL_PREFIX"),
+                   help="Resolve config reads under a container prefix from a downloaded local tree; frozen files remain unchanged")
     args = p.parse_args()
-    print(report(args.matrix, archive_href=args.archive_href))
+    print(report(args.matrix, archive_href=args.archive_href, path_map=args.path_map))
