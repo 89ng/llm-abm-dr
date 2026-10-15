@@ -44,7 +44,10 @@ def _sha(path: Path) -> str:
     return h.hexdigest()
 
 
-def load_household_rows(data_root: str | Path) -> dict[str, dict[str, str]]:
+def load_household_rows(data_root: str | Path, building_assignments=None) -> dict[str, dict[str, str]]:
+    if building_assignments is not None:
+        from ..building_assignment import load_verified_bundle
+        return load_verified_bundle(building_assignments, data_root)[0]
     path = Path(data_root) / "raw/households" / HOUSEHOLD_FILE
     with path.open(newline="", encoding="utf-8-sig") as stream:
         rows = list(csv.DictReader(stream))
@@ -294,10 +297,15 @@ def thermal_record(row: Mapping[str, Any], priors: EngineeringPriors | None = No
 
 
 def audit_cohort(data_root: str | Path, output_dir: str | Path | None = None,
-                 *, priors: EngineeringPriors | None = None) -> dict:
+                 *, priors: EngineeringPriors | None = None, building_assignments=None) -> dict:
     """Audit all rows without exporting address, coordinates or biographies."""
     root = Path(data_root)
-    rows = load_household_rows(root)
+    unresolved = set()
+    if building_assignments is not None:
+        from ..building_assignment import load_verified_bundle
+        rows, unresolved, _ = load_verified_bundle(building_assignments, root)
+    else:
+        rows = load_household_rows(root)
     trace_path = root / "raw/households" / TRACE_FILE
     trace = defaultdict(lambda: {"n_rows":0,"starts":[],"missing_total_kw":0,
         "missing_occupancy":0,"missing_sleeping":0,"invalid_interval":0,
@@ -343,6 +351,8 @@ def audit_cohort(data_root: str | Path, output_dir: str | Path | None = None,
     tau=[]
     for hid, row in sorted(rows.items(),key=lambda x:int(x[0])):
         reasons=[]
+        if hid in unresolved:
+            reasons.append("building_assignment:unresolved")
         thermal=None
         all_sources[row.get("qb_source_heating") or "<missing>"] += 1
         all_systems[row.get("qb_system_heating") or "<missing>"] += 1
@@ -480,7 +490,8 @@ def build_run_config(household_ids: Sequence[str], frozen_profiles: Sequence[Any
                      decision_check_s: int=900,physics_substep_s: int=60,
                      base_seed: int=20261013,initial_temperature_offset_K: float=0.,
                      offered_delta_K: float=2.,event_start_hour: float=18.,event_duration_h: float=2.,
-                     run_id: str | None=None,policy_params: dict | None=None) -> dict:
+                     run_id: str | None=None,policy_params: dict | None=None,
+                     building_assignments=None) -> dict:
     """Build a standard scenario + closed_loop mapping accepted by load_wiring.
 
     Both arms must receive the identical FrozenProfile objects. The caller
@@ -500,7 +511,13 @@ def build_run_config(household_ids: Sequence[str], frozen_profiles: Sequence[Any
     profiles=list(frozen_profiles.values()) if isinstance(frozen_profiles,Mapping) else list(frozen_profiles)
     by_hid={str(f.scenario_person["household_id"]):f for f in profiles}
     if len(by_hid)!=len(profiles):raise ValueError("one representative profile per household required")
-    rows=load_household_rows(data_root)
+    if building_assignments is not None:
+        from ..building_assignment import load_verified_bundle
+        rows, unresolved, _ = load_verified_bundle(building_assignments, data_root)
+        if set(map(str, household_ids)) & unresolved:
+            raise ValueError("Selected household has unresolved building assignment")
+    else:
+        rows = load_household_rows(data_root)
     households=[];persons=[];policy_profiles=[];overrides={};permissions={}
     for hid in map(str,household_ids):
         if (rows[hid].get("qb_system_heating") or rows[hid].get("space_heating_system") or "").strip().lower()=="no heat generator":
@@ -511,6 +528,13 @@ def build_run_config(household_ids: Sequence[str], frozen_profiles: Sequence[Any
         for key in ("T_pref_C","comfort_low_C","comfort_high_C"):
             if person[key]!=policy[key]:raise ValueError(f"{hid}: policy/evaluation reference mismatch:{key}")
         thermal=thermal_record(rows[hid],priors)
+        if building_assignments is not None:
+            # Only the building reference follows the new proxy. Frozen traits,
+            # preferences, event parameters and RNG identities stay unchanged.
+            if "building_id" in person:
+                person["building_id"] = thermal["building_id"]
+            if "building_id" in policy:
+                policy["building_id"] = thermal["building_id"]
         persons.append(person);policy_profiles.append(policy)
         permissions[person["person_id"]]=["request_local_setpoint","accept_dr","decline_dr","withdraw_dr"]
         households.append({"household_id":hid,"building_id":thermal["building_id"],

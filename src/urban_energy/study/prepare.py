@@ -29,7 +29,7 @@ def prepare(*, data_root, output_dir, repo_root, count=20, households=None,
             base_seed=20261013, retain_full=False, priors=None,
             proportional_band_K=None, close_offset_K=None,
             room_feedback_alpha=None, feedback_reference_C=None,
-            hysteresis_half_band_K=None):
+            hysteresis_half_band_K=None, building_assignments=None):
     data_root, output_dir, repo_root = map(lambda p: Path(p).resolve(), (data_root, output_dir, repo_root))
     matrix_path = output_dir / "matrix.json"
     if output_dir.exists() and any(output_dir.iterdir()):
@@ -53,7 +53,8 @@ def prepare(*, data_root, output_dir, repo_root, count=20, households=None,
     specs = [s.resolved(base_priors) for s in specs]
     if len({s.scenario_id() for s in specs}) != len(specs):
         raise ValueError("duplicate scenario_id in requested scenarios")
-    audit = audit_cohort(data_root, output_dir / "cohort", priors=base_priors)
+    audit = audit_cohort(data_root, output_dir / "cohort", priors=base_priors,
+                         building_assignments=building_assignments)
     inputs = load_inputs(data_root)
     ids = list(map(str, households)) if households else select_representative_households(audit, count)
     if not ids or not set(ids).issubset(audit["summary"]["eligible_ids"]):
@@ -66,6 +67,11 @@ def prepare(*, data_root, output_dir, repo_root, count=20, households=None,
     windows = {"evaluation": [a, b], "pre_event": [a, e], "event": [e, f], "recovery": [f, b]}
     tasks = []
     path_hashes = {str(data_root / p): digest for p, digest in audit["summary"]["source_hashes"].items()}
+    if building_assignments is not None:
+        building_assignments = Path(building_assignments).resolve()
+        for filename in ("manifest.json", "assignments.json", "households_with_reassigned_qbuildings.csv"):
+            path = building_assignments / filename
+            path_hashes[str(path)] = sha256(path)
     for path in (data_root/"derived/entity_crosswalk.csv", data_root/"derived/entity_crosswalk_verify.json",
                  data_root/"raw/households/hvac_flexibility_household_dataset.csv",
                  data_root/"raw/households/data_survey_for_llm.csv"):
@@ -91,7 +97,8 @@ def prepare(*, data_root, output_dir, repo_root, count=20, households=None,
                 evaluation_days=evaluation_days, decision_check_s=decision_check_s,
                 physics_substep_s=physics_substep_s, run_id=task_id,
                 initial_temperature_offset_K=initial_offset, policy_params=params,
-                base_seed=base_seed, priors=spec.priors_for(base_priors))
+                base_seed=base_seed, priors=spec.priors_for(base_priors),
+                building_assignments=building_assignments)
             dr = copy.deepcopy(cfg)
             dr["closed_loop"]["dr_events"] = [{"event_id": "winter-evening-001",
                 "start_s": e, "end_s": f, "offered_delta_K": 2., "direction": "heating"}]
@@ -125,6 +132,8 @@ def prepare(*, data_root, output_dir, repo_root, count=20, households=None,
                   seed_semantics="entity/replicate/category frozen once; event/hazard separate streams; common warmup checkpoint per pair",
                   retention="all-step compact series and metrics; complete raw trace only when retain_full; failures retained",
                   assumptions=dict(preference=preference.__dict__, initial_offset_K=initial_offset))
+    if building_assignments is not None:
+        matrix["building_assignments"] = str(building_assignments)
     save_json(matrix_path, matrix)
     return matrix_path
 
@@ -132,6 +141,8 @@ def prepare(*, data_root, output_dir, repo_root, count=20, households=None,
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--data-root", type=Path, required=True)
+    p.add_argument("--building-assignments", type=Path, default=None,
+                   help="Verified optional QBuildings assignment bundle; canonical identity/profile sources remain --data-root")
     p.add_argument("--output-dir", type=Path, required=True)
     p.add_argument("--count", type=int, default=20)
     p.add_argument("--households", nargs="+")
