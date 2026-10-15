@@ -311,7 +311,6 @@ def test_portable_export_relocates_and_reruns(tmp_path):
     import shutil
     shutil.copytree(REPO / "src/urban_energy", snap)
     (source_dir / "profiles").mkdir()
-    (source_dir / "profiles" / "r000.json").write_text("[]")
     (source_dir / "cohort").mkdir()
     (source_dir / "cohort" / "cohort_manifest.csv").write_text(
         "household_id,carrier\nh,electricity\n")
@@ -331,6 +330,9 @@ def test_portable_export_relocates_and_reruns(tmp_path):
         target.write_text(yaml.safe_dump(cfg, sort_keys=False))
         task[f"{arm}_config"] = str(target)
         task[f"{arm}_sha256"] = sha256(target)
+    (source_dir / "profiles" / "r000.json").write_text(json.dumps([
+        dict(policy_profile=cfg["closed_loop"]["policy"]["profiles"][0],
+             scenario_person=cfg["scenario"]["persons"][0])]))
     unhashed0 = {k: v for k, v in task.items() if k != "task_sha256"}
     task["task_sha256"] = hashlib.sha256(
         json.dumps(unhashed0, sort_keys=True).encode()).hexdigest()

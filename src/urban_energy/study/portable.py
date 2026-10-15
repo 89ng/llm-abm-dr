@@ -30,7 +30,6 @@ import csv
 import hashlib
 import json
 import shutil
-import sys
 from pathlib import Path
 
 import yaml
@@ -55,6 +54,71 @@ ACTIVITY_FIELDS = (
     "household_id", "time", "interval_minutes", "occupancy", "sleeping",
     "total_kw", "Total_number_members", *APPLIANCE_COLS,
 )
+
+CPU_REQUIREMENTS = "numpy==1.26.4\npydantic==2.14.0\nPyYAML==6.0.2\n"
+
+
+def _bound_path(raw, base):
+    path = Path(raw)
+    return path if path.is_absolute() else base / path
+
+
+def _verify_frozen(matrix, source_dir, data_root):
+    """Check the original identity before transforming any paths or bytes."""
+    profile_verification = {}
+    bound_inputs = {str(_bound_path(raw, source_dir).resolve())
+                    for raw in matrix["input_hashes"]}
+    for raw, expected in matrix["input_hashes"].items():
+        path = _bound_path(raw, source_dir)
+        if sha256(path) != expected:
+            raise ValueError(f"frozen input changed: {raw}")
+        # An explicitly supplied relocated data root must contain the exact
+        # recorded originals, before consumed fields are selected for export.
+        parts = path.parts
+        for marker in ("raw", "derived"):
+            if marker in parts:
+                candidate = data_root.joinpath(*parts[parts.index(marker):])
+                if sha256(candidate) != expected:
+                    raise ValueError(f"export data input differs from freeze: {candidate}")
+                break
+    snapshot = source_dir / "source_snapshot"
+    actual_sources = {str(p.relative_to(snapshot))
+                      for p in (snapshot / "src/urban_energy").rglob("*.py")}
+    if actual_sources != set(matrix["source_hashes"]):
+        raise ValueError("frozen source snapshot file coverage changed")
+    for relative, expected in matrix["source_hashes"].items():
+        if sha256(snapshot / relative) != expected:
+            raise ValueError(f"frozen source snapshot changed: {relative}")
+    for task in matrix["tasks"]:
+        fingerprint = hashlib.sha256(json.dumps(
+            {k: v for k, v in task.items() if k != "task_sha256"},
+            sort_keys=True).encode()).hexdigest()
+        if fingerprint != task["task_sha256"]:
+            raise ValueError(f"frozen task fingerprint changed: {task['task_id']}")
+        for arm in ("no_dr", "with_dr"):
+            path = _bound_path(task[f"{arm}_config"], source_dir)
+            if sha256(path) != task[f"{arm}_sha256"]:
+                raise ValueError(f"frozen {arm} config changed: {path}")
+        profile_path = source_dir / "profiles" / f"{task['replicate_id']}.json"
+        if profile_path.exists():
+            profile_verification[profile_path.name] = (
+                "full_file_sha256" if str(profile_path.resolve()) in bound_inputs else
+                "legacy: consumed policy/person values checked against frozen configs; historical provenance fields unbound")
+            # Older matrices did not hash profile files. Their consumed values
+            # are already bound by each arm's verified config checksum.
+            profiles = json.loads(profile_path.read_text())
+            config = yaml.safe_load(_bound_path(task["no_dr_config"], source_dir).read_text())
+            if ([p["policy_profile"] for p in profiles] != config["closed_loop"]["policy"]["profiles"]
+                    or [p["scenario_person"] for p in profiles] != config["scenario"]["persons"]):
+                raise ValueError(f"frozen profile/config mismatch: {profile_path}")
+        shared = task.get("shared_warmup")
+        if shared:
+            if shared.get("scenario_id") != task.get("scenario_id", task["mode"]):
+                raise ValueError("shared warmup scenario identity mismatch")
+            for field, digest in (("checkpoint", "sha256"), ("config", "config_sha256")):
+                if sha256(_bound_path(shared[field], source_dir)) != shared[digest]:
+                    raise ValueError(f"shared warmup {field} changed since freeze")
+    return profile_verification
 
 
 def _filtered_csv(source: Path, target: Path, fields, wanted_ids: set[str]) -> int:
@@ -98,6 +162,7 @@ def export_portable(matrix_path, output_dir, *, data_root):
     matrix = json.loads(matrix_path.read_text())
     selected = set(matrix.get("selected_ids") or
                    {h for t in matrix["tasks"] for h in t["household_ids"]})
+    profile_verification = _verify_frozen(matrix, source_dir, data_root)
     output_dir.mkdir(parents=True)
     (output_dir / "inputs").mkdir()
     (output_dir / "configs").mkdir()
@@ -148,7 +213,7 @@ def export_portable(matrix_path, output_dir, *, data_root):
         task["output_dir"] = f"runs/{task['task_id']}"
         task["repo_root"] = "."
         for arm in ("no_dr", "with_dr"):
-            cfg = yaml.safe_load(Path(old[f"{arm}_config"]).read_text())
+            cfg = yaml.safe_load(_bound_path(old[f"{arm}_config"], source_dir).read_text())
             cfg = _rewrite_config(cfg, config_dir=output_dir / "configs",
                                   bundle_root=output_dir,
                                   task_dir_rel=task["output_dir"])
@@ -163,7 +228,7 @@ def export_portable(matrix_path, output_dir, *, data_root):
             warm_dir.mkdir(parents=True, exist_ok=True)
             for field, name in (("checkpoint", "checkpoint.json"),
                                 ("config", "warmup_config.yaml")):
-                source = Path(shared[field])
+                source = _bound_path(shared[field], source_dir)
                 digest = sha256(source)
                 if digest != shared["sha256" if field == "checkpoint" else "config_sha256"]:
                     raise ValueError(
@@ -171,6 +236,15 @@ def export_portable(matrix_path, output_dir, *, data_root):
                 target = warm_dir / name
                 shutil.copyfile(source, target)
                 shared[field] = f"warmups/{task['task_id']}/{name}"
+            checkpoint = json.loads((warm_dir / "checkpoint.json").read_text())
+            weather = checkpoint.get("weather") or {}
+            if weather.get("kind") == "epw":
+                weather_sha = sha256(output_dir / "inputs/weather.epw")
+                if weather.get("sha256") != weather_sha:
+                    raise ValueError("shared warmup weather differs from bundled frozen weather")
+                shared["portable_weather"] = dict(
+                    path="inputs/weather.epw", sha256=weather_sha,
+                    original_identity=weather)
             task["shared_warmup"] = shared
         task.pop("task_sha256")
         task["task_sha256"] = hashlib.sha256(
@@ -181,6 +255,9 @@ def export_portable(matrix_path, output_dir, *, data_root):
     bundle["tasks"] = tasks
     bundle["portable"] = dict(
         exported_from=str(matrix_path),
+        original_matrix_sha256=sha256(matrix_path),
+        original_input_hashes=matrix["input_hashes"],
+        original_profile_verification=profile_verification,
         path_convention="bundle_relative_to_matrix_dir",
         inputs="consumed_fields_only; identities/survey text excluded",
     )
@@ -193,21 +270,16 @@ def export_portable(matrix_path, output_dir, *, data_root):
         bundle["input_hashes"][f"profiles/{profile.name}"] = sha256(profile)
     save_json(output_dir / "matrix.json", bundle)
 
-    checksums = {}
-    for path in sorted(output_dir.rglob("*")):
-        if path.is_file():
-            checksums[str(path.relative_to(output_dir))] = sha256(path)
-    manifest = dict(
-        bundle="urban_energy_portable_study_v1",
-        matrix=str(matrix_path), selected_ids=sorted(selected, key=int),
-        python=f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
-        entry=dict(
-            run="PYTHONPATH=source_snapshot/src python -m urban_energy.study.experiment --matrix matrix.json --workers N",
-            analysis="PYTHONPATH=source_snapshot/src python -m urban_energy.study.analysis --matrix matrix.json",
-        ),
-        files=checksums,
-    )
-    save_json(output_dir / "manifest.json", manifest)
+    (output_dir / "requirements-cpu.txt").write_text(CPU_REQUIREMENTS, encoding="utf-8")
+    (output_dir / "README.txt").write_text(
+        "Offline CPU study; reference interpreter Python 3.12.3.\n"
+        "Install: python3 -m pip install -r requirements-cpu.txt\n"
+        "Run: bash run_study.sh [workers]\n"
+        "This runner uses the NumPy CPU backend; no JAX or API packages are required.\n"
+        "Analysis additionally requires matplotlib. From this directory run:\n"
+        "PYTHONPATH=source_snapshot/src python3 -m urban_energy.study.analysis --matrix matrix.json\n"
+        "Original input checksums and matrix checksum are retained in matrix.json portable metadata.\n",
+        encoding="utf-8")
     (output_dir / "run_study.sh").write_text(
         "#!/usr/bin/env bash\n# CPU-first portable study entry. Paths are bundle-relative.\n"
         "set -euo pipefail\n"
@@ -217,6 +289,15 @@ def export_portable(matrix_path, output_dir, *, data_root):
         "-m urban_energy.study.experiment --matrix matrix.json --workers \"$WORKERS\"\n",
         encoding="utf-8")
     (output_dir / "run_study.sh").chmod(0o755)
+    checksums = {str(path.relative_to(output_dir)): sha256(path)
+                 for path in sorted(output_dir.rglob("*")) if path.is_file()}
+    save_json(output_dir / "manifest.json", dict(
+        bundle="urban_energy_portable_study_v1", matrix=str(matrix_path),
+        selected_ids=sorted(selected, key=int), python="3.12.3",
+        requirements="requirements-cpu.txt",
+        entry=dict(run="bash run_study.sh [workers]",
+                   analysis="PYTHONPATH=source_snapshot/src python3 -m urban_energy.study.analysis --matrix matrix.json"),
+        files=checksums))
     return output_dir / "matrix.json"
 
 

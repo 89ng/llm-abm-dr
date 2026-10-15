@@ -80,6 +80,8 @@ def prepare(*, data_root, output_dir, repo_root, count=20, households=None,
         profiles = [freeze_profile(normalized[hid], rid, base_seed,
                     preference=preference, parameters=params) for hid in ids]
         save_json(output_dir / "profiles" / f"{rid}.json", [f.to_dict() for f in profiles])
+        profile_path = output_dir / "profiles" / f"{rid}.json"
+        path_hashes[str(profile_path)] = sha256(profile_path)
         for spec in specs:
             sid = spec.scenario_id()
             task_id = f"{variant}-{sid}-{rid}"

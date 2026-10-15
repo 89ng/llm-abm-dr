@@ -8,11 +8,12 @@ from pathlib import Path
 
 import yaml
 
-from .experiment import save_json, sha256
+from .experiment import _resolve_task, save_json, sha256
+from ..config import resolve_path
 
 
 def rebranch(matrix_path, output_dir, decision_check_s=300):
-    matrix_path, output_dir = Path(matrix_path), Path(output_dir).resolve()
+    matrix_path, output_dir = Path(matrix_path).resolve(), Path(output_dir).resolve()
     if output_dir.exists() and any(output_dir.iterdir()):
         raise FileExistsError("choose a new frozen output directory")
     if decision_check_s <= 0 or 900 % decision_check_s:
@@ -20,11 +21,14 @@ def rebranch(matrix_path, output_dir, decision_check_s=300):
     original = json.loads(matrix_path.read_text())
     # Bind new experiments to the completed, recorded state before making
     # any output. Rehashing an altered checkpoint would hide its alteration.
-    for old in original["tasks"]:
+    resolved_tasks = []
+    for original_task in original["tasks"]:
         fingerprint = hashlib.sha256(json.dumps(
-            {k:v for k,v in old.items() if k != "task_sha256"}, sort_keys=True).encode()).hexdigest()
-        if fingerprint != old["task_sha256"]:
+            {k:v for k,v in original_task.items() if k != "task_sha256"}, sort_keys=True).encode()).hexdigest()
+        if fingerprint != original_task["task_sha256"]:
             raise ValueError("source task fingerprint changed")
+        old = _resolve_task(original_task, matrix_path.parent)
+        resolved_tasks.append(old)
         result = json.loads((Path(old["output_dir"])/"pair_result.json").read_text())
         if result.get("task_sha256") != old["task_sha256"] or result.get("status") != "completed":
             raise ValueError("source result does not match a completed frozen task")
@@ -42,11 +46,14 @@ def rebranch(matrix_path, output_dir, decision_check_s=300):
         if actual_warm != expected_warm:
             raise ValueError("completed warmup configuration differs from source task")
     matrix = copy.deepcopy(original)
+    matrix["input_hashes"] = {
+        str(Path(raw) if Path(raw).is_absolute() else (matrix_path.parent / raw).resolve()): digest
+        for raw, digest in original["input_hashes"].items()}
     matrix["input_hashes"][str(matrix_path.resolve())] = sha256(matrix_path)
     matrix["tasks"] = []
     config_dir = output_dir/"configs"
     config_dir.mkdir(parents=True)
-    for old in original["tasks"]:
+    for old in resolved_tasks:
         result = json.loads((Path(old["output_dir"])/"pair_result.json").read_text())
         if result["status"] != "completed":
             raise ValueError(f"source pair is not completed: {old['task_id']}")
@@ -70,6 +77,14 @@ def rebranch(matrix_path, output_dir, decision_check_s=300):
             if sha256(path) != old[f"{arm}_sha256"]:
                 raise ValueError("source configuration changed")
             cfg = yaml.safe_load(path.read_text())
+            # The new configs live in another directory. Preserve the actual
+            # consumed inputs, including a relocated bundle's ../inputs paths.
+            source = cfg["closed_loop"].get("source") or {}
+            if source.get("path"):
+                source["path"] = str(resolve_path(source["path"], path.parent, Path(old["repo_root"])))
+            weather = cfg["scenario"].get("weather") or {}
+            if weather.get("epw_path"):
+                weather["epw_path"] = str(resolve_path(weather["epw_path"], path.parent, Path(old["repo_root"])))
             cfg["scenario"]["decision_check_s"] = decision_check_s
             cfg["outputs_dir"] = task["output_dir"]
             target = config_dir/f"{task['task_id']}-{arm}.yaml"

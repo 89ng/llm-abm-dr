@@ -83,6 +83,8 @@ def _resolve_task(task, base_dir):
     if shared:
         shared["checkpoint"] = rel(shared["checkpoint"])
         shared["config"] = rel(shared["config"])
+        if shared.get("portable_weather"):
+            shared["portable_weather"]["path"] = rel(shared["portable_weather"]["path"])
     return task
 
 
@@ -146,8 +148,22 @@ def run_pair(task, *, base_dir=None):
             checkpoint = json.loads(source.read_text())
             if checkpoint["elapsed_s"] != warm_s or checkpoint["run_id"] != no["scenario"]["run_id"]:
                 raise ValueError("shared warmup identity mismatch")
+            relocation = shared.get("portable_weather")
+            if relocation:
+                from ..config import resolve_path
+                weather_path = resolve_path(no["scenario"]["weather"]["epw_path"],
+                                            common["config_dir"], common["repo_root"])
+                if (Path(relocation["path"]).resolve() != weather_path.resolve()
+                        or sha256(weather_path) != relocation["sha256"]
+                        or checkpoint.get("weather") != relocation["original_identity"]
+                        or checkpoint["weather"].get("sha256") != relocation["sha256"]):
+                    raise ValueError("portable warmup weather identity mismatch")
+                # The immutable exported checkpoint keeps its original identity.
+                # Only this verified in-memory copy receives the relocated path;
+                # the public runner still compares every weather identity field.
+                checkpoint["weather"]["path"] = str(weather_path)
             warm_dir.mkdir()
-            shutil.copyfile(source, warm_dir / "checkpoint.json")
+            save_json(warm_dir / "checkpoint.json", checkpoint)
             source_cfg = Path(shared["config"])
             if sha256(source_cfg) != shared["config_sha256"]:
                 raise ValueError("shared warmup configuration changed")
