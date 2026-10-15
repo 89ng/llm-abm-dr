@@ -45,6 +45,10 @@ def comparison_section(current, baseline, out):
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
     pairs = matched_rows(current, baseline)
+    scenario_metadata = json.loads(Path(current).read_text())['scenarios']
+    def scenario_label(sid):
+        alpha = scenario_metadata[sid].get('room_feedback_alpha')
+        return f'α = {alpha:g}' if alpha is not None else 'Ideal'
     event_rows = {key[:3]:(old,new) for key,old,new in pairs if key[3]=='event'}
     scenarios = sorted({k[0] for k, _, _ in pairs})
     specs = [('event', 'delta_thermal_kWh', -1, 'Event heat reduction (kWh_th/hh)'),
@@ -79,10 +83,10 @@ def comparison_section(current, baseline, out):
                     records.append(dict(scenario=sid, window=window, metric=title, version=version, group=group, n=len(vals), mean=float(vals.mean()) if len(vals) else None, p10=quantiles[0], median=quantiles[1], p90=quantiles[2], positive_count=int((vals>1e-9).sum())))
         ax.axhline(0, color='#777777', lw=.7)
         ax.set_title(title, fontsize=11)
-        ax.set_xticks(range(len(scenarios)), [s.replace('wcc_proportional_terminal-', '').replace('-tref20-b2.5-o1.25','').replace('ideal_room_tracking','Ideal') for s in scenarios], fontsize=9)
+        ax.set_xticks(range(len(scenarios)), [scenario_label(s) for s in scenarios], fontsize=9)
         ax.grid(axis='y', alpha=.15)
         ax.legend(fontsize=9)
-    fig.suptitle('Building inputs: matched before and after', fontsize=16)
+    fig.suptitle('How the building correction changes DR outcomes', fontsize=16)
     for ext in ('png', 'pdf'):
         fig.savefig(Path(out)/f'05_building_comparison.{ext}', dpi=200)
     plt.close(fig)
@@ -111,7 +115,7 @@ def comparison_section(current, baseline, out):
     max_temp = max(abs(float(n['delta_mean_temperature_C'])) for k,_,n in pairs if k[3]=='event')
     table_rows = []
     for sid in scenarios:
-        short = sid.replace('wcc_proportional_terminal-','').replace('-tref20-b2.5-o1.25','').replace('ideal_room_tracking','Ideal')
+        short = scenario_label(sid)
         for version,index in [('Before',0),('After',1)]:
             def mean(window,metric,arm):
                 vals=[float((o,n)[index][f'{arm}_{metric}']) for k,o,n in pairs if k[0]==sid and k[3]==window]
@@ -121,7 +125,7 @@ def comparison_section(current, baseline, out):
     table = '<div class="table"><table><thead><tr><th>Controller / inputs</th><th>Event temperature: no DR (°C)</th><th>Event temperature: DR (°C)</th><th>72 h exposure: no DR (K·h/hh)</th><th>72 h exposure: DR (K·h/hh)</th></tr></thead><tbody>'+''.join(table_rows)+'</tbody></table></div>'
     cost_rows=[]
     for sid in scenarios:
-        short=sid.replace('wcc_proportional_terminal-','').replace('-tref20-b2.5-o1.25','').replace('ideal_room_tracking','Ideal')
+        short=scenario_label(sid)
         cells=[]
         for index in (0,1):
             values=[float((o,n)[index]['delta_occupied_degree_hours']) for k,o,n in evaluation if k[0]==sid]
