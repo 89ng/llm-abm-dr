@@ -61,9 +61,15 @@ def extract_run(run_dir, scenario, windows, *, initial_checkpoint=None,
         raise ValueError("study metrics require one representative per household")
     boundaries = {int(t) for w in windows.values() for t in w}
     comfort_at = {}
+    temp_at: dict[int, dict[str, float]] = {}
     cp = initial_checkpoint or {}
     initial_t = int(cp.get("elapsed_s", 0))
     comfort_at[initial_t] = cp.get("comfort_map", {})
+    cp_households = ((cp.get("thermal_backend") or {}).get("state") or {}).get(
+        "households") or {}
+    temp_at[initial_t] = {hid: float(v["t_air_C"]) for hid, v in
+                          cp_households.items() if "t_air_C" in v}
+    c_by_h = {h["household_id"]: h.get("C_J_K") for h in scenario["households"]}
     rows = {}
     for h in scenario["households"]:
         hid = h["household_id"]
@@ -80,6 +86,8 @@ def extract_run(run_dir, scenario, windows, *, initial_checkpoint=None,
                 dr_accepted=0, dr_declined=0, dr_withdrawn=0,
                 dr_apply_executed=0, dr_apply_rejected=0,
                 restore_executed=0, restore_rejected=0,
+                window_start_temperature_C=None, window_end_temperature_C=None,
+                storage_delta_kWh=None,
             )
     trace = run_dir / "trace"
     seen = defaultdict(set)
@@ -103,6 +111,8 @@ def extract_run(run_dir, scenario, windows, *, initial_checkpoint=None,
                 raise ValueError(f"window edge {edge} falls inside interval {a}:{b}")
         if b in boundaries:
             comfort_at[b] = {p["person_id"]: p["comfort_state"] for p in feedback["persons"]}
+            temp_at[b] = {h["household_id"]: h["temperature_end_C"]
+                          for h in step["households"]}
         behavior = {h["household_id"]: h for h in frame["households"]}
         obs = {p["household_id"]: p for p in observation["persons"]}
         feed = {p["household_id"]: p for p in feedback["persons"]}
@@ -198,6 +208,14 @@ def extract_run(run_dir, scenario, windows, *, initial_checkpoint=None,
             r[key] = (comfort_at[b].get(pid, {}).get(key) or 0.) - (comfort_at[a].get(pid, {}).get(key) or 0.)
         r["mean_temperature_C"] /= b-a
         r["hvac_final_kWh"] = sum(r[f"hvac_{c}_kWh"] for c in CARRIERS)
+        start_t = temp_at.get(a, {}).get(hid)
+        end_t = temp_at.get(b, {}).get(hid)
+        r["window_start_temperature_C"] = start_t
+        r["window_end_temperature_C"] = end_t
+        c = c_by_h.get(hid)
+        r["storage_delta_kWh"] = (c * (end_t - start_t) / 3.6e6
+                                  if c and start_t is not None
+                                  and end_t is not None else None)
     result = list(rows.values())
     write_csv(run_dir / "metrics.csv", result)
     write_csv(run_dir / "timeseries.csv.gz", series)
@@ -212,14 +230,16 @@ def pair_metrics(no_dr, with_dr, *, metadata=None):
     keys = ["thermal_kWh", "hvac_final_kWh", "non_hvac_kWh",
             *[f"hvac_{c}_kWh" for c in CARRIERS], *COMFORT,
             "ordinary_requests", "ordinary_applied", "capacity_limited_h",
-            "mean_temperature_C"]
+            "mean_temperature_C", "storage_delta_kWh"]
     for dr in with_dr:
         no = base[dr["household_id"], dr["window"]]
         row = dict(metadata or {}, household_id=dr["household_id"], window=dr["window"])
         for k in keys:
             row[f"no_dr_{k}"] = no[k]
             row[f"dr_{k}"] = dr[k]
-            row[f"delta_{k}"] = dr[k]-no[k]
+            row[f"delta_{k}"] = (dr[k]-no[k]
+                                 if dr[k] is not None and no[k] is not None
+                                 else None)
         for k in ("dr_accepted", "dr_declined", "dr_withdrawn", "dr_apply_executed",
                   "dr_apply_rejected", "restore_executed", "restore_rejected"):
             row[k] = dr[k]

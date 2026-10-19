@@ -55,9 +55,11 @@ def scenario_specs(matrix):
 
 def scenario_label(spec, mode):
     """Reader-facing name; alpha identities stay distinct, never pooled."""
+    eq = spec.get("equipment_scenario") if spec else None
+    eq_tag = f" · {eq}" if eq not in (None, "observed") else ""
     if spec and spec.get("room_feedback_alpha") is not None:
-        return f"WCC proportional · alpha = {spec['room_feedback_alpha']:g}"
-    return MODE_NAMES.get(mode, mode)
+        return f"WCC proportional · alpha = {spec['room_feedback_alpha']:g}{eq_tag}"
+    return MODE_NAMES.get(mode, mode) + eq_tag
 
 
 def scenario_order(spec, mode):
@@ -245,7 +247,17 @@ def summarize(matrix, tasks, results, rows, statuses, carriers):
         "scenarios": {mode: {"spec": specs.get(mode), "label": modes[mode]["label"]}
                       for mode in modes},
         "complete": all(v == "completed" for v in statuses.values()),
-        "task_statuses": statuses, "sample_design": matrix["sample_design"], "windows_s": matrix["windows"],
+        "task_statuses": statuses, "sample_design": matrix["sample_design"],
+        "profiles": {k: matrix.get(k) for k in
+                     ("thermal_recipe", "thermal_realization_ids",
+                      "thermal_profile_sha256", "equipment_recipe",
+                      "equipment_scenarios", "equipment_profile_sha256",
+                      "schedule_recipe", "schedule_profile_sha256")
+                     if matrix.get(k) is not None},
+        "thermal_uncertainty": ("multiple physical realizations: group by "
+            "thermal_realization_id before pooling" if len(
+            matrix.get("thermal_realization_ids") or []) > 1 else None),
+        "windows_s": matrix["windows"],
         "evaluation_days": matrix["evaluation_days"], "warmup_days_excluded": matrix["warmup_days"],
         "interpretation": {
             "differences": "delta = DR minus no DR; negative energy means lower energy; positive degree-hours means more discomfort",

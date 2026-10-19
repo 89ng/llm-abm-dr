@@ -16,9 +16,53 @@ from .cohort import (MODES, EngineeringPriors, TerminalScenario, audit_cohort,
                      select_representative_households, study_windows)
 from .experiment import save_json, sha256
 from .normalization import PreferencePrior, freeze_profile, load_inputs, study_policy_parameters
+from . import thermal_recipes as tr
+from . import equipment as eqmod
+from . import schedule as sched
 
 _PRIOR_KEYS = ("proportional_band_K", "close_offset_K", "room_feedback_alpha",
                "feedback_reference_C", "hysteresis_half_band_K")
+
+
+def _thermal_seed(base_seed: int, thermal_seed) -> int:
+    """Separate property-RNG stream; never aliased to behaviour seeds."""
+    if thermal_seed is not None:
+        return int(thermal_seed)
+    return int(base_seed) + 1_000_003
+
+
+def _building_context(ids, matched_rows, assignment_records):
+    """Per-household canonical building components for the GEAK recipes.
+
+    Prefers the verified assignment record (id_class/ratio aligned to
+    qb_period). Without a bundle the survey dwelling type supplies an
+    explicit flagged fallback: Apartment->MFH, house types->SFH.
+    """
+    context = {}
+    house_to_type = {"apartment": "I", "terraced house": "II",
+                     "semi-detached house": "II", "detached house": "II"}
+    for hid in map(str, ids):
+        row = matched_rows[hid]
+        record = (assignment_records or {}).get(hid)
+        if record is not None and record.get("selected_id_class"):
+            canonical = tr.canonical_building_id(record["selected_egid"])
+            components = tr.building_components(record, row)
+        else:
+            use = house_to_type.get(str(row.get("house_type") or "").strip().lower())
+            if use is None:
+                raise ValueError(
+                    f"{hid}: no assignment record and unmapped dwelling type "
+                    f"{row.get('house_type')!r}; cannot build GEAK context")
+            mapped, pflags = tr.normalize_period(row.get("qb_period"))
+            canonical = tr.canonical_building_id(str(row["qb_egid"]))
+            components = [{"use_class": use,
+                           "building_type": {"I": "MFH", "II": "SFH"}[use],
+                           "ratio": 1.0, "period_raw": row.get("qb_period"),
+                           "period_mapped": mapped,
+                           "flags": pflags + ["survey_dwelling_type_fallback"]}]
+        context[hid] = {"canonical_building_id": canonical,
+                        "components": components}
+    return context
 
 
 def prepare(*, data_root, output_dir, repo_root, count=20, households=None,
@@ -29,7 +73,11 @@ def prepare(*, data_root, output_dir, repo_root, count=20, households=None,
             base_seed=20261013, retain_full=False, priors=None,
             proportional_band_K=None, close_offset_K=None,
             room_feedback_alpha=None, feedback_reference_C=None,
-            hysteresis_half_band_K=None, building_assignments=None):
+            hysteresis_half_band_K=None, building_assignments=None,
+            thermal_recipe="legacy", thermal_seed=None, thermal_realizations=1,
+            equipment_recipe="legacy_qb_first_v1", qb_equipment_fallback=False,
+            schedule_spec=None,
+            evaluation_start="2025-01-15T00:00:00+01:00"):
     data_root, output_dir, repo_root = map(lambda p: Path(p).resolve(), (data_root, output_dir, repo_root))
     matrix_path = output_dir / "matrix.json"
     if output_dir.exists() and any(output_dir.iterdir()):
@@ -61,17 +109,68 @@ def prepare(*, data_root, output_dir, repo_root, count=20, households=None,
         raise ValueError("requested household has incomplete/invalid inputs")
     params = study_policy_parameters(**(policy_overrides or {}))
     preference = preference or PreferencePrior()
-    windows_raw = study_windows(warmup_days, evaluation_days)
-    a, e, f, b = [windows_raw[k] for k in
-                  ("evaluation_start_s", "event_start_s", "event_end_s", "evaluation_end_s")]
-    windows = {"evaluation": [a, b], "pre_event": [a, e], "event": [e, f], "recovery": [f, b]}
     tasks = []
     path_hashes = {str(data_root / p): digest for p, digest in audit["summary"]["source_hashes"].items()}
+    assignment_records = None
     if building_assignments is not None:
         building_assignments = Path(building_assignments).resolve()
         for filename in ("manifest.json", "assignments.json", "households_with_reassigned_qbuildings.csv"):
             path = building_assignments / filename
             path_hashes[str(path)] = sha256(path)
+        assignment_records = {str(r["household_id"]): r for r in
+            json.loads((building_assignments/"assignments.json").read_text())}
+    # --- matched rows + frozen physical/equipment/schedule profiles --------
+    from .cohort import load_household_rows, thermal_record
+    if building_assignments is not None:
+        from ..building_assignment import load_verified_bundle
+        matched_rows, _unresolved, _manifest = load_verified_bundle(
+            building_assignments, data_root)
+    else:
+        matched_rows = load_household_rows(data_root)
+    thermal_by_hid = {hid: thermal_record(matched_rows[hid], base_priors)
+                      for hid in ids}
+    tseed = _thermal_seed(base_seed, thermal_seed)
+    if thermal_recipe != "legacy":
+        building_context = _building_context(ids, matched_rows, assignment_records)
+    else:
+        building_context = {}
+    realization_ids = [f"t{i:03d}" for i in range(int(thermal_realizations))]
+    thermal_profiles = {}
+    for rid_t in realization_ids:
+        profile = tr.freeze_thermal_profile(
+            recipe=thermal_recipe, thermal_seed=tseed, realization_id=rid_t,
+            household_ids=ids, thermal_by_hid=thermal_by_hid,
+            building_context=building_context)
+        path = output_dir/"thermal_profiles"/f"{rid_t}.json"
+        tsha = tr.write_thermal_profile(profile, path)
+        thermal_profiles[rid_t] = dict(path=path, profile=profile, sha256=tsha)
+        path_hashes[str(path)] = sha256(path)
+    survey_rows = eqmod.load_survey_rows(data_root)
+    survey_map = eqmod.survey_by_household(inputs.crosswalk, survey_rows)
+    equipment_profile = eqmod.freeze_equipment_profile(
+        recipe=equipment_recipe, household_ids=ids,
+        matched_by_hid=matched_rows, survey_by_hid=survey_map,
+        priors=base_priors, qb_equipment_fallback=qb_equipment_fallback)
+    eq_path = output_dir/"equipment_profile.json"
+    eq_sha = eqmod.write_equipment_profile(equipment_profile, eq_path)
+    path_hashes[str(eq_path)] = sha256(eq_path)
+    sched_spec = dict(schedule_spec or {})
+    sched_spec.setdefault("recipe", "legacy_single_evening_v1")
+    sched_spec.setdefault("evaluation_start", evaluation_start)
+    sched_spec.setdefault("warmup_days", warmup_days)
+    sched_spec.setdefault("evaluation_days", evaluation_days)
+    schedule_profile = sched.compile_schedule(sched_spec)
+    sp_path = output_dir/"schedule_profile.json"
+    sp_sha = sched.write_schedule_profile(schedule_profile, sp_path)
+    path_hashes[str(sp_path)] = sha256(sp_path)
+    windows = {k: list(v) for k, v in schedule_profile["windows"].items()}
+    schedule_events = sched.dr_event_list(schedule_profile)
+    horizon_s = schedule_profile["horizon_s"]
+    eval_span_days = (horizon_s - warmup_days*86400 + 86399)//86400
+    # Single source of truth for the calendar anchor: the compiled schedule.
+    # The function argument only seeds the schedule spec; configs must use
+    # the schedule's own evaluation_start.
+    evaluation_start = schedule_profile["evaluation_start"]
     for path in (data_root/"derived/entity_crosswalk.csv", data_root/"derived/entity_crosswalk_verify.json",
                  data_root/"raw/households/hvac_flexibility_household_dataset.csv",
                  data_root/"raw/households/data_survey_for_llm.csv"):
@@ -90,30 +189,44 @@ def prepare(*, data_root, output_dir, repo_root, count=20, households=None,
         path_hashes[str(profile_path)] = sha256(profile_path)
         for spec in specs:
             sid = spec.scenario_id()
-            task_id = f"{variant}-{sid}-{rid}"
-            root = output_dir / "runs" / task_id
-            cfg = build_run_config(ids, profiles, spec.mode, rid, root,
-                data_root=data_root, dr_enabled=False, warmup_days=warmup_days,
-                evaluation_days=evaluation_days, decision_check_s=decision_check_s,
-                physics_substep_s=physics_substep_s, run_id=task_id,
-                initial_temperature_offset_K=initial_offset, policy_params=params,
-                base_seed=base_seed, priors=spec.priors_for(base_priors),
-                building_assignments=building_assignments)
-            dr = copy.deepcopy(cfg)
-            dr["closed_loop"]["dr_events"] = [{"event_id": "winter-evening-001",
-                "start_s": e, "end_s": f, "offered_delta_K": 2., "direction": "heating"}]
-            task = dict(task_id=task_id, scenario_id=sid, mode=spec.mode,
+            for t_r, tprof in thermal_profiles.items():
+                tag = f"-{t_r}" if len(thermal_profiles) > 1 else ""
+                task_id = f"{variant}-{sid}{tag}-{rid}"
+                root = output_dir / "runs" / task_id
+                cfg = build_run_config(ids, profiles, spec.mode, rid, root,
+                    data_root=data_root, dr_enabled=False, warmup_days=warmup_days,
+                    evaluation_days=eval_span_days, decision_check_s=decision_check_s,
+                    physics_substep_s=physics_substep_s, run_id=task_id,
+                    initial_temperature_offset_K=initial_offset, policy_params=params,
+                    base_seed=base_seed, priors=spec.priors_for(base_priors),
+                    building_assignments=building_assignments,
+                    thermal_overlay=tprof["profile"]["households"],
+                    equipment_profile=equipment_profile,
+                    equipment_scenario=spec.equipment_scenario or "observed",
+                    horizon_s=horizon_s, evaluation_start=evaluation_start)
+                dr = copy.deepcopy(cfg)
+                dr["closed_loop"]["dr_events"] = copy.deepcopy(schedule_events)
+                task = dict(task_id=task_id, scenario_id=sid, mode=spec.mode,
                         scenario=spec.to_dict(), replicate_id=rid,
                         household_ids=ids,
                         output_dir=str(root), windows=windows, repo_root=str(repo_root),
-                        variant=variant, retain_full=retain_full or replicate == 0)
-            for arm, config in (("no_dr", cfg), ("with_dr", dr)):
-                path = config_dir / f"{task_id}-{arm}.yaml"
-                path.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
-                task[f"{arm}_config"] = str(path)
-                task[f"{arm}_sha256"] = sha256(path)
-            task["task_sha256"] = hashlib.sha256(json.dumps(task, sort_keys=True).encode()).hexdigest()
-            tasks.append(task)
+                        variant=variant, retain_full=retain_full or replicate == 0,
+                        thermal_recipe=thermal_recipe, thermal_realization_id=t_r,
+                        thermal_profile_sha256=tprof["sha256"],
+                        thermal_profile=str(tprof["path"]),
+                        equipment_recipe=equipment_recipe,
+                        equipment_profile_sha256=eq_sha,
+                        equipment_profile=str(eq_path),
+                        schedule_recipe=schedule_profile["schedule_recipe"],
+                        schedule_profile_sha256=sp_sha,
+                        schedule_profile=str(sp_path))
+                for arm, config in (("no_dr", cfg), ("with_dr", dr)):
+                    path = config_dir / f"{task_id}-{arm}.yaml"
+                    path.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
+                    task[f"{arm}_config"] = str(path)
+                    task[f"{arm}_sha256"] = sha256(path)
+                task["task_sha256"] = hashlib.sha256(json.dumps(task, sort_keys=True).encode()).hexdigest()
+                tasks.append(task)
     source_hashes = {str(p.relative_to(repo_root)): sha256(p) for p in (repo_root/"src/urban_energy").rglob("*.py")}
     for relative in source_hashes:
         destination = output_dir / "source_snapshot" / relative
@@ -127,7 +240,15 @@ def prepare(*, data_root, output_dir, repo_root, count=20, households=None,
                   eligible_count=audit["summary"]["eligible_households"], selected_ids=ids,
                   sample_design="purposive carrier and thermal-inertia coverage; unweighted mechanism sample",
                   profile_version=profile_version, base_seed=base_seed,
-                  windows=windows, warmup_days=warmup_days, evaluation_days=evaluation_days,
+                  thermal_recipe=thermal_recipe, thermal_seed=tseed,
+                  thermal_realization_ids=realization_ids,
+                  equipment_recipe=equipment_recipe,
+                  equipment_scenarios=sorted({(s.equipment_scenario or "observed") for s in specs}),
+                    qb_equipment_fallback=bool(qb_equipment_fallback),
+                  schedule_recipe=schedule_profile["schedule_recipe"],
+                  thermal_profile_sha256={r: t["sha256"] for r, t in thermal_profiles.items()},
+                  equipment_profile_sha256=eq_sha, schedule_profile_sha256=sp_sha,
+                  windows=windows, warmup_days=warmup_days, evaluation_days=eval_span_days,
                   decision_check_s=decision_check_s, physics_substep_s=physics_substep_s,
                   seed_semantics="entity/replicate/category frozen once; event/hazard separate streams; common warmup checkpoint per pair",
                   retention="all-step compact series and metrics; complete raw trace only when retain_full; failures retained",
@@ -168,6 +289,23 @@ def main(argv=None):
     p.add_argument("--initial-offset-K", type=float, default=0.)
     p.add_argument("--hazard-multiplier", type=float, default=1.)
     p.add_argument("--retain-full", action="store_true")
+    p.add_argument("--thermal-recipe", choices=list(tr.THERMAL_RECIPES),
+                   default="legacy")
+    p.add_argument("--thermal-seed", type=int, default=None,
+                   help="separate physical-property seed (default base_seed+1000003)")
+    p.add_argument("--thermal-realizations", type=int, default=1)
+    p.add_argument("--equipment-recipe", choices=list(eqmod.EQUIPMENT_RECIPES),
+                   default="legacy_qb_first_v1")
+    p.add_argument("--qb-equipment-fallback", action="store_true",
+                   help="explicit opt-in: QB labels annotate missing survey equipment")
+    p.add_argument("--schedule-recipe", choices=list(sched.SCHEDULE_RECIPES),
+                   default="legacy_single_evening_v1")
+    p.add_argument("--event-days", type=int, default=None,
+                   help="daily_peak recipe: consecutive event days (default 7)")
+    p.add_argument("--post-event-observation-h", type=int, default=None,
+                   help="daily_peak recipe: observation tail after last event (default 72)")
+    p.add_argument("--evaluation-start", default="2025-01-15T00:00:00+01:00",
+                   help="local-midnight ISO datetime with offset")
     args = p.parse_args(argv)
     kwargs = vars(args)
     kwargs["scenarios"] = kwargs.pop("scenario")
@@ -184,6 +322,18 @@ def main(argv=None):
         lambda0_default_per_h=base["lambda0_default_per_h"]*multiplier,
         lambda0_by_activity={k:v*multiplier for k,v in base["lambda0_by_activity"].items()})
     kwargs["repo_root"] = Path(__file__).resolve().parents[3]
+    schedule_spec = {"recipe": kwargs.pop("schedule_recipe"),
+                     "evaluation_start": kwargs.pop("evaluation_start")}
+    if kwargs.get("event_days") is not None:
+        schedule_spec["event_days"] = kwargs.pop("event_days")
+    else:
+        kwargs.pop("event_days")
+    if kwargs.get("post_event_observation_h") is not None:
+        schedule_spec["post_event_observation_h"] = kwargs.pop(
+            "post_event_observation_h")
+    else:
+        kwargs.pop("post_event_observation_h")
+    kwargs["schedule_spec"] = schedule_spec
     print(prepare(**kwargs))
 
 

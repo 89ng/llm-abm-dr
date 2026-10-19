@@ -114,10 +114,19 @@ class TerminalScenario:
     proportional_band_K: float | None = None
     close_offset_K: float | None = None
     hysteresis_half_band_K: float | None = None
+    # Accounting-only equipment scenario: gas/oil/heat_pump replace the
+    # carrier list in BOTH arms; physics/control stay identical. "observed"
+    # (or None) uses the resolved survey carriers.
+    equipment_scenario: str | None = None
 
     def __post_init__(self) -> None:
         if self.mode not in MODES:
             raise ValueError(f"unknown equipment mode: {self.mode!r}")
+        if self.equipment_scenario is not None:
+            from .equipment import EQUIPMENT_SCENARIOS
+            if self.equipment_scenario not in EQUIPMENT_SCENARIOS:
+                raise ValueError(
+                    f"unknown equipment_scenario: {self.equipment_scenario!r}")
         for name in ("room_feedback_alpha", "feedback_reference_C",
                      "proportional_band_K", "close_offset_K",
                      "hysteresis_half_band_K"):
@@ -163,6 +172,8 @@ class TerminalScenario:
 
     def scenario_id(self) -> str:
         """Stable identity string; requires resolved mode-relevant fields."""
+        eq = (f"-eq{self.equipment_scenario}"
+              if self.equipment_scenario not in (None, "observed") else "")
         if self.mode == _PROP:
             missing = [
                 n for n in ("room_feedback_alpha", "feedback_reference_C",
@@ -176,13 +187,13 @@ class TerminalScenario:
                 f"{self.mode}-a{_num(self.room_feedback_alpha)}"
                 f"-tref{_num(self.feedback_reference_C)}"
                 f"-b{_num(self.proportional_band_K)}"
-                f"-o{_num(self.close_offset_K)}"
+                f"-o{_num(self.close_offset_K)}{eq}"
             )
         if self.mode == _HYST:
             if self.hysteresis_half_band_K is None:
                 raise ValueError("hysteresis scenario not resolved")
-            return f"{self.mode}-hb{_num(self.hysteresis_half_band_K)}"
-        return self.mode
+            return f"{self.mode}-hb{_num(self.hysteresis_half_band_K)}{eq}"
+        return f"{self.mode}{eq}"
 
     def to_dict(self) -> dict:
         return {k: v for k, v in asdict(self).items() if v is not None}
@@ -192,7 +203,8 @@ class TerminalScenario:
         return cls(mode=str(value["mode"]), **{
             k: value[k] for k in ("room_feedback_alpha", "feedback_reference_C",
                                   "proportional_band_K", "close_offset_K",
-                                  "hysteresis_half_band_K") if k in value})
+                                  "hysteresis_half_band_K",
+                                  "equipment_scenario") if k in value})
 
 
 _SCENARIO_KEYS = {
@@ -201,6 +213,7 @@ _SCENARIO_KEYS = {
     "b": "proportional_band_K", "band": "proportional_band_K",
     "o": "close_offset_K", "offset": "close_offset_K",
     "hb": "hysteresis_half_band_K",
+    "eq": "equipment_scenario",
 }
 
 
@@ -208,14 +221,15 @@ def parse_scenario(spec: str) -> TerminalScenario:
     """Parse ``mode[:k=v,k=v...]`` CLI specs, e.g.
     ``wcc_proportional_terminal:a=0.25,tref=20,b=2.5,o=1.25``."""
     mode, _, rest = spec.partition(":")
-    fields: dict[str, float] = {}
+    fields: dict[str, Any] = {}
     if rest:
         for item in rest.split(","):
             key, _, value = item.partition("=")
             field = _SCENARIO_KEYS.get(key.strip())
             if field is None or not value:
                 raise ValueError(f"unknown scenario parameter: {item!r}")
-            fields[field] = float(value)
+            fields[field] = (value if field == "equipment_scenario"
+                             else float(value))
     return TerminalScenario(mode=mode.strip(), **fields)
 
 
@@ -491,18 +505,31 @@ def build_run_config(household_ids: Sequence[str], frozen_profiles: Sequence[Any
                      base_seed: int=20261013,initial_temperature_offset_K: float=0.,
                      offered_delta_K: float=2.,event_start_hour: float=18.,event_duration_h: float=2.,
                      run_id: str | None=None,policy_params: dict | None=None,
-                     building_assignments=None) -> dict:
+                     building_assignments=None,
+                     thermal_overlay: Mapping[str,Mapping[str,Any]] | None=None,
+                     equipment_profile: Mapping[str,Any] | None=None,
+                     equipment_scenario: str="observed",
+                     dr_events: Sequence[Mapping[str,Any]] | None=None,
+                     horizon_s: int | None=None) -> dict:
     """Build a standard scenario + closed_loop mapping accepted by load_wiring.
 
     Both arms must receive the identical FrozenProfile objects. The caller
     records ``study_windows`` separately and forks the shared warmup checkpoint.
+
+    ``thermal_overlay`` (frozen thermal_profile households) replaces only
+    C_J_K; UA/capacity/building identity remain the strict mapping.
+    ``equipment_profile`` + ``equipment_scenario`` select the carrier list
+    (accounting-only counterfactuals apply identically to both arms).
+    ``dr_events`` supplies an explicitly compiled event list; when omitted
+    the historical single evening event is generated.
     """
     from .normalization import study_policy_parameters
+    from .equipment import effective_carriers
     mode=EquipmentMode(equipment_mode).value
     if warmup_days<0 or evaluation_days<1:raise ValueError("invalid study duration")
     if decision_check_s<=0 or 900%decision_check_s:raise ValueError("decision grid must divide900s so presence duration is conserved")
     if offered_delta_K<0:raise ValueError("offered_delta_K must be non-negative")
-    if event_start_hour<0 or event_duration_h<=0 or event_start_hour+event_duration_h>evaluation_days*24:
+    if dr_events is None and (event_start_hour<0 or event_duration_h<=0 or event_start_hour+event_duration_h>evaluation_days*24):
         raise ValueError("DR event outside evaluation horizon")
     evaluation_dt=datetime.fromisoformat(evaluation_start)
     if evaluation_dt.tzinfo is None:raise ValueError("evaluation_start must include UTC offset")
@@ -528,6 +555,18 @@ def build_run_config(household_ids: Sequence[str], frozen_profiles: Sequence[Any
         for key in ("T_pref_C","comfort_low_C","comfort_high_C"):
             if person[key]!=policy[key]:raise ValueError(f"{hid}: policy/evaluation reference mismatch:{key}")
         thermal=thermal_record(rows[hid],priors)
+        if thermal_overlay is not None:
+            overlay=thermal_overlay[hid]
+            thermal["C_J_K"]=overlay["C_J_K"]
+            thermal["c_source"]=overlay.get("sources",{}).get("C_J_K","thermal_profile")
+        if equipment_profile is not None:
+            eq_res=equipment_profile["households"][hid]
+            if not eq_res["included_in_equipped_experiment"]:
+                raise ValueError(f"{hid}: equipment:{eq_res['status']}; excluded from heating study")
+            carriers=effective_carriers(eq_res,equipment_scenario,priors or EngineeringPriors())
+            thermal["carriers"]=carriers
+            thermal["equipment_status"]=eq_res["status"]
+            thermal["equipment_scenario"]=equipment_scenario
         if building_assignments is not None:
             # Only the building reference follows the new proxy. Frozen traits,
             # preferences, event parameters and RNG identities stay unchanged.
@@ -537,12 +576,17 @@ def build_run_config(household_ids: Sequence[str], frozen_profiles: Sequence[Any
                 policy["building_id"] = thermal["building_id"]
         persons.append(person);policy_profiles.append(policy)
         permissions[person["person_id"]]=["request_local_setpoint","accept_dr","decline_dr","withdraw_dr"]
+        psource="strict_survey_qbuildings_C_UA;"+(priors or EngineeringPriors()).version
+        if thermal_overlay is not None:
+            psource+=";thermal_profile:"+str(thermal.get("c_source","thermal_profile"))
+        if equipment_profile is not None:
+            psource+=f";equipment:{equipment_profile.get('equipment_recipe')}:{thermal.get('equipment_status')}:{equipment_scenario}"
         households.append({"household_id":hid,"building_id":thermal["building_id"],
             "building_group_verified":False,"C_J_K":thermal["C_J_K"],"UA_W_K":thermal["UA_W_K"],
             "initial_temperature_C":person["T_pref_C"]+initial_temperature_offset_K,
             "initial_target_C":person["T_pref_C"],"heating_capacity_W":thermal["heating_capacity_W"],
             "heating_source":thermal["carriers"][0]["carrier"],"cooling_enabled":False,
-            "parameter_source":"strict_survey_qbuildings_C_UA;"+(priors or EngineeringPriors()).version})
+            "parameter_source":psource})
         overrides[hid]={"carriers":thermal["carriers"],"area_m2":thermal["area_m2"],
             "heating_capacity_source":thermal["heating_capacity_source"],
             "local_setpoint_effective":mode!="wcc_fixed_terminal",
@@ -550,11 +594,14 @@ def build_run_config(household_ids: Sequence[str], frozen_profiles: Sequence[Any
             "solar_aperture_factor":0.0}
     if len({h["household_id"] for h in households})!=len(households):raise ValueError("duplicate selection")
     windows=study_windows(warmup_days,evaluation_days,event_start_hour,event_duration_h)
+    horizon=horizon_s if horizon_s is not None else windows["evaluation_end_s"]
+    if horizon<=warmup_days*86400:raise ValueError("horizon must exceed warmup")
+    tile_days=max(warmup_days+evaluation_days,(horizon+86399)//86400)
     sid=run_id or f"parameterized-{mode}-{replicate_id}"
     scenario={"schema_version":"0.1","run_id":sid,"mode":"offline",
         "calendar_start":(evaluation_dt-timedelta(days=warmup_days)).isoformat(),
         "calendar_timezone":"Europe/Zurich","id_namespace":"verified_household_crosswalk_v1",
-        "horizon_s":windows["evaluation_end_s"],"decision_check_s":decision_check_s,
+        "horizon_s":horizon,"decision_check_s":decision_check_s,
         "physics_substep_s":physics_substep_s,"thermal_model":"rc_1r1c","equipment_mode":mode,
         "behavior_source":"archived_trace","resident_policy":"survey_feedback_v0",
         "seed_spec":{"replicate_id":replicate_id,"base_seed":base_seed,
@@ -565,11 +612,12 @@ def build_run_config(household_ids: Sequence[str], frozen_profiles: Sequence[Any
     wiring={"policy":{"kind":"survey_feedback_v0","profiles":policy_profiles,
         "params":policy_params if policy_params is not None else study_policy_parameters()},
         "source":{"kind":"hvac15min","path":str(Path(data_root)/"raw/households"/TRACE_FILE),
-            "household_ids":list(map(str,household_ids)),"tile_days":warmup_days+evaluation_days,
+            "household_ids":list(map(str,household_ids)),"tile_days":tile_days,
             "expand_to_members":False,"day_origin_s":0,"source_run_id":"hvac15min_one_day_tiled_study_v1"},
         "weather":{"solar":"off"},"household_overrides":overrides,
-        "dr_events":[{"event_id":"winter-evening-001","start_s":windows["event_start_s"],
-            "end_s":windows["event_end_s"],"offered_delta_K":offered_delta_K,"direction":"heating"}] if dr_enabled else []}
+        "dr_events":[dict(e) for e in dr_events] if dr_events is not None else
+            ([{"event_id":"winter-evening-001","start_s":windows["event_start_s"],
+            "end_s":windows["event_end_s"],"offered_delta_K":offered_delta_K,"direction":"heating"}] if dr_enabled else [])}
     return {"scenario":scenario,"closed_loop":wiring,"outputs_dir":str(output_dir)}
 
 

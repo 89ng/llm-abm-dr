@@ -104,6 +104,14 @@ def rebranch(matrix_path, output_dir, decision_check_s=300):
         shutil.copytree(matrix_path.parent/name, output_dir/name)
     for name in ("category_audit.json", "policy_parameters.json"):
         shutil.copyfile(matrix_path.parent/name, output_dir/name)
+    # Frozen v2 profiles follow the rebanched matrix and stay hash-bound.
+    if (matrix_path.parent/"thermal_profiles").is_dir():
+        shutil.copytree(matrix_path.parent/"thermal_profiles",
+                        output_dir/"thermal_profiles")
+    for name in ("equipment_profile.json", "schedule_profile.json"):
+        src = matrix_path.parent/name
+        if src.exists():
+            shutil.copyfile(src, output_dir/name)
     matrix["initialization_matrix"] = str(matrix_path.resolve())
     matrix["warmup_decision_check_s"] = original["decision_check_s"]
     matrix["decision_check_s"] = decision_check_s

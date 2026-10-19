@@ -79,6 +79,9 @@ def _resolve_task(task, base_dir):
         return str(p if p.is_absolute() else (base / p).resolve())
     for key in ("output_dir", "no_dr_config", "with_dr_config", "repo_root"):
         task[key] = rel(task[key])
+    for key in ("thermal_profile", "equipment_profile", "schedule_profile"):
+        if task.get(key):
+            task[key] = rel(task[key])
     shared = task.get("shared_warmup")
     if shared:
         shared["checkpoint"] = rel(shared["checkpoint"])
@@ -86,6 +89,144 @@ def _resolve_task(task, base_dir):
         if shared.get("portable_weather"):
             shared["portable_weather"]["path"] = rel(shared["portable_weather"]["path"])
     return task
+
+
+def _config_signature(cfg):
+    """Everything that defines warmup physics and context.
+
+    Horizon, decision grid and output path are the only legal differences
+    between a shared-warmup source config and the evaluation config that
+    forks it. Effective C/H/P, carriers, conversion assumptions, event
+    list, policy profiles and input paths are all bound by this signature.
+    """
+    signature = copy.deepcopy(cfg)
+    signature["scenario"]["horizon_s"] = None
+    signature["scenario"]["decision_check_s"] = None
+    signature["outputs_dir"] = None
+    # Input *paths* may be spelled differently after relocation; identity is
+    # bound by content hashes (input_hashes/checkpoint weather sha256), not
+    # by path spelling. Everything else must match exactly.
+    weather = signature["scenario"].get("weather") or {}
+    if "epw_path" in weather:
+        weather["epw_path"] = None
+    source = signature["closed_loop"].get("source") or {}
+    if "path" in source:
+        source["path"] = None
+    return signature
+
+
+def _verify_warmup_compatible(warm_cfg, eval_cfg):
+    if _config_signature(warm_cfg) != _config_signature(eval_cfg):
+        raise ValueError(
+            "shared warmup physics/context differs from the evaluation "
+            "configuration; a changed C/H/P, carrier, controller or input "
+            "requires a new warmup")
+
+
+def _verify_task_profiles(task, configs):
+    """Bind frozen thermal/equipment/schedule profiles to the arm configs.
+
+    Older matrices carry no profile fields: they keep running through the
+    explicit historical compatibility path (returned as ``None``).
+    """
+    if not task.get("thermal_profile_sha256"):
+        return None
+    from .thermal_recipes import load_thermal_profile
+    from .equipment import load_equipment_profile, effective_carriers
+    from .schedule import load_schedule_profile, dr_event_list
+    from .cohort import EngineeringPriors
+    tprof = load_thermal_profile(task["thermal_profile"],
+                                 task["thermal_profile_sha256"])
+    eprof = load_equipment_profile(task["equipment_profile"],
+                                   task["equipment_profile_sha256"])
+    sprof = load_schedule_profile(task["schedule_profile"],
+                                  task["schedule_profile_sha256"])
+    if (tprof["thermal_recipe"] != task["thermal_recipe"]
+            or tprof["thermal_realization_id"] != task["thermal_realization_id"]):
+        raise ValueError("task thermal identity differs from frozen profile")
+    if eprof["equipment_recipe"] != task["equipment_recipe"]:
+        raise ValueError("task equipment identity differs from frozen profile")
+    if sprof["schedule_recipe"] != task["schedule_recipe"]:
+        raise ValueError("task schedule identity differs from frozen profile")
+    if set(tprof["households"]) != set(map(str, task["household_ids"])) \
+            or set(eprof["households"]) != set(map(str, task["household_ids"])):
+        raise ValueError("profile household coverage differs from task")
+    eq_scenario = (task.get("scenario") or {}).get("equipment_scenario") or "observed"
+    priors = EngineeringPriors()
+    expected_events = dr_event_list(sprof)
+    for arm, cfg in configs.items():
+        scenario, wiring = cfg["scenario"], cfg["closed_loop"]
+        if scenario["horizon_s"] != sprof["horizon_s"]:
+            raise ValueError(f"{arm}: horizon differs from frozen schedule")
+        actual_events = wiring.get("dr_events") or []
+        wanted = expected_events if arm == "with_dr" else []
+        if [dict(e) for e in actual_events] != wanted:
+            raise ValueError(f"{arm}: event list differs from frozen schedule")
+        for h in scenario["households"]:
+            hid = h["household_id"]
+            rec = tprof["households"].get(hid)
+            for field in ("C_J_K", "UA_W_K", "heating_capacity_W", "building_id"):
+                if h.get(field) != rec.get(field):
+                    raise ValueError(
+                        f"{arm}:{hid}:{field} differs from frozen thermal profile")
+            expected = effective_carriers(
+                eprof["households"][hid], eq_scenario, priors)
+            actual = (wiring.get("household_overrides", {})
+                      .get(hid, {}).get("carriers") or [])
+            if actual != expected:
+                raise ValueError(
+                    f"{arm}:{hid}: carriers differ from frozen equipment profile")
+    return dict(thermal=tprof, equipment=eprof, schedule=sprof)
+
+
+def _event_ledger(arm_dir, task, configs, checkpoints, profiles):
+    """Per-event participation/execution/restoration + full-cycle accounting."""
+    ledger = {"task_id": task["task_id"],
+              "scenario_id": task.get("scenario_id", task["mode"]),
+              "thermal_recipe": task.get("thermal_recipe"),
+              "thermal_realization_id": task.get("thermal_realization_id"),
+              "schedule_recipe": task.get("schedule_recipe"),
+              "events": []}
+    parts = (checkpoints.get("with_dr") or {}).get("dr_sessions", {}).get("parts", {})
+    csv_path = Path(arm_dir) / "events.csv"
+    if csv_path.exists():
+        with csv_path.open(newline="", encoding="utf-8") as handle:
+            event_rows = list(__import__("csv").DictReader(handle))
+    else:
+        event_rows = []
+    events = (profiles["schedule"]["events"] if profiles else
+              [dict(event_id=e.get("event_id"), start_s=e.get("start_s"),
+                    end_s=e.get("end_s"))
+               for e in configs["with_dr"]["closed_loop"].get("dr_events", [])])
+    for spec in events:
+        ev_id = spec["event_id"]
+        window_events = [r for r in event_rows if r.get("event_id") == ev_id]
+        relevant_parts = {k: v for k, v in parts.items() if v.get("event_id") == ev_id}
+        ledger["events"].append({
+            "event_id": ev_id, "start_s": spec["start_s"], "end_s": spec["end_s"],
+            "occurrence_date": spec.get("occurrence_date"),
+            "offer_actions": [
+                {"request_id": r.get("request_id"), "action": r.get("action"),
+                 "household_id": r.get("household_id"), "status": r.get("status"),
+                 "executed": r.get("executed"), "reason": r.get("reason")}
+                for r in window_events],
+            "accepted": sum(1 for r in window_events
+                            if r.get("action") == "accept_dr" and r.get("status") == "accepted"),
+            "declined": sum(1 for r in window_events
+                            if r.get("action") == "decline_dr" and r.get("status") == "accepted"),
+            "withdrawn": sum(1 for r in window_events
+                             if r.get("action") == "withdraw_dr" and r.get("status") == "accepted"),
+            "apply_executed": sum(1 for r in window_events
+                                  if r.get("reason") == "dr_participation" and r.get("executed")),
+            "restore_executed": sum(1 for r in window_events
+                                    if r.get("reason") == "dr_revoke" and r.get("executed")),
+            "session_parts": [
+                {"part": k, "status": v.get("status"),
+                 "control_state": v.get("control_state"),
+                 "restore_state": v.get("restore_state")}
+                for k, v in sorted(relevant_parts.items())],
+        })
+    return ledger
 
 
 def run_pair(task, *, base_dir=None):
@@ -129,6 +270,7 @@ def run_pair(task, *, base_dir=None):
         compare["closed_loop"]["dr_events"] = []
         if no != compare:
             raise ValueError("paired configs differ beyond the DR event list")
+        profiles = _verify_task_profiles(task, configs)
         warm_s = task["windows"]["evaluation"][0]
         warm = copy.deepcopy(no)
         warm["scenario"]["horizon_s"] = warm_s
@@ -168,6 +310,13 @@ def run_pair(task, *, base_dir=None):
             if sha256(source_cfg) != shared["config_sha256"]:
                 raise ValueError("shared warmup configuration changed")
             shutil.copyfile(source_cfg, work / "warmup_config.yaml")
+            # The checkpoint may only be reused when the recorded warmup
+            # configuration carries the same effective physics and context —
+            # identical run identity alone is not sufficient (v2 joint-identity
+            # guard: changed C/H/P, carriers, profiles or inputs require a new
+            # warmup even when run_id and a recomputed hash agree).
+            source_warm = yaml.safe_load(Path(shared["config"]).read_text())
+            _verify_warmup_compatible(source_warm, warm)
             warm_status = dict(status="completed", energy_balance_violations=0, steps=0)
             result["warmup_reused_from"] = shared
         else:
@@ -199,10 +348,19 @@ def run_pair(task, *, base_dir=None):
                                        initial_checkpoint=checkpoint)
             result["raw_trace_bytes"] += retain_trace(arm_dir, full=task.get("retain_full", False))
             result[f"{arm}_steps"] = status["steps"]
+        identity = {k: task.get(k) for k in
+                    ("thermal_recipe", "thermal_realization_id",
+                     "thermal_profile_sha256", "equipment_recipe",
+                     "equipment_profile_sha256", "schedule_recipe",
+                     "schedule_profile_sha256")
+                    if task.get(k) is not None}
+        identity["equipment_scenario"] = (task.get("scenario") or {}).get(
+            "equipment_scenario") or "observed"
         pairs = pair_metrics(metrics["no_dr"], metrics["with_dr"], metadata=dict(
             task_id=task["task_id"], scenario_id=task.get("scenario_id", task["mode"]),
             mode=task["mode"],
-            replicate_id=task["replicate_id"], variant=task.get("variant", "main")))
+            replicate_id=task["replicate_id"], variant=task.get("variant", "main"),
+            **identity))
         # Mechanical paired invariants before promotion to the result table.
         for row in pairs:
             if abs(row["delta_non_hvac_kWh"]) > 1e-10:
@@ -224,6 +382,28 @@ def run_pair(task, *, base_dir=None):
                                  residual_storage_kWh=h["C_J_K"]*delta/3.6e6,
                                  recovery_censored=abs(delta) > 0.1))
         save_json(root / "recovery_endpoints.json", recovery)
+        ledger = _event_ledger(work / "with_dr", task, configs, checkpoints, profiles)
+        # Full-cycle check: non-overlapping partitions must sum exactly to the
+        # whole-evaluation energy; end-of-period stored-energy difference is
+        # recorded per household in recovery_endpoints.json.
+        partition = (profiles["schedule"]["partitions"] if profiles else
+                     [w for w in task["windows"] if w not in ("evaluation",)]
+                     if task.get("schedule_recipe") != "legacy_single_evening_v1"
+                     else ["pre_event", "event", "recovery"])
+        for hid in task["household_ids"]:
+            part_rows = [r for r in pairs
+                         if r["household_id"] == str(hid) and r["window"] in partition]
+            eval_row = next(r for r in pairs
+                            if r["household_id"] == str(hid) and r["window"] == "evaluation")
+            for key in ("thermal_kWh", "hvac_final_kWh"):
+                summed = sum(r[f"{arm}_{key}"] for r in part_rows for arm in ("no_dr", "dr"))
+                whole = sum(eval_row[f"{arm}_{key}"] for arm in ("no_dr", "dr"))
+                if abs(summed - whole) > 1e-8:
+                    raise ValueError(f"{hid}:{key}: window partition does not close")
+        ledger["full_cycle_check"] = dict(partition=partition,
+                                          status="closed")
+        save_json(root / "event_ledger.json", ledger)
+        result["event_ledger"] = str(root / "event_ledger.json")
         result.update(status="completed", paired_rows=len(pairs),
                       elapsed_wall_s=time.perf_counter()-started,
                       household_steps=len(task["household_ids"])*sum(result[k] for k in

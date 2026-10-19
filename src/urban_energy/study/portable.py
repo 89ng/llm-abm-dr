@@ -85,8 +85,15 @@ def _verified_building_assignments(matrix, source_dir, data_root):
                 by_id={r["household_id"]: r for r in records})
 
 
-def _runtime_profile_values(profiles, config, assignment):
-    """Permit only declared building_id changes, checked against physical inputs."""
+def _runtime_profile_values(profiles, config, assignment,
+                            thermal_profile=None):
+    """Permit only declared building_id/C changes, checked against inputs.
+
+    ``thermal_profile`` (the frozen, hash-bound artifact) is the ONLY allowed
+    source of a C override: C_J_K must match the profile exactly while
+    UA_W_K, heating_capacity_W and building_id stay bound to the verified
+    source rows. Any other physical drift rejects the export.
+    """
     expected = copy.deepcopy(profiles)
     if assignment is not None:
         households = {h["household_id"]: h for h in config["scenario"]["households"]}
@@ -97,8 +104,16 @@ def _runtime_profile_values(profiles, config, assignment):
             row = assignment["rows"][hid]
             physical = thermal_record(row)
             actual = households[hid]
-            for key in ("building_id", "C_J_K", "UA_W_K", "heating_capacity_W"):
-                if actual.get(key) != physical[key]:
+            checks = ("building_id", "C_J_K", "UA_W_K", "heating_capacity_W")
+            for key in checks:
+                want = physical[key]
+                if key == "C_J_K" and thermal_profile is not None:
+                    entry = thermal_profile["households"].get(hid)
+                    if entry is None or entry["C_J_K"] != actual.get(key):
+                        raise ValueError(
+                            f"C override not bound by frozen thermal profile: {hid}")
+                    continue
+                if actual.get(key) != want:
                     raise ValueError(f"corrected building config differs from verified assignment: {hid}:{key}")
             for field in ("policy_profile", "scenario_person"):
                 if "building_id" in profile[field]:
@@ -161,6 +176,22 @@ def _verify_frozen(matrix, source_dir, data_root, assignment=None):
             path = _bound_path(task[f"{arm}_config"], source_dir)
             if sha256(path) != task[f"{arm}_sha256"]:
                 raise ValueError(f"frozen {arm} config changed: {path}")
+        # Frozen v2 profiles: verify content hashes and internal consistency
+        # before trusting them as the C-override source.
+        task_thermal = None
+        if task.get("thermal_profile_sha256"):
+            from .thermal_recipes import load_thermal_profile
+            from .equipment import load_equipment_profile
+            from .schedule import load_schedule_profile
+            task_thermal = load_thermal_profile(
+                _bound_path(task["thermal_profile"], source_dir),
+                task["thermal_profile_sha256"])
+            load_equipment_profile(
+                _bound_path(task["equipment_profile"], source_dir),
+                task["equipment_profile_sha256"])
+            load_schedule_profile(
+                _bound_path(task["schedule_profile"], source_dir),
+                task["schedule_profile_sha256"])
         profile_path = source_dir / "profiles" / f"{task['replicate_id']}.json"
         if profile_path.exists():
             profile_verification[profile_path.name] = (
@@ -171,7 +202,8 @@ def _verify_frozen(matrix, source_dir, data_root, assignment=None):
             profiles = json.loads(profile_path.read_text())
             for arm in ("no_dr", "with_dr"):
                 config = yaml.safe_load(_bound_path(task[f"{arm}_config"], source_dir).read_text())
-                expected = _runtime_profile_values(profiles, config, assignment)
+                expected = _runtime_profile_values(profiles, config, assignment,
+                                                   thermal_profile=task_thermal)
                 if ([p["policy_profile"] for p in expected] != config["closed_loop"]["policy"]["profiles"]
                         or [p["scenario_person"] for p in expected] != config["scenario"]["persons"]):
                     raise ValueError(f"frozen profile/config mismatch: {profile_path}:{arm}")
@@ -249,11 +281,12 @@ def export_portable(matrix_path, output_dir, *, data_root):
         raise ValueError("portable activity export is empty")
 
     # frozen profiles / cohort manifest (analysis + identity) --------------
-    for name in ("profiles", "cohort"):
+    for name in ("profiles", "cohort", "thermal_profiles"):
         src = source_dir / name
         if src.is_dir():
             shutil.copytree(src, output_dir / name)
-    for name in ("category_audit.json", "policy_parameters.json"):
+    for name in ("category_audit.json", "policy_parameters.json",
+                 "equipment_profile.json", "schedule_profile.json"):
         src = source_dir / name
         if src.exists():
             shutil.copyfile(src, output_dir / name)
@@ -292,6 +325,10 @@ def export_portable(matrix_path, output_dir, *, data_root):
                               encoding="utf-8")
             task[f"{arm}_config"] = f"configs/{target.name}"
             task[f"{arm}_sha256"] = sha256(target)
+        for field in ("thermal_profile", "equipment_profile", "schedule_profile"):
+            if task.get(field):
+                task[field] = str(Path(task[field]).relative_to(source_dir)) \
+                    if Path(task[field]).is_absolute() else task[field]
         if task.get("shared_warmup"):
             shared = dict(task["shared_warmup"])
             warm_dir = output_dir / "warmups" / task["task_id"]
@@ -346,6 +383,13 @@ def export_portable(matrix_path, output_dir, *, data_root):
     for profile in sorted((output_dir / "profiles").glob("*.json")) \
             if (output_dir / "profiles").is_dir() else []:
         bundle["input_hashes"][f"profiles/{profile.name}"] = sha256(profile)
+    for profile in sorted((output_dir / "thermal_profiles").glob("*.json")) \
+            if (output_dir / "thermal_profiles").is_dir() else []:
+        bundle["input_hashes"][f"thermal_profiles/{profile.name}"] = sha256(profile)
+    for name in ("equipment_profile.json", "schedule_profile.json"):
+        path = output_dir / name
+        if path.exists():
+            bundle["input_hashes"][name] = sha256(path)
     save_json(output_dir / "matrix.json", bundle)
 
     (output_dir / "requirements-cpu.txt").write_text(CPU_REQUIREMENTS, encoding="utf-8")
