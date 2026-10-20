@@ -31,12 +31,16 @@ def _thermal_seed(base_seed: int, thermal_seed) -> int:
     return int(base_seed) + 1_000_003
 
 
-def _building_context(ids, matched_rows, assignment_records):
+def _building_context(ids, matched_rows, assignment_records,
+                      allow_dwelling_fallback=False):
     """Per-household canonical building components for the GEAK recipes.
 
     Prefers the verified assignment record (id_class/ratio aligned to
-    qb_period). Without a bundle the survey dwelling type supplies an
-    explicit flagged fallback: Apartment->MFH, house types->SFH.
+    qb_period). A GEAK recipe requires repaired-match use evidence; without
+    a bundle, an unapproved survey-dwelling-type fallback is only available
+    behind an explicit opt-in and is always flagged. Each context also
+    carries the raw source evidence (ERA, H signature, match record hash)
+    that the frozen profile must record (spec §5/§8).
     """
     context = {}
     house_to_type = {"apartment": "I", "terraced house": "II",
@@ -44,10 +48,56 @@ def _building_context(ids, matched_rows, assignment_records):
     for hid in map(str, ids):
         row = matched_rows[hid]
         record = (assignment_records or {}).get(hid)
+        evidence = {
+            "qb_egid": row.get("qb_egid"),
+            "qb_period": row.get("qb_period"),
+            "qb_area_era_m2": row.get("qb_area_era_m2"),
+            "qb_thermal_transmittance_signature_kW_m2_K":
+                row.get("qb_thermal_transmittance_signature_kW_m2_K"),
+        }
         if record is not None and record.get("selected_id_class"):
             canonical = tr.canonical_building_id(record["selected_egid"])
-            components = tr.building_components(record, row)
+            try:
+                components = tr.building_components(record, row)
+            except ValueError as exc:
+                # Unaligned composite evidence cannot be parameterised by
+                # the GEAK recipes. Record the rejection explicitly instead
+                # of aborting the whole cohort; prepare excludes these ids
+                # (or fails loudly when they were requested by name).
+                context[hid] = {
+                    "canonical_building_id": canonical,
+                    "components": [],
+                    "rejected": True,
+                    "rejection_reason": str(exc),
+                    "row_evidence": evidence,
+                    "source_record": {
+                        "selected_egid": record.get("selected_egid"),
+                        "selected_id_class": record.get("selected_id_class"),
+                        "selected_use_ratio": record.get("selected_use_ratio"),
+                        "match_status": record.get("status")
+                                        or record.get("match_status"),
+                    },
+                    "match_origin": "verified_assignment_record"}
+                continue
+            source_record = {
+                "selected_egid": record.get("selected_egid"),
+                "selected_id_class": record.get("selected_id_class"),
+                "selected_use_ratio": record.get("selected_use_ratio"),
+                "match_status": record.get("status")
+                                  or record.get("match_status"),
+            }
+            source_record["record_sha256"] = hashlib.sha256(
+                json.dumps(source_record, sort_keys=True,
+                           default=str).encode()).hexdigest()
+            match_origin = "verified_assignment_record"
         else:
+            if not allow_dwelling_fallback:
+                raise ValueError(
+                    f"{hid}: GEAK recipe requires a verified assignment "
+                    "record (selected_id_class); survey dwelling-type "
+                    "fallback is not an approved default strategy "
+                    "(spec §4.5) — pass allow_dwelling_fallback=True to "
+                    "use the flagged fallback")
             use = house_to_type.get(str(row.get("house_type") or "").strip().lower())
             if use is None:
                 raise ValueError(
@@ -60,14 +110,21 @@ def _building_context(ids, matched_rows, assignment_records):
                            "ratio": 1.0, "period_raw": row.get("qb_period"),
                            "period_mapped": mapped,
                            "flags": pflags + ["survey_dwelling_type_fallback"]}]
+            source_record = {"record_sha256": None,
+                             "match_status": "unverified_survey_fallback"}
+            match_origin = "survey_dwelling_type_fallback_explicit_optin"
         context[hid] = {"canonical_building_id": canonical,
-                        "components": components}
+                        "components": components,
+                        "row_evidence": evidence,
+                        "source_record": source_record,
+                        "match_origin": match_origin}
     return context
 
 
 def prepare(*, data_root, output_dir, repo_root, count=20, households=None,
             replicates=10, modes=None, scenarios=None, warmup_days=7,
             evaluation_days=3, decision_check_s=900, physics_substep_s=60,
+            warmup_decision_check_s=None,
             variant="main", preference=None, policy_overrides=None,
             initial_offset=0., profile_version="predicted",
             base_seed=20261013, retain_full=False, priors=None,
@@ -76,9 +133,17 @@ def prepare(*, data_root, output_dir, repo_root, count=20, households=None,
             hysteresis_half_band_K=None, building_assignments=None,
             thermal_recipe="legacy", thermal_seed=None, thermal_realizations=1,
             equipment_recipe="legacy_qb_first_v1", qb_equipment_fallback=False,
+            unknown_strategy="thermal_only_unknown",
+            strict_final_energy=False,
             schedule_spec=None,
             evaluation_start="2025-01-15T00:00:00+01:00"):
     data_root, output_dir, repo_root = map(lambda p: Path(p).resolve(), (data_root, output_dir, repo_root))
+    if unknown_strategy not in ("thermal_only_unknown",
+                                "strict_final_energy"):
+        raise ValueError(f"unknown_strategy {unknown_strategy!r} must be "
+                         "thermal_only_unknown or strict_final_energy")
+    strict_final_energy = bool(
+        strict_final_energy or unknown_strategy == "strict_final_energy")
     matrix_path = output_dir / "matrix.json"
     if output_dir.exists() and any(output_dir.iterdir()):
         raise FileExistsError(f"output directory is not empty; choose a new directory: {output_dir}")
@@ -102,7 +167,9 @@ def prepare(*, data_root, output_dir, repo_root, count=20, households=None,
     if len({s.scenario_id() for s in specs}) != len(specs):
         raise ValueError("duplicate scenario_id in requested scenarios")
     audit = audit_cohort(data_root, output_dir / "cohort", priors=base_priors,
-                         building_assignments=building_assignments)
+                         building_assignments=building_assignments,
+                         equipment_recipe=equipment_recipe,
+                         qb_equipment_fallback=qb_equipment_fallback)
     inputs = load_inputs(data_root)
     ids = list(map(str, households)) if households else select_representative_households(audit, count)
     if not ids or not set(ids).issubset(audit["summary"]["eligible_ids"]):
@@ -121,10 +188,12 @@ def prepare(*, data_root, output_dir, repo_root, count=20, households=None,
             json.loads((building_assignments/"assignments.json").read_text())}
     # --- matched rows + frozen physical/equipment/schedule profiles --------
     from .cohort import load_household_rows, thermal_record
+    unresolved_match_ids: set | None = None
     if building_assignments is not None:
         from ..building_assignment import load_verified_bundle
         matched_rows, _unresolved, _manifest = load_verified_bundle(
             building_assignments, data_root)
+        unresolved_match_ids = {str(x) for x in _unresolved}
     else:
         matched_rows = load_household_rows(data_root)
     thermal_by_hid = {hid: thermal_record(matched_rows[hid], base_priors)
@@ -132,8 +201,27 @@ def prepare(*, data_root, output_dir, repo_root, count=20, households=None,
     tseed = _thermal_seed(base_seed, thermal_seed)
     if thermal_recipe != "legacy":
         building_context = _building_context(ids, matched_rows, assignment_records)
+        rejected = {h: c["rejection_reason"] for h, c in
+                    building_context.items() if c.get("rejected")}
+        if rejected:
+            if households is not None:
+                raise ValueError(
+                    f"requested households rejected by {thermal_recipe} "
+                    f"thermal inputs: {sorted(rejected)}")
+            # Ambiguous composite evidence excludes the household from the
+            # GEAK-parameterised cohort; the rejection is recorded rather
+            # than silently parameterised.
+            ids = [h for h in ids if h not in rejected]
+            if not ids:
+                raise ValueError(
+                    "no household survives GEAK thermal-input validation")
+            thermal_by_hid = {h: v for h, v in thermal_by_hid.items()
+                              if h in ids}
+            building_context = {h: c for h, c in building_context.items()
+                                if not c.get("rejected")}
     else:
         building_context = {}
+        rejected = {}
     realization_ids = [f"t{i:03d}" for i in range(int(thermal_realizations))]
     thermal_profiles = {}
     for rid_t in realization_ids:
@@ -150,7 +238,9 @@ def prepare(*, data_root, output_dir, repo_root, count=20, households=None,
     equipment_profile = eqmod.freeze_equipment_profile(
         recipe=equipment_recipe, household_ids=ids,
         matched_by_hid=matched_rows, survey_by_hid=survey_map,
-        priors=base_priors, qb_equipment_fallback=qb_equipment_fallback)
+        priors=base_priors, qb_equipment_fallback=qb_equipment_fallback,
+        unresolved_match_ids=unresolved_match_ids,
+        strict_final_energy=strict_final_energy)
     eq_path = output_dir/"equipment_profile.json"
     eq_sha = eqmod.write_equipment_profile(equipment_profile, eq_path)
     path_hashes[str(eq_path)] = sha256(eq_path)
@@ -158,7 +248,14 @@ def prepare(*, data_root, output_dir, repo_root, count=20, households=None,
     sched_spec.setdefault("recipe", "legacy_single_evening_v1")
     sched_spec.setdefault("evaluation_start", evaluation_start)
     sched_spec.setdefault("warmup_days", warmup_days)
-    sched_spec.setdefault("evaluation_days", evaluation_days)
+    if sched_spec["recipe"] == "legacy_single_evening_v1":
+        sched_spec.setdefault("evaluation_days", evaluation_days)
+    elif evaluation_days is not None and \
+            schedule_spec and "evaluation_days" in schedule_spec:
+        # Caller explicitly combined evaluation_days with a derived-horizon
+        # recipe: let the compiler reject contradictions instead of
+        # silently ignoring the argument.
+        sched_spec.setdefault("evaluation_days", evaluation_days)
     schedule_profile = sched.compile_schedule(sched_spec)
     sp_path = output_dir/"schedule_profile.json"
     sp_sha = sched.write_schedule_profile(schedule_profile, sp_path)
@@ -206,6 +303,16 @@ def prepare(*, data_root, output_dir, repo_root, count=20, households=None,
                     horizon_s=horizon_s, evaluation_start=evaluation_start)
                 dr = copy.deepcopy(cfg)
                 dr["closed_loop"]["dr_events"] = copy.deepcopy(schedule_events)
+                # Bind every config to the frozen schedule so a later
+                # warmup-reuse check can prove which schedule produced
+                # the checkpoint — identical-looking configs without this
+                # binding can never share a warmup.
+                schedule_identity = {
+                    "recipe": schedule_profile["schedule_recipe"],
+                    "profile_sha256": sp_sha}
+                for arm_config in (cfg, dr):
+                    arm_config["closed_loop"]["schedule_identity"] = \
+                        dict(schedule_identity)
                 task = dict(task_id=task_id, scenario_id=sid, mode=spec.mode,
                         scenario=spec.to_dict(), replicate_id=rid,
                         household_ids=ids,
@@ -219,7 +326,9 @@ def prepare(*, data_root, output_dir, repo_root, count=20, households=None,
                         equipment_profile=str(eq_path),
                         schedule_recipe=schedule_profile["schedule_recipe"],
                         schedule_profile_sha256=sp_sha,
-                        schedule_profile=str(sp_path))
+                        schedule_profile=str(sp_path),
+                        warmup_decision_check_s=(
+                            warmup_decision_check_s or decision_check_s))
                 for arm, config in (("no_dr", cfg), ("with_dr", dr)):
                     path = config_dir / f"{task_id}-{arm}.yaml"
                     path.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
@@ -243,6 +352,8 @@ def prepare(*, data_root, output_dir, repo_root, count=20, households=None,
                   thermal_recipe=thermal_recipe, thermal_seed=tseed,
                   thermal_realization_ids=realization_ids,
                   equipment_recipe=equipment_recipe,
+                  unknown_strategy=("strict_final_energy" if strict_final_energy
+                                    else "thermal_only_unknown"),
                   equipment_scenarios=sorted({(s.equipment_scenario or "observed") for s in specs}),
                     qb_equipment_fallback=bool(qb_equipment_fallback),
                   schedule_recipe=schedule_profile["schedule_recipe"],
@@ -253,6 +364,8 @@ def prepare(*, data_root, output_dir, repo_root, count=20, households=None,
                   seed_semantics="entity/replicate/category frozen once; event/hazard separate streams; common warmup checkpoint per pair",
                   retention="all-step compact series and metrics; complete raw trace only when retain_full; failures retained",
                   assumptions=dict(preference=preference.__dict__, initial_offset_K=initial_offset))
+    if rejected:
+        matrix["thermal_rejected_ids"] = dict(sorted(rejected.items()))
     if building_assignments is not None:
         matrix["building_assignments"] = str(building_assignments)
     save_json(matrix_path, matrix)
@@ -278,8 +391,14 @@ def main(argv=None):
     p.add_argument("--feedback-reference-C", type=float, default=None)
     p.add_argument("--hysteresis-half-band-K", type=float, default=None)
     p.add_argument("--warmup-days", type=int, default=7)
-    p.add_argument("--evaluation-days", type=int, default=3)
+    p.add_argument("--evaluation-days", type=int, default=None,
+                   help="legacy recipe evaluation span (default 3); an "
+                        "explicit value combined with a derived-horizon "
+                        "schedule recipe is rejected if inconsistent")
     p.add_argument("--decision-check-s", type=int, default=900)
+    p.add_argument("--warmup-decision-check-s", type=int, default=None,
+                   help="decision grid used for the warmup segment "
+                        "(default: same as evaluation grid)")
     p.add_argument("--physics-substep-s", type=int, default=60)
     p.add_argument("--variant", default="main")
     p.add_argument("--profile-version", choices=("predicted", "raw"), default="predicted")
@@ -298,6 +417,12 @@ def main(argv=None):
                    default="legacy_qb_first_v1")
     p.add_argument("--qb-equipment-fallback", action="store_true",
                    help="explicit opt-in: QB labels annotate missing survey equipment")
+    p.add_argument("--unknown-strategy",
+                   choices=("thermal_only_unknown", "strict_final_energy"),
+                   default="thermal_only_unknown",
+                   help="thermal_only_unknown keeps unresolved equipment on "
+                        "delivered-heat equivalents with final energy "
+                        "unavailable; strict_final_energy refuses prepare")
     p.add_argument("--schedule-recipe", choices=list(sched.SCHEDULE_RECIPES),
                    default="legacy_single_evening_v1")
     p.add_argument("--event-days", type=int, default=None,
@@ -322,8 +447,14 @@ def main(argv=None):
         lambda0_default_per_h=base["lambda0_default_per_h"]*multiplier,
         lambda0_by_activity={k:v*multiplier for k,v in base["lambda0_by_activity"].items()})
     kwargs["repo_root"] = Path(__file__).resolve().parents[3]
-    schedule_spec = {"recipe": kwargs.pop("schedule_recipe"),
+    recipe = kwargs.pop("schedule_recipe")
+    schedule_spec = {"recipe": recipe,
                      "evaluation_start": kwargs.pop("evaluation_start")}
+    if kwargs["evaluation_days"] is None:
+        kwargs.pop("evaluation_days")
+    elif recipe != "legacy_single_evening_v1":
+        # Let the compiler reject a conflicting explicit evaluation_days.
+        schedule_spec["evaluation_days"] = kwargs.pop("evaluation_days")
     if kwargs.get("event_days") is not None:
         schedule_spec["event_days"] = kwargs.pop("event_days")
     else:

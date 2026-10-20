@@ -99,10 +99,86 @@ def ordered_scenarios(matrix, rows):
 
 BLUE, RED, GREY = "#245b85", "#bd4b37", "#697680"
 CARRIER_COLORS = dict(zip(CARRIERS, ("#007c91", "#b48a2c", "#8a5b41", "#926bae", "#51945b", "#d48152", "#626a75")))
-NUMERIC_METRICS = ("thermal_kWh", "hvac_final_kWh", "non_hvac_kWh",
+NUMERIC_METRICS = ("thermal_kWh", "hvac_final_kWh", "hvac_final_known_kWh",
+    "non_hvac_kWh",
     *[f"hvac_{c}_kWh" for c in CARRIERS], "occupied_cold_degree_hours",
     "occupied_hot_degree_hours", "occupied_degree_hours", "uncomfortable_occupied_s",
     "ordinary_requests", "ordinary_applied", "capacity_limited_h", "mean_temperature_C")
+
+
+def analysis_windows(matrix):
+    """Window names to analyze, read from the frozen schedule — never the
+    legacy 'event/recovery' enumeration. Synthetic unions are appended."""
+    windows = list((matrix.get("windows") or {}).keys())
+    if len([w for w in windows
+            if w != "event" and is_event_window(w)]) > 1:
+        windows.append("event_union")
+    return windows
+
+
+def is_event_window(name):
+    return name == "event" or name.startswith("event_")
+
+
+def _window_order_key(name):
+    """Chronological sort key for schedule window names: event_i, gap_i,
+    day_i order by their index; everything else sorts by name."""
+    head, _, tail = name.partition("_")
+    if head in ("event", "gap", "day") and tail.isdigit():
+        return (head, int(tail))
+    return ("", name)
+
+
+def _union_pair_rows(rows, union_members, durations=None):
+    """Synthesize one paired row per (task, household) over a non-
+    contiguous union of windows. Energies, comfort integrals and counts
+    add; mean temperature is duration-weighted (never an average of
+    averages); null final energy stays null; boundary temperatures use
+    the first member's start and the last member's end."""
+    grouped = defaultdict(list)
+    for r in rows:
+        if r["window"] in union_members:
+            grouped[(r["task_id"], r["household_id"])].append(r)
+    out = []
+    sum_keys = [k for k in NUMERIC_METRICS if k != "mean_temperature_C"]
+    for (tid, hid), members in grouped.items():
+        members.sort(key=lambda r: _window_order_key(r["window"]))
+        m0 = members[0]
+        row = {k: m0[k] for k in
+               ("task_id", "household_id", "scenario_id", "mode",
+                "replicate_id", "variant")}
+        row["window"] = "event_union"
+        total_s = sum((durations or {}).get(r["window"], 0.0)
+                      for r in members)
+        def _val(v):
+            return 0.0 if v in (None, "", "None") else float(v)
+        for arm in ("no_dr", "dr"):
+            for key in sum_keys:
+                vals = [r.get(f"{arm}_{key}") for r in members]
+                row[f"{arm}_{key}"] = (None if any(v in (None, "", "None")
+                                                   for v in vals)
+                                       else sum(_val(v) for v in vals))
+            if total_s > 0 and any(f"{arm}_mean_temperature_C" in r
+                                   for r in members):
+                num = sum(_val(r.get(f"{arm}_mean_temperature_C"))
+                          * (durations or {}).get(r["window"], 0.0)
+                          for r in members)
+                row[f"{arm}_mean_temperature_C"] = num / total_s
+            for stat, pick in (("window_start_temperature_C",
+                                lambda ms: ms[0]),
+                               ("window_end_temperature_C",
+                                lambda ms: ms[-1])):
+                key = f"{arm}_{stat}"
+                value = pick(members).get(key)
+                if value not in (None, "", "None"):
+                    row[key] = float(value)
+        for key in sum_keys + ["mean_temperature_C"]:
+            a, b = row.get(f"no_dr_{key}"), row.get(f"dr_{key}")
+            row[f"delta_{key}"] = (None if a in (None, "", "None")
+                                          or b in (None, "", "None")
+                                   else float(b) - float(a))
+        out.append(row)
+    return out
 
 
 def read_csv(path):
@@ -117,6 +193,10 @@ def read_csv(path):
 def numeric(row, key, default=0.):
     value = row.get(key)
     return default if value in (None, "", "None") else float(value)
+
+
+def _val(v):
+    return 0.0 if v in (None, "", "None") else float(v)
 
 
 def distribution(values):
@@ -147,15 +227,44 @@ def load_completed(matrix_path):
             raise ValueError(f"completed task fingerprint differs: {tid}")
         tasks[tid], results[tid] = task, result
         task_rows = read_csv(result["pair_metrics"])
+        # Legacy v1 metrics lack the explicit known/available fields:
+        # every recorded final energy was implicitly accountable, so the
+        # known equivalent is the recorded total.
+        if task_rows and "no_dr_hvac_final_known_kWh" not in task_rows[0]:
+            for r in task_rows:
+                for arm in ("no_dr", "dr"):
+                    r[f"{arm}_hvac_final_known_kWh"] = r.get(
+                        f"{arm}_hvac_final_kWh", "0") or "0"
+                    r[f"{arm}_hvac_final_available"] = "True"
+                    r[f"{arm}_hvac_final_unavailable_reason"] = ""
+                a, b = (r.get(f"{arm}_hvac_final_kWh")
+                        for arm in ("no_dr", "dr"))
+                r["delta_hvac_final_known_kWh"] = (
+                    "" if a in (None, "", "None") or b in (None, "", "None")
+                    else float(b) - float(a))
         if any(r["task_id"] != tid for r in task_rows):
             raise ValueError(f"metrics task identity differs: {tid}")
         expected={(str(hid),window) for hid in task["household_ids"] for window in task["windows"]}
         if {(r["household_id"],r["window"]) for r in task_rows} != expected:
             raise ValueError(f"metrics household/window coverage differs: {tid}")
-        required={f"{arm}_{key}" for arm in ("no_dr","dr","delta") for key in NUMERIC_METRICS}
+        # hvac_final_kWh may be legitimately null for households whose
+        # resolved carrier is not accountable; every other metric must be
+        # present and non-empty.
+        nullable = {"hvac_final_kWh"}
+        required = {f"{arm}_{key}" for arm in ("no_dr","dr","delta")
+                    for key in NUMERIC_METRICS if key not in nullable}
         if any(not required.issubset(r) or any(r[k] in (None, "") for k in required) for r in task_rows):
             raise ValueError(f"missing numerical metric fields: {tid}")
         rows.extend(task_rows)
+    # Synthesize union rows over event windows for repeated-event
+    # schedules; legacy single-event studies keep their contiguous
+    # 'event' window only.
+    event_members = [w for w in (matrix.get("windows") or {})
+                     if w != "event" and is_event_window(w)]
+    if len(event_members) > 1:
+        durations = {w: float(e - s)
+                     for w, (s, e) in (matrix.get("windows") or {}).items()}
+        rows.extend(_union_pair_rows(rows, event_members, durations))
     if not results:
         raise ValueError("no completed pairs are available for analysis")
     unique = {(r["task_id"], r["household_id"], r["window"]) for r in rows}
@@ -174,15 +283,26 @@ def summarize(matrix, tasks, results, rows, statuses, carriers):
         spec = specs.get(mode) or {"mode": _PROP if mode.startswith(_PROP) else mode}
         output = {"windows": {}, "carriers": {},
                   "scenario": spec, "label": scenario_label(spec, spec.get("mode", mode))}
-        for window in ("evaluation", "pre_event", "event", "recovery"):
+        for window in analysis_windows(matrix):
             subset = grouped[mode, window]
-            output["windows"][window] = {key: {
-                arm: distribution([numeric(r, f"{arm}_{key}") for r in subset])
-                for arm in ("no_dr", "dr", "delta")}
-                for key in NUMERIC_METRICS}
+            output["windows"][window] = {}
+            for key in NUMERIC_METRICS:
+                stats = {}
+                for arm in ("no_dr", "dr", "delta"):
+                    values = [r.get(f"{arm}_{key}") for r in subset]
+                    present = [v for v in values if v not in (None, "", "None")]
+                    if len(present) != len(values):
+                        # null final-energy rows: distribution over the
+                        # known subset plus an explicit denominator
+                        stats[arm] = distribution([_val(v) for v in present])
+                        stats[arm]["n_total"] = len(values)
+                        stats[arm]["n_unavailable"] = len(values) - len(present)
+                    else:
+                        stats[arm] = distribution([_val(v) for v in values])
+                output["windows"][window][key] = stats
             # Separate stochastic-repeat variation of the selected-cohort mean
             # from variation of each household's mean effect across repeats.
-            for key in ("thermal_kWh","hvac_final_kWh","hvac_electricity_kWh","occupied_degree_hours"):
+            for key in ("thermal_kWh","hvac_final_known_kWh","hvac_electricity_kWh","occupied_degree_hours"):
                 for grouping,label in (("replicate_id","between_replicate_mean_delta"),
                                        ("household_id","between_household_mean_delta")):
                     means=[]
@@ -193,21 +313,39 @@ def summarize(matrix, tasks, results, rows, statuses, carriers):
         output["households"] = len({r["household_id"] for r in evaluation})
         output["replicates"] = len({r["replicate_id"] for r in evaluation})
         output["household_replicate_pairs"] = len(evaluation)
+        # Households whose resolved carrier is not accountable report
+        # null final energy. Energy direction claims use the known
+        # subset only, and the denominator is reported explicitly.
+        known = [r for r in evaluation
+                 if str(r.get("dr_hvac_final_available")) in
+                 ("True", "true", "1")]
+        known_ids = {r["household_id"] for r in known}
+        all_ids = {r["household_id"] for r in evaluation}
+        output["final_energy_coverage"] = {
+            "known_households": len(known_ids),
+            "total_households": len(all_ids),
+            "known_pairs": len(known),
+            "total_pairs": len(evaluation),
+            "unknown_household_ids": sorted(all_ids - known_ids),
+        }
         output["adverse_outcomes"] = {
-            "higher_total_final_energy_pairs": sum(numeric(r, "delta_hvac_final_kWh") > 1e-8 for r in evaluation),
+            "energy_denominator_pairs": len(known),
+            "higher_total_final_energy_pairs": sum(numeric(r, "delta_hvac_final_kWh") > 1e-8 for r in known),
             "higher_occupied_discomfort_pairs": sum(numeric(r, "delta_occupied_degree_hours") > 1e-8 for r in evaluation),
             "lower_energy_and_higher_discomfort_pairs": sum(
                 numeric(r, "delta_hvac_final_kWh") < -1e-8 and numeric(r, "delta_occupied_degree_hours") > 1e-8
-                for r in evaluation),
-            "unchanged_energy_pairs": sum(abs(numeric(r, "delta_hvac_final_kWh")) <= 1e-8 for r in evaluation),
+                for r in known),
+            "unchanged_energy_pairs": sum(abs(numeric(r, "delta_hvac_final_kWh")) <= 1e-8 for r in known),
         }
         for carrier in CARRIERS:
             subset = [r for r in evaluation if carriers.get(r["household_id"], "unknown") == carrier]
+            known = [r for r in subset if r["delta_hvac_final_kWh"]
+                     not in (None, "", "None")]
             output["carriers"][carrier] = {
                 "households": len({r["household_id"] for r in subset}), "pairs": len(subset),
-                "absolute_final_kWh": {arm: distribution([numeric(r, f"{arm}_hvac_final_kWh") for r in subset]) for arm in ("no_dr", "dr")},
-                "delta_final_kWh": distribution([numeric(r, "delta_hvac_final_kWh") for r in subset]),
-                "delta_electricity_kWh": distribution([numeric(r, "delta_hvac_electricity_kWh") for r in subset]),
+                "absolute_final_kWh": {arm: distribution([numeric(r, f"{arm}_hvac_final_kWh") for r in known]) for arm in ("no_dr", "dr")},
+                "delta_final_kWh": distribution([numeric(r, "delta_hvac_final_kWh") for r in known]),
+                "delta_electricity_kWh": distribution([numeric(r, "delta_hvac_electricity_kWh") for r in known]),
             }
         counts = {key: int(sum(numeric(r, key) for r in evaluation)) for key in
             ("dr_accepted", "dr_declined", "dr_withdrawn", "dr_apply_executed",
@@ -321,7 +459,9 @@ def plot_household(matrix, tasks, results, rows, out, plt):
     selected_config = yaml.safe_load(Path(task["with_dr_config"]).read_text())
     components = selected_config["closed_loop"]["household_overrides"][hid]["carriers"]
     carrier_label = "+".join(c["carrier"] for c in components)
-    start, end = matrix["windows"]["event"]
+    event_windows = [w for w in matrix["windows"] if is_event_window(w)]
+    start = min(matrix["windows"][w][0] for w in event_windows)
+    end = max(matrix["windows"][w][1] for w in event_windows)
     series = {arm: [r for r in read_csv(Path(result["attempt_dir"])/arm/"timeseries.csv.gz")
                     if r["household_id"] == hid] for arm in ("no_dr", "with_dr")}
     events = [r for r in read_csv(Path(result["attempt_dir"])/"with_dr/events.csv") if r["household_id"] == hid]
@@ -375,9 +515,11 @@ def plot_household(matrix, tasks, results, rows, out, plt):
         labels.add(label)
     axes[3].set_yticks([.25,.85,1.35,1.9], ["At home", "Limited", "Device", "Decision"])
     axes[3].set_ylim(-.1,2.2)
-    axes[3].set_xlabel(f"Hours from DR start (shaded interval = {(end-start)/3600:g}-hour event)")
+    axes[3].set_xlabel(f"Hours from DR start (shaded interval spans {(end-start)/3600:g} h of events)")
     for ax in axes:
-        ax.axvspan(0,(end-start)/3600,color="#ead9be",alpha=.35,zorder=-1)
+        for w in event_windows:
+            ws,we = matrix["windows"][w]
+            ax.axvspan((ws-start)/3600,(we-start)/3600,color="#ead9be",alpha=.35,zorder=-1)
         ax.set_xlim(lo,hi)
         ax.legend(loc="upper right", fontsize=8, ncol=3)
     selection_caption = ("Selection: preferred alpha = 1 proportional-WCC scenario; executed DR with resident adjustment where available."
@@ -418,7 +560,9 @@ def plot_reduction(matrix,tasks,results,rows,out,plt):
     fig,axes = plt.subplots(3,len(modes),figsize=(max(7,4.4*len(modes)),10),squeeze=False)
     fig.suptitle("How much is reduced during DR, and how much returns afterward?",fontsize=16,x=.05,ha="left",y=.995)
     aggregate = aggregate_series(tasks,results)
-    start,end = matrix["windows"]["event"]
+    event_windows = [w for w in matrix["windows"] if is_event_window(w)]
+    start = min(matrix["windows"][w][0] for w in event_windows)
+    end = max(matrix["windows"][w][1] for w in event_windows)
     for column,mode in enumerate(modes):
         axes[0,column].set_title(scenario_label(specs.get(mode), mode),fontsize=11,pad=12)
         for arm,color,label in (("no_dr",BLUE,"No DR"),("with_dr",RED,"DR")):
@@ -429,14 +573,25 @@ def plot_reduction(matrix,tasks,results,rows,out,plt):
                 axes[k,column].step(x,[vals[t][k] for t in grid],where="pre",color=color,lw=1.5,label=label)
         for k,label in ((0,"Heat (kW thermal / hh)"),(1,"HVAC electricity (kW / hh)")):
             ax=axes[k,column]
-            ax.axvspan(0,(end-start)/3600,color="#ead9be",alpha=.55,zorder=0)
-            ax.set_xlabel("Hours from DR start")
+            for w in event_windows:
+                ws,we = matrix["windows"][w]
+                ax.axvspan((ws-start)/3600,(we-start)/3600,color="#ead9be",alpha=.55,zorder=0)
+            ax.set_xlabel("Hours from first DR event start")
             ax.set_xlim((matrix["windows"]["evaluation"][0]-start)/3600,(matrix["windows"]["evaluation"][1]-start)/3600)
             ax.set_ylabel(label if column==0 else "")
             ax.legend(fontsize=8,loc="upper right")
         ax=axes[2,column]
         vals=[]
-        for window,sign in (("event",-1),("recovery",1),("evaluation",-1)):
+        # Event windows: the union row for repeated-event schedules or
+        # the contiguous legacy 'event' window; post-event recovery is
+        # whichever window follows the last event.
+        event_row = "event_union" if "event_union" in {
+            r["window"] for r in rows} else "event"
+        recovery_row = ("post_recovery" if "post_recovery"
+                        in matrix["windows"] else "recovery")
+        eval_hours = (matrix["windows"]["evaluation"][1] -
+                      matrix["windows"]["evaluation"][0]) / 3600
+        for window,sign in ((event_row,-1),(recovery_row,1),("evaluation",-1)):
             subset=[r for r in rows if scenario_key(r)==mode and r["window"]==window]
             vals.append([sign*numeric(r,"delta_thermal_kWh") for r in subset])
         bp=ax.boxplot(vals,positions=[0,1,2],widths=.4,patch_artist=True,showfliers=False)
@@ -446,7 +601,7 @@ def plot_reduction(matrix,tasks,results,rows,out,plt):
             jitter=np.linspace(-.13,.13,len(values)) if len(values)>1 else [0]
             ax.scatter(i+np.asarray(jitter),values,s=8,alpha=.35,color=GREY,zorder=2)
         ax.axhline(0,color=GREY,lw=.8)
-        ax.set_xticks([0,1,2],["Event heat\nreduction","Post-event\nextra heat",f"{matrix['evaluation_days']*24:g} h heat\ndifference"])
+        ax.set_xticks([0,1,2],["Event heat\nreduction","Post-event\nextra heat",f"{eval_hours:g} h heat\ndifference"])
         ax.set_ylabel("Paired heat (kWh thermal / hh)" if column==0 else "")
     for row_axes in axes:
         lower=min(ax.get_ylim()[0] for ax in row_axes)
@@ -463,6 +618,7 @@ def plot_heterogeneity(matrix,rows,carriers,out,plt):
     specs = scenario_specs(matrix)
     modes=ordered_scenarios(matrix, rows)
     evaluation=[r for r in rows if r["window"]=="evaluation"]
+    eval_hours=(matrix["windows"]["evaluation"][1]-matrix["windows"]["evaluation"][0])/3600
     fig,axes=plt.subplots(3,len(modes),figsize=(max(7,4.4*len(modes)),15),squeeze=False,
                           gridspec_kw={"height_ratios":[1.15,1.15,1]})
     fig.suptitle("Which households save energy, and which experience more discomfort?",fontsize=16,x=.05,ha="left",y=.995)
@@ -485,18 +641,24 @@ def plot_heterogeneity(matrix,rows,carriers,out,plt):
             axes[1,column].scatter([dr_comfort],[y],color=RED,s=23,marker="x")
             carrier=carriers.get(hid,"unknown")
             all_carriers.add(carrier)
-            x=[numeric(r,"delta_hvac_final_kWh") for r in hrows]
-            q=[numeric(r,"delta_occupied_degree_hours") for r in hrows]
-            axes[2,column].scatter(x,q,color=CARRIER_COLORS[carrier],s=12,alpha=.25)
-            axes[2,column].scatter([np.mean(x)],[np.mean(q)],color=CARRIER_COLORS[carrier],s=42,
-                                  edgecolors="white",linewidths=.7,zorder=3)
+            # Pairs with null final energy are not plotted at (0, q):
+            # no-energy-claim rows stay visible in the window summary but
+            # never pollute the energy-discomfort scatter.
+            known=[r for r in hrows if r["delta_hvac_final_kWh"]
+                   not in (None,"","None")]
+            x=[numeric(r,"delta_hvac_final_kWh") for r in known]
+            q=[numeric(r,"delta_occupied_degree_hours") for r in known]
+            if x:
+                axes[2,column].scatter(x,q,color=CARRIER_COLORS[carrier],s=12,alpha=.25)
+                axes[2,column].scatter([np.mean(x)],[np.mean(q)],color=CARRIER_COLORS[carrier],s=42,
+                                      edgecolors="white",linewidths=.7,zorder=3)
         axes[0,column].set_yticks(range(len(ids)),ids,fontsize=8)
         axes[0,column].set_ylabel("Household ID")
-        axes[0,column].set_xlabel(f"Delivered heat over {matrix['evaluation_days']*24:g} h (kWh thermal)")
+        axes[0,column].set_xlabel(f"Delivered heat over {eval_hours:g} h (kWh thermal)")
         axes[0,column].legend(fontsize=8)
         axes[1,column].set_yticks(range(len(ids)),ids,fontsize=8)
         axes[1,column].set_ylabel("Household ID")
-        axes[1,column].set_xlabel(f"Occupied discomfort over {matrix['evaluation_days']*24:g} h (K·h)")
+        axes[1,column].set_xlabel(f"Occupied discomfort over {eval_hours:g} h (K·h)")
         axes[2,column].axhline(0,color=GREY,lw=.8)
         axes[2,column].axvline(0,color=GREY,lw=.8)
         axes[2,column].set_xlabel("DR − no DR final HVAC energy (kWh)\n← lower energy | higher energy →")
@@ -623,7 +785,24 @@ def analyze(matrix_path,output_dir=None,plots=True):
     out=Path(output_dir) if output_dir else matrix_path.parent/"analysis"
     out.mkdir(parents=True,exist_ok=True)
     matrix,tasks,results,rows,statuses=load_completed(matrix_path)
-    carriers={r["household_id"]:r["carrier"] for r in read_csv(matrix_path.parent/"cohort/cohort_manifest.csv")}
+    # Carrier grouping uses the EFFECTIVE resolved carrier (post survey-
+    # primary parsing and equipment scenario), not the stale raw-cohort
+    # label; legacy manifests without the resolved column fall back to
+    # their declared carrier.
+    manifest = read_csv(matrix_path.parent/"cohort/cohort_manifest.csv")
+    carriers={r["household_id"]:r.get("resolved_carrier") or r["carrier"]
+              for r in manifest}
+    techs={r["household_id"]:r.get("resolved_technology","")
+           for r in manifest}
+    statuses_map={r["household_id"]:r.get("resolved_status","")
+                  for r in manifest}
+    equipment_profile = json.loads(
+        (matrix_path.parent/"equipment_profile.json").read_text()
+    ) if (matrix_path.parent/"equipment_profile.json").exists() else {}
+    eh = equipment_profile.get("households", {})
+    equip_rows = ({str(k): v for k, v in eh.items()}
+                  if isinstance(eh, dict)
+                  else {r["household_id"]: r for r in eh})
     summary=summarize(matrix,tasks,results,rows,statuses,carriers)
     if plots:
         plt=configure_plots()

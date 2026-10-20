@@ -27,13 +27,37 @@ PROFILE_SCHEMA = "schedule_profile_v1"
 DEFAULT_TZ = "Europe/Zurich"
 
 
-def _parse_local_midnight(value: str) -> datetime:
+def _parse_local_midnight(value: str, tz: ZoneInfo) -> datetime:
     dt = datetime.fromisoformat(value)
     if dt.tzinfo is None:
         raise ValueError("evaluation_start must include a UTC offset")
     if (dt.hour, dt.minute, dt.second, dt.microsecond) != (0, 0, 0, 0):
         raise ValueError("evaluation_start must be local midnight")
-    return dt
+    # The declared offset must be the offset the IANA zone actually carries
+    # on that local date — 2025-01-15T00:00+00:00 is not a Europe/Zurich
+    # midnight and must not be silently accepted.
+    local = datetime(dt.year, dt.month, dt.day, tzinfo=tz)
+    if dt.utcoffset() != local.utcoffset():
+        raise ValueError(
+            f"evaluation_start offset {dt.utcoffset()} does not match "
+            f"{tz} on {dt.date()} (expected {local.utcoffset()})")
+    return local
+
+
+def _check_local_time(local: datetime, tz: ZoneInfo, label: str) -> None:
+    """Reject nonexistent or ambiguous local wall times (DST edges)."""
+    utc = ZoneInfo("UTC")
+    if local.fold != 0:
+        raise ValueError(f"{label}: ambiguous local time {local} "
+                         "(fold=1 is not a supported schedule input)")
+    back0 = local.astimezone(utc).astimezone(tz)
+    if (back0.hour, back0.minute, back0.day) != \
+            (local.hour, local.minute, local.day):
+        raise ValueError(f"{label}: nonexistent local time {local} "
+                         "(inside a DST spring-forward gap)")
+    if local.utcoffset() != local.replace(fold=1).utcoffset():
+        raise ValueError(f"{label}: ambiguous local time {local} "
+                         "(inside a DST fall-back overlap)")
 
 
 def compile_schedule(spec: Mapping[str, Any]) -> dict[str, Any]:
@@ -58,11 +82,17 @@ def compile_schedule(spec: Mapping[str, Any]) -> dict[str, Any]:
     if recipe not in SCHEDULE_RECIPES:
         raise ValueError(f"unknown schedule_recipe {recipe!r}")
     tz = ZoneInfo(spec.get("timezone") or DEFAULT_TZ)
-    evaluation_start = _parse_local_midnight(str(spec["evaluation_start"]))
+    evaluation_start = _parse_local_midnight(
+        str(spec["evaluation_start"]), tz)
     warmup_days = int(spec.get("warmup_days", 0))
     if warmup_days < 0:
         raise ValueError("warmup_days must be non-negative")
-    calendar_start = evaluation_start - timedelta(days=warmup_days)
+    # Local-date arithmetic, not fixed-offset subtraction: a warmup window
+    # crossing a DST transition keeps calendar midnights, not 86400s steps.
+    calendar_day = evaluation_start.date() - timedelta(days=warmup_days)
+    calendar_start = datetime(calendar_day.year, calendar_day.month,
+                              calendar_day.day, tzinfo=tz)
+    _check_local_time(calendar_start, tz, "calendar_start")
     anchor_utc = calendar_start.astimezone(ZoneInfo("UTC"))
 
     def to_elapsed(local_dt: datetime) -> int:
@@ -72,7 +102,9 @@ def compile_schedule(spec: Mapping[str, Any]) -> dict[str, Any]:
 
     events: list[dict[str, Any]] = []
     windows: dict[str, list[int]] = {}
-    eval_start_s = warmup_days * 86400
+    # The warmup span is local-midnight to local-midnight; across a DST
+    # transition it is not exactly warmup_days*86400 physical seconds.
+    eval_start_s = to_elapsed(evaluation_start)
     if recipe == "legacy_single_evening_v1":
         evaluation_days = int(spec.get("evaluation_days", 3))
         start_hour = float(spec.get("event_start_hour", 18.0))
@@ -82,6 +114,8 @@ def compile_schedule(spec: Mapping[str, Any]) -> dict[str, Any]:
             raise ValueError("legacy event outside evaluation horizon")
         start_local = evaluation_start + timedelta(hours=start_hour)
         end_local = start_local + timedelta(hours=duration_h)
+        _check_local_time(start_local, tz, "event_start")
+        _check_local_time(end_local, tz, "event_end")
         e, f = to_elapsed(start_local), to_elapsed(end_local)
         events.append(dict(
             event_id="winter-evening-001",
@@ -107,6 +141,17 @@ def compile_schedule(spec: Mapping[str, Any]) -> dict[str, Any]:
         tail_h = int(spec.get("post_event_observation_h", 72))
         if days < 1 or not (0 <= start_hour < end_hour <= 24) or tail_h < 0:
             raise ValueError("invalid daily_peak schedule parameters")
+        if "evaluation_days" in spec:
+            # The horizon is derived (day-1 00:00 to last event end + tail);
+            # a conflicting caller-supplied evaluation_days must error,
+            # never be ignored.
+            provided = float(spec["evaluation_days"])
+            expected = ((days - 1) * 24 + end_hour + tail_h) / 24
+            if abs(provided - expected) > 1e-9:
+                raise ValueError(
+                    f"evaluation_days={provided} conflicts with the "
+                    f"compiled daily_peak horizon {expected} days; remove "
+                    "the argument or make it consistent")
         delta = float(spec.get("offered_delta_K", 2.0))
         direction = str(spec.get("direction", "heating"))
         cursor = eval_start_s
@@ -116,10 +161,13 @@ def compile_schedule(spec: Mapping[str, Any]) -> dict[str, Any]:
             windows["pre_event"] = [eval_start_s, None]  # to first event start
         for i in range(days):
             day = evaluation_start.date() + timedelta(days=i)
+            end_day = day if end_hour < 24 else day + timedelta(days=1)
             start_local = datetime(day.year, day.month, day.day,
                                    start_hour, tzinfo=tz)
-            end_local = datetime(day.year, day.month, day.day,
-                                 end_hour, tzinfo=tz)
+            end_local = datetime(end_day.year, end_day.month, end_day.day,
+                                 end_hour % 24, tzinfo=tz)
+            _check_local_time(start_local, tz, f"event_{i+1}_start")
+            _check_local_time(end_local, tz, f"event_{i+1}_end")
             e, f = to_elapsed(start_local), to_elapsed(end_local)
             if e <= cursor:
                 raise ValueError("compiled events overlap or are unordered")
@@ -146,12 +194,21 @@ def compile_schedule(spec: Mapping[str, Any]) -> dict[str, Any]:
         windows["post_recovery"] = [cursor, eval_end_s]
         partitions.append("post_recovery")
         windows["evaluation"] = [eval_start_s, eval_end_s]
-        # per-day observation windows for daily distributions
-        for i in range((eval_end_s - eval_start_s + 86399) // 86400):
-            a = eval_start_s + i * 86400
-            b = min(eval_end_s, a + 86400)
-            if a < b:
-                windows[f"day_{i+1}"] = [a, b]
+        # per-day observation windows follow local midnights, not fixed
+        # 86400s steps — a day containing a DST transition is 23/25 hours.
+        day_count = 0
+        day = evaluation_start.date()
+        while True:
+            a_local = datetime(day.year, day.month, day.day, tzinfo=tz)
+            nxt = day + timedelta(days=1)
+            b_local = datetime(nxt.year, nxt.month, nxt.day, tzinfo=tz)
+            a = to_elapsed(a_local)
+            b = min(eval_end_s, to_elapsed(b_local))
+            if a >= eval_end_s:
+                break
+            day_count += 1
+            windows[f"day_{day_count}"] = [a, b]
+            day = nxt
         schedule_core = {"event_days": days,
                          "local_window": f"{start_hour:02d}:00-{end_hour:02d}:00",
                          "post_event_observation_h": tail_h}

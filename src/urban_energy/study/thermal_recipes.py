@@ -58,6 +58,10 @@ GEAK_SOURCE = {
     "supplement_zip_sha256": GEAK_SUPPLEMENT_ZIP_SHA256,
     "note": "certificate-derived statistical prior, not observed construction; "
             "counts authoritative, probabilities are consistency checks",
+    "retrieved": "2026-10-17",
+    "area_basis": "ERA (energy reference area) per GEAK/SIA 380/1",
+    "public_prior_csv": "data/reference/thermal/Pongelli_2023_construction_priors.csv",
+    "source_manifest": "data/reference/thermal/GEAK_PRIORS_MANIFEST.json",
 }
 
 # (building_type, construction_period) -> (n, heavy, medium, light, very_light)
@@ -176,6 +180,19 @@ def canonical_building_id(selected_egid: str) -> str:
     return "/".join(sorted(parts))
 
 
+def _split_slots(value: Any, field: str) -> list[str]:
+    """Split a slash-joined component field, preserving (and rejecting)
+    empty slots like ``I//II`` or ``.5//.5`` instead of silently dropping
+    them and corrupting positional alignment."""
+    if value is None or str(value).strip() == "":
+        return []
+    parts = [p.strip() for p in str(value).split("/")]
+    if any(p == "" for p in parts):
+        raise ValueError(
+            f"{field} contains an empty component slot: {value!r}")
+    return parts
+
+
 def building_components(record: Mapping[str, Any],
                         row: Mapping[str, Any]) -> list[dict[str, Any]]:
     """Decompose a selected proxy into aligned (use, ratio, period) parts.
@@ -183,6 +200,14 @@ def building_components(record: Mapping[str, Any],
     ``record`` is the verified assignment record (selected_id_class /
     selected_use_ratio); ``row`` is the matched household row carrying the
     raw ``qb_period`` (possibly composite, aligned to the class ratio list).
+
+    Spec §4.5: a single period on a multi-class row is broadcast to every
+    component and flagged; multiple period tokens must align one-to-one
+    with components — an ambiguous multi-period row fails loudly, never
+    equal-mixes or first-item-picks. Ratios must be finite, non-negative,
+    aligned with classes and sum to one within float tolerance; a zero
+    share is a valid component that carries no probability mass. Empty
+    slots in any array are a localizable input error.
     """
     flags: list[str] = []
     id_class = record.get("selected_id_class")
@@ -190,18 +215,26 @@ def building_components(record: Mapping[str, Any],
     period_raw = str(row.get("qb_period") or "").strip()
     if not id_class:
         raise ValueError("building record lacks selected_id_class")
-    classes = [c.strip() for c in str(id_class).split("/") if c.strip()]
-    ratios = [r.strip() for r in str(use_ratio or "").split("/") if r.strip()]
-    periods = [p.strip() for p in period_raw.split("/") if p.strip()]
+    classes = _split_slots(id_class, "id_class")
+    ratios = _split_slots(use_ratio, "use_ratio")
+    periods = _split_slots(period_raw, "period_construction")
     if len(classes) != len(ratios):
         raise ValueError(
             f"use class/ratio misalignment: {id_class!r} vs {use_ratio!r}")
-    try:
-        shares = [float(r) for r in ratios]
-    except ValueError as exc:
-        raise ValueError(f"invalid use ratio {use_ratio!r}") from exc
-    if any(not math.isfinite(s) or s <= 0 for s in shares):
-        raise ValueError(f"invalid use ratio {use_ratio!r}")
+    if not classes:
+        raise ValueError("matched row has no residential use component")
+    if not ratios:
+        raise ValueError(f"missing use_ratio for classes {id_class!r}")
+    shares: list[float] = []
+    for token in ratios:
+        try:
+            s = float(token)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"use_ratio share is not a number: {token!r}") from exc
+        if not math.isfinite(s) or s < 0:
+            raise ValueError(f"invalid use_ratio share {token!r}")
+        shares.append(s)
     total = math.fsum(shares)
     if abs(total - 1.0) > 1e-6:
         raise ValueError(f"use ratios sum to {total}, expected 1.0")
@@ -209,25 +242,13 @@ def building_components(record: Mapping[str, Any],
     if len(periods) == 1 and len(classes) > 1:
         flags.append("common_period_broadcast_to_components")
         periods = periods * len(classes)
-    if len(periods) != len(classes) and len(periods) > 1:
-        # QBuildings aggregates list construction eras once per distinct era,
-        # not once per use component; the component<->era pairing is unknown.
-        # Treat each component as an equal-weight mixture over the listed
-        # eras rather than guessing an alignment.
-        mixture = []
-        for cls, share in zip(classes, shares):
-            btype = _USE_TO_TYPE.get(cls)
-            if btype is None:
-                raise ValueError(f"non-residential use class {cls!r} in proxy")
-            for raw_period in periods:
-                mapped, pflags = normalize_period(raw_period)
-                mixture.append({
-                    "use_class": cls, "building_type": btype,
-                    "ratio": share / len(periods),
-                    "period_raw": raw_period, "period_mapped": mapped,
-                    "flags": pflags + ["period_component_ambiguity"]})
-        return mixture
     if len(periods) != len(classes):
+        if len(periods) > 1:
+            raise ValueError(
+                f"ambiguous construction periods: {len(periods)} tokens "
+                f"cannot align one-to-one with {len(classes)} components "
+                f"({period_raw!r} vs {id_class!r}); refusing to guess "
+                "the component<->period allocation")
         raise ValueError(
             f"period/component misalignment: {period_raw!r} vs {id_class!r}")
     components = []
@@ -240,10 +261,22 @@ def building_components(record: Mapping[str, Any],
             "use_class": cls, "building_type": btype,
             "ratio": share,
             "period_raw": raw_period, "period_mapped": mapped,
-            "flags": pflags})
-    if flags:
-        components[0]["flags"] = components[0]["flags"] + flags
+            "flags": pflags + flags})
     return components
+
+
+def components_signature(components: Sequence[Mapping[str, Any]]) -> str:
+    """Stable signature of one building's components — used to detect
+    conflicting source metadata between households sharing a canonical
+    building before any first-row-wins selection."""
+    payload = [{"use_class": c["use_class"],
+                "building_type": c["building_type"],
+                "ratio": c["ratio"],
+                "period_raw": c["period_raw"],
+                "period_mapped": c["period_mapped"]}
+               for c in components]
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
 def mass_class_distribution(components: Sequence[Mapping[str, Any]],
@@ -321,6 +354,13 @@ def freeze_thermal_profile(
                  "class_order": list(MASS_CLASSES)},
         "area_basis": ("survey_floor_area_m2 (dwelling); qb_area_era_m2 "
                        "retained as whole-building sanity/provenance only"),
+        "area_strategy": {
+            "id": "existing_area_as_era_proxy_v1",
+            "note": "survey-declared dwelling floor area is used as the "
+                    "ERA proxy when scaling c and H to the dwelling; the "
+                    "whole-building QB ERA is provenance only"},
+        "net_usable_area_m2": None,
+        "net_to_era_conversion": "not_implemented_this_round",
         "rng_separation": "thermal property stream keyed by "
                           "thermal_seed/realization/building; behaviour and "
                           "hazard RNG untouched",
@@ -342,11 +382,33 @@ def freeze_thermal_profile(
                 GEAK_MASS_CLASS_COUNTS.items()},
         }
         priors = geak_priors()
-        buildings: dict[str, Any] = {}
+        # Spec §8: households sharing a canonical building must carry
+        # identical source metadata (use class, ratios, periods). Detect
+        # conflicts BEFORE any first-row-wins selection and list every
+        # involved household/building identifier.
+        canonical_members: dict[str, dict[str, Any]] = {}
         for hid in household_ids:
             ctx = building_context.get(hid)
             if ctx is None:
                 raise ValueError(f"{hid}: no building context for GEAK recipe")
+            if ctx.get("rejected"):
+                raise ValueError(
+                    f"{hid}: thermal inputs rejected — "
+                    f"{ctx.get('rejection_reason')}")
+            canonical = ctx["canonical_building_id"]
+            sig = components_signature(ctx["components"])
+            member = canonical_members.setdefault(
+                canonical, {"signature": sig, "households": []})
+            member["households"].append(hid)
+            if member["signature"] != sig:
+                raise ValueError(
+                    f"conflicting source metadata for canonical building "
+                    f"{canonical}: households {member['households']} supply "
+                    "different use/ratio/period components; refusing to let "
+                    "the first row win")
+        buildings: dict[str, Any] = {}
+        for hid in household_ids:
+            ctx = building_context.get(hid)
             canonical = ctx["canonical_building_id"]
             if canonical not in buildings:
                 components = ctx["components"]
@@ -363,6 +425,10 @@ def freeze_thermal_profile(
                     "specific_capacity_J_m2_K": specific_capacity(cls, recipe),
                     "quality_flags": sorted({f for c in components
                                              for f in c["flags"]}),
+                    "shared_household_ids": list(
+                        canonical_members[canonical]["households"]),
+                    "source_record": ctx.get("source_record"),
+                    "match_origin": ctx.get("match_origin"),
                 }
         profile["buildings"] = buildings
     households: dict[str, Any] = {}
@@ -377,9 +443,16 @@ def freeze_thermal_profile(
             "UA_W_K": rec["UA_W_K"],
             "heating_capacity_W": rec["heating_capacity_W"],
             "sources": {
-                "UA_W_K": "qb_thermal_transmittance_signature_kW_m2_K*1000*area",
+                "UA_W_K": {
+                    "field": "qb_thermal_transmittance_signature_kW_m2_K",
+                    "rule": "*1000*survey_floor_area_m2",
+                    "unit": "kW/(m2 ERA K)",
+                    "status": "per_building_measurement_unknown_proxy",
+                },
                 "heating_capacity_W": rec["heating_capacity_source"],
             },
+            "source_area_era_m2": rec.get("building_area_m2"),
+            "area_strategy": "existing_area_as_era_proxy_v1",
             "quality_flags": list(rec.get("quality_flags") or []),
         }
         if recipe == "legacy":
@@ -390,6 +463,15 @@ def freeze_thermal_profile(
                 "qb_thermal_specific_capacity_Wh_m2_K*area*3600")
         else:
             ctx = building_context[hid]
+            evidence = ctx.get("row_evidence") or {}
+            entry["sources"]["UA_W_K"]["raw_value"] = evidence.get(
+                "qb_thermal_transmittance_signature_kW_m2_K")
+            entry["source_record"] = ctx.get("source_record")
+            entry["h_period_extrapolation"] = any(
+                f.startswith("latest_period_proxy")
+                or f.startswith("period_missing_defaulted")
+                or f == "common_period_broadcast_to_components"
+                for c in ctx["components"] for f in c["flags"])
             building = profile["buildings"][ctx["canonical_building_id"]]
             if building["canonical_building_id"] != rec["building_id"]:
                 # Matched CSV qb_egid and canonical proxy identity must agree.

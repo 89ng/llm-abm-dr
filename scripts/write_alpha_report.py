@@ -40,12 +40,22 @@ def report(matrix_path, archive_href=None, path_map=None, baseline_matrix=None, 
     n = len(matrix["selected_ids"])
     reps = len({t["replicate_id"] for t in matrix["tasks"]})
     warmup_days = matrix.get("warmup_days", 14)
-    eval_hours = int(round(matrix.get("evaluation_days", 3) * 24))
     win = matrix.get("windows") or {}
-    ev_s = win.get("event", [0, 7200])
-    rec_s = win.get("recovery", [0, 0])
+    # Repeated-event schedules replace the contiguous 'event'/'recovery'
+    # pair with event_1..N, gap_i, day_i and post_recovery; the report
+    # reads the same information from the frozen window table.
+    event_names = [w for w in win if w == "event" or w.startswith("event_")]
+    if not event_names:
+        event_names = ["event"]
+        win = {**win, "event": [0, 7200]}
+    ev_s = [min(win[w][0] for w in event_names),
+            max(win[w][1] for w in event_names)]
+    event_row = "event_union" if len(event_names) > 1 else "event"
+    rec_name = "post_recovery" if "post_recovery" in win else "recovery"
+    rec_s = win.get(rec_name, [0, 0])
     eval_s = win.get("evaluation", [0, 0])
-    event_h = (ev_s[1] - ev_s[0]) / 3600.0
+    eval_hours = int(round((eval_s[1] - eval_s[0]) / 3600.0))
+    event_h = sum(win[w][1] - win[w][0] for w in event_names) / 3600.0
     rec_h = (rec_s[1] - rec_s[0]) / 3600.0
     ev_start_h = (ev_s[0] - eval_s[0]) / 3600.0
     source_root = Path(__file__).resolve().parents[1]
@@ -83,21 +93,44 @@ def report(matrix_path, archive_href=None, path_map=None, baseline_matrix=None, 
     label = {sid: m.get("label", sid) for sid, m in s["modes"].items()}
 
     def measure(sid, window, metric="thermal_kWh", arm="delta", stat="mean"):
-        return s["modes"][sid]["windows"][window][metric][arm][stat]
+        # Empty distributions carry only {"n": 0}; a missing stat renders
+        # as an em-dash rather than crashing the report.
+        return (((s["modes"][sid]["windows"].get(window) or {})
+                 .get(metric) or {}).get(arm) or {}).get(stat)
+
+    def num(sid, window, metric="thermal_kWh", arm="delta", stat="mean"):
+        v = measure(sid, window, metric, arm, stat)
+        return 0.0 if v is None else v
+
+    def neg(sid, window, metric="thermal_kWh", arm="delta", stat="mean"):
+        v = measure(sid, window, metric, arm, stat)
+        return None if v is None else -v
+
+    # The summary's window enumeration is authoritative (it may be older
+    # than the matrix); event_union only exists when the analysis
+    # synthesized it.
+    first_mode = next(iter(s["modes"].values()))
+    if event_row not in first_mode["windows"]:
+        event_row = "event"
+    if rec_name not in first_mode["windows"]:
+        rec_name = "recovery" if "recovery" in first_mode["windows"] \
+            else rec_name
 
     # --- headline --------------------------------------------------------
     if prop:
-        lead_sid, lead_mode = max(prop, key=lambda pair: -measure(pair[0], "event"))
+        lead_sid, lead_mode = max(prop, key=lambda pair: -num(pair[0], event_row))
         lead_alpha = lead_mode["scenario"]["room_feedback_alpha"]
         lead_identity = f'alpha = {lead_alpha:g}, among the tested WCC valves'
     else:
         lead_sid = ideal[0] if ideal else next(iter(s["modes"]))
         lead_identity = label[lead_sid]
+    event_phrase = ("during the combined events" if event_row == "event_union"
+                    else "during the event")
     key_message = (
         f'In this cohort, the largest mean event heat reduction is '
-        f'{-measure(lead_sid,"event"):.3f} kWh_th per household at {lead_identity}. '
+        f'{-num(lead_sid,event_row):.3f} kWh_th per household {event_phrase} at {lead_identity}. '
         f'For that controller, occupied discomfort changes by '
-        f'{comfort_number(measure(lead_sid,"evaluation","occupied_degree_hours"),True)} K·h over the full observation window.')
+        f'{comfort_number(num(lead_sid,"evaluation","occupied_degree_hours"),True)} K·h over the full observation window.')
     title = 'How room feedback changes household demand response'
 
     # --- main comparison table -------------------------------------------
@@ -110,10 +143,10 @@ def report(matrix_path, archive_href=None, path_map=None, baseline_matrix=None, 
         table.append([
             label[sid], _g(measure(sid, "evaluation", arm="no_dr"), "{:.2f}"),
             _g(measure(sid, "evaluation", arm="dr"), "{:.2f}"),
-            _g(-measure(sid, "event")), _g(measure(sid, "recovery")),
-            _g(-measure(sid, "evaluation")),
-            _g(-measure(sid, "evaluation", "hvac_electricity_kWh")),
-            comfort_number(measure(sid, "evaluation", "occupied_degree_hours"),True)])
+            _g(neg(sid, event_row)), _g(measure(sid, rec_name)),
+            _g(neg(sid, "evaluation")),
+            _g(neg(sid, "evaluation", "hvac_electricity_kWh")),
+            comfort_number(num(sid, "evaluation", "occupied_degree_hours"),True)])
     table = [["0.000" if c == "-0.000" else c for c in row] for row in table]
 
     # --- participation table ----------------------------------------------
@@ -129,13 +162,19 @@ def report(matrix_path, archive_href=None, path_map=None, baseline_matrix=None, 
             str(p["zero_magnitude_acceptances"]), str(p["dr_apply_executed"]),
             str(p["dr_apply_rejected"]), str(p["dr_withdrawn"]),
             str(p["restore_executed"]), str(r["censored_at_0_1C_pairs"])])
+        storage_mean = r["residual_storage_kWh"].get("mean")
         adverse.append(
-            f'{label[sid]}: {a["higher_total_final_energy_pairs"]} pairs used more final heating-system energy over the evaluation, '
+            f'{label[sid]}: {a["higher_total_final_energy_pairs"]} pairs used more final heating-system energy over the evaluation '
+            f'(of {a.get("energy_denominator_pairs", "an unreported number of")} pairs with accountable final energy), '
             f'{a["higher_occupied_discomfort_pairs"]} pairs with higher occupied discomfort; '
-            f'mean end-of-window stored-heat gap {r["residual_storage_kWh"]["mean"]:+.3f} kWh_th per household.')
+            + (f'mean end-of-window stored-heat gap {storage_mean:+.3f} kWh_th per household.'
+               if storage_mean is not None else
+               'no end-of-window stored-heat gap could be computed.'))
 
     # --- absolute comfort concentration ------------------------------------
-    rows = list(csv.DictReader((root / "paired_metrics.csv").open()))
+    metrics_csv = root / "paired_metrics.csv"
+    rows = (list(csv.DictReader(metrics_csv.open()))
+            if metrics_csv.exists() else [])
     if baseline_matrix:
         from alpha_building_comparison import matched_rows
         matched_evaluation=[(old,new) for key,old,new in matched_rows(matrix_path,baseline_matrix) if key[3]=='evaluation']
@@ -147,7 +186,7 @@ def report(matrix_path, archive_href=None, path_map=None, baseline_matrix=None, 
         alpha=matrix['scenarios'][sid].get('room_feedback_alpha')
         concentrated=[new for old,new in matched_evaluation if new['scenario_id']==sid and new['household_id']==hid and float(new['delta_occupied_degree_hours'])>1e-9]
         values=[float(r['delta_occupied_degree_hours']) for r in concentrated]
-        recovery_by_key={(r['scenario_id'],r['replicate_id'],r['household_id']):float(r['delta_occupied_degree_hours']) for r in rows if r['window']=='recovery'}
+        recovery_by_key={(r['scenario_id'],r['replicate_id'],r['household_id']):float(r['delta_occupied_degree_hours']) for r in rows if r['window']==rec_name}
         recovery_share=sum(recovery_by_key[(r['scenario_id'],r['replicate_id'],r['household_id'])] for r in concentrated)/sum(values) if sum(values)>0 else 0
         higher=[float(new['delta_occupied_degree_hours']) for old,new in matched_evaluation if alpha is not None and (matrix['scenarios'][new['scenario_id']].get('room_feedback_alpha') or 0)>alpha]
         higher_text=(f' Higher-feedback cases stay below {math.ceil(max(higher)*1000)/1000:.3f} K·h of added exposure.' if higher and max(higher)>0 else '')
@@ -183,20 +222,20 @@ def report(matrix_path, archive_href=None, path_map=None, baseline_matrix=None, 
     context_rows, comfort_components, action_rows, electricity_rows = [], [], [], []
     for sid, m in s["modes"].items():
         context_rows.append([label[sid],
-            f'{measure(sid,"evaluation","mean_temperature_C","no_dr"):.2f} / {measure(sid,"evaluation","mean_temperature_C","dr"):.2f}',
-            f'{measure(sid,"evaluation","occupied_degree_hours","no_dr"):.3f} / {measure(sid,"evaluation","occupied_degree_hours","dr"):.3f}',
-            f'{m["recovery"]["end_delta_temperature_C"]["mean"]:+.3f}',
-            f'{m["recovery"]["residual_storage_kWh"]["mean"]:+.3f}'])
+            f'{num(sid,"evaluation","mean_temperature_C","no_dr"):.2f} / {num(sid,"evaluation","mean_temperature_C","dr"):.2f}',
+            f'{num(sid,"evaluation","occupied_degree_hours","no_dr"):.3f} / {num(sid,"evaluation","occupied_degree_hours","dr"):.3f}',
+            _g(m["recovery"]["end_delta_temperature_C"].get("mean"), "{:+.3f}"),
+            _g(m["recovery"]["residual_storage_kWh"].get("mean"), "{:+.3f}")])
         comfort_components.append([label[sid], *[
-            f'{measure(sid,"evaluation",metric,arm):.3f}'
+            f'{num(sid,"evaluation",metric,arm):.3f}'
             for metric in ("occupied_cold_degree_hours", "occupied_hot_degree_hours")
             for arm in ("no_dr", "dr")]])
         action_rows.append([label[sid], *[
-            f'{measure(sid,"evaluation",metric,arm):.2f}'
+            f'{num(sid,"evaluation",metric,arm):.2f}'
             for metric in ("ordinary_requests", "ordinary_applied")
             for arm in ("no_dr", "dr")]])
         electricity_rows.append([label[sid], *[
-            f'{measure(sid,"evaluation","hvac_electricity_kWh",arm):.3f}'
+            f'{num(sid,"evaluation","hvac_electricity_kWh",arm):.3f}'
             for arm in ("no_dr", "dr")]])
 
     # --- representative example --------------------------------------------
@@ -216,7 +255,7 @@ def report(matrix_path, archive_href=None, path_map=None, baseline_matrix=None, 
     if example_row:
         ev_rows = [r for r in rows if r["task_id"] == example["task_id"]
                    and r["household_id"] == example["household_id"]
-                   and r["window"] == "event"]
+                   and r["window"] in ("event", "event_union")]
         eval_row = next((r for r in rows if r["task_id"] == example["task_id"]
                          and r["household_id"] == example["household_id"]
                          and r["window"] == "evaluation"), None)
@@ -225,7 +264,7 @@ def report(matrix_path, archive_href=None, path_map=None, baseline_matrix=None, 
             example_story = (
                 f'<p>In this pair, {int(float(eval_row["dr_accepted"]))} event acceptance and '
                 f'{int(float(eval_row["dr_apply_executed"]))} executed DR application are recorded. The event heat reduction is '
-                f'{-float(er["delta_thermal_kWh"]):.3f} kWh_th during the {event_h:g} hours, while the '
+                f'{-float(er["delta_thermal_kWh"]):.3f} kWh_th during the {event_h:g} hours of events, while the '
                 f'full-window heat difference is {-float(eval_row["delta_thermal_kWh"]):.3f} kWh_th and occupied '
                 f'discomfort changed by {float(eval_row["delta_occupied_degree_hours"]):+.3f} K·h. '
                 f'The absolute no-DR level ({float(eval_row["no_dr_thermal_kWh"]):.2f} kWh_th over {eval_hours} h) is shown '

@@ -40,13 +40,24 @@ def write_csv(path, rows):
         writer.writerows(rows)
 
 
+KNOWN_CARRIERS = tuple(c for c in CARRIERS if c != "unknown")
+
+
 def extract_run(run_dir, scenario, windows, *, initial_checkpoint=None,
-                display_stride=1):
+                display_stride=1, equipment_availability=None):
     """Return one row per household/window; retain an all-step compact series.
 
     ``windows`` maps name -> (start_s, end_s). Every edge must coincide with
     a completed interval. Windows may overlap. Summary never uses the display
     series and is therefore invariant to ``display_stride``.
+
+    ``equipment_availability`` (optional) maps household_id ->
+    {final_energy_available, unavailable_reason, ...}. Households whose
+    final energy is unavailable report ``hvac_final_kWh`` as null with a
+    concrete reason; the unknown-carrier equivalent stays diagnostic only
+    (``hvac_unknown_kWh``) and never enters ``hvac_final_known_kWh``.
+    Without the map the legacy behaviour is kept: the equivalent is the
+    best available accounting and counts toward the total.
     """
     if display_stride < 1:
         raise ValueError("display_stride must be positive")
@@ -59,6 +70,26 @@ def extract_run(run_dir, scenario, windows, *, initial_checkpoint=None,
     p_by_h = {p["household_id"]: p for p in persons}
     if len(p_by_h) != len(persons):
         raise ValueError("study metrics require one representative per household")
+    availability = {}
+    for h in scenario["households"]:
+        hid = h["household_id"]
+        evidence = (equipment_availability or {}).get(hid) or {}
+        if "final_energy_available" in evidence:
+            availability[hid] = (bool(evidence["final_energy_available"]),
+                                 evidence.get("unavailable_reason"))
+        else:
+            # No explicit equipment evidence (legacy runs, direct calls):
+            # an unknown-only declared carrier can never support a final-
+            # energy figure, so it is unavailable rather than silently
+            # counted. Known carriers keep the historical behaviour.
+            declared = [c.get("carrier") for c in h.get("carriers") or []
+                        if isinstance(c, dict)]
+            if not declared:
+                declared = [h.get("heating_source")]
+            if declared and all(c == "unknown" for c in declared):
+                availability[hid] = (False, "carrier_unknown_unresolved")
+            else:
+                availability[hid] = (True, None)
     boundaries = {int(t) for w in windows.values() for t in w}
     comfort_at = {}
     temp_at: dict[int, dict[str, float]] = {}
@@ -207,7 +238,19 @@ def extract_run(run_dir, scenario, windows, *, initial_checkpoint=None,
         for key in COMFORT:
             r[key] = (comfort_at[b].get(pid, {}).get(key) or 0.) - (comfort_at[a].get(pid, {}).get(key) or 0.)
         r["mean_temperature_C"] /= b-a
-        r["hvac_final_kWh"] = sum(r[f"hvac_{c}_kWh"] for c in CARRIERS)
+        r["hvac_final_known_kWh"] = sum(r[f"hvac_{c}_kWh"]
+                                      for c in KNOWN_CARRIERS)
+        avail, reason = availability[hid]
+        r["hvac_final_available"] = avail
+        if avail:
+            r["hvac_final_kWh"] = (r["hvac_final_known_kWh"]
+                                   + r["hvac_unknown_kWh"])
+            r["hvac_final_unavailable_reason"] = None
+        else:
+            # Null, never zero: the unknown conversion must not enter known
+            # final-energy totals and must not be written as a real zero.
+            r["hvac_final_kWh"] = None
+            r["hvac_final_unavailable_reason"] = reason
         start_t = temp_at.get(a, {}).get(hid)
         end_t = temp_at.get(b, {}).get(hid)
         r["window_start_temperature_C"] = start_t
@@ -227,10 +270,12 @@ def pair_metrics(no_dr, with_dr, *, metadata=None):
     """Absolute arm levels plus paired differences (DR minus no DR)."""
     base = {(r["household_id"], r["window"]): r for r in no_dr}
     out = []
-    keys = ["thermal_kWh", "hvac_final_kWh", "non_hvac_kWh",
+    keys = ["thermal_kWh", "hvac_final_kWh", "hvac_final_known_kWh",
+            "non_hvac_kWh",
             *[f"hvac_{c}_kWh" for c in CARRIERS], *COMFORT,
             "ordinary_requests", "ordinary_applied", "capacity_limited_h",
-            "mean_temperature_C", "storage_delta_kWh"]
+            "mean_temperature_C", "storage_delta_kWh",
+            "window_start_temperature_C", "window_end_temperature_C"]
     for dr in with_dr:
         no = base[dr["household_id"], dr["window"]]
         row = dict(metadata or {}, household_id=dr["household_id"], window=dr["window"])
@@ -243,5 +288,8 @@ def pair_metrics(no_dr, with_dr, *, metadata=None):
         for k in ("dr_accepted", "dr_declined", "dr_withdrawn", "dr_apply_executed",
                   "dr_apply_rejected", "restore_executed", "restore_rejected"):
             row[k] = dr[k]
+        row["hvac_final_available"] = dr.get("hvac_final_available", True)
+        row["hvac_final_unavailable_reason"] = dr.get(
+            "hvac_final_unavailable_reason")
         out.append(row)
     return out

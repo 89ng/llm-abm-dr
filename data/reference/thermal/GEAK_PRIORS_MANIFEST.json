@@ -1,0 +1,17 @@
+{
+  "manifest_id": "geak_priors_manifest_v1",
+  "prior_table_id": "geak_mass_class_v1",
+  "prior_csv": "Pongelli_2023_construction_priors.csv",
+  "prior_csv_sha256": "8ecaa6f2ade0805c043d629f6536372c2e29c3fcd70f26b0b9598b4419dbb665",
+  "supplement_zip_sha256": "3dbd98ed6d7a96a5b9cbb94de039f242e8baada37f07fc8c0ec0be7de7f969c3",
+  "citation": "Pongelli et al., Buildings 2023, 13, 40; supplementary workbooks S1-S9, mass-class counts",
+  "article": "https://www.mdpi.com/2075-5309/13/1/40",
+  "supplement": "https://mdpi-res.com/d_attachment/buildings/buildings-13-00040/article_deploy/buildings-13-00040-s001.zip",
+  "retrieved": "2026-10-17",
+  "area_basis": "ERA (energy reference area) per GEAK/SIA 380/1",
+  "strata": 18,
+  "records": 46580,
+  "columns": "building_type, construction_period, n, heavy_n, medium_n, light_n, very_light_n, heavy_p..very_light_p",
+  "counts_authoritative": true,
+  "note": "certificate-derived statistical prior, not observed construction; published probabilities are consistency checks only"
+}

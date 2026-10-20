@@ -32,6 +32,7 @@ reported in provenance as such.
 """
 from __future__ import annotations
 
+import json
 from typing import Any, Mapping
 
 from ...contracts.enums import CarrierKind, EquipmentMode
@@ -423,6 +424,9 @@ def params_from_scenario(
             provenance={
                 "c_J_K": "scenario:C_J_K",
                 "ua_W_K": "scenario:UA_W_K",
+                **({"equipment_evidence": json.dumps(ov.pop("equipment"),
+                                                     sort_keys=True)}
+                   if "equipment" in ov else {}),
             },
             quality_flags=cflags,
         )

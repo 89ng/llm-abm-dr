@@ -120,6 +120,21 @@ def _runtime_profile_values(profiles, config, assignment,
                     if profile[field]["building_id"] != assignment["by_id"][hid]["original_egid"]:
                         raise ValueError(f"frozen profile building reference differs from canonical assignment: {hid}:{field}")
                     profile[field]["building_id"] = physical["building_id"]
+    if assignment is None:
+        # building_id is the single runtime-rebound field: inside a
+        # portable bundle there is no assignment bundle to re-derive it
+        # from, and the frozen config is itself hash-bound, so the
+        # profiles' canonical id may legitimately differ from the
+        # config's resolved proxy id.
+        cfg_persons = {p["person_id"]: p for p in config["scenario"]["persons"]}
+        cfg_policy = {p["person_id"]: p
+                      for p in config["closed_loop"]["policy"]["profiles"]}
+        for profile in expected:
+            pid = profile["scenario_person"]["person_id"]
+            for field, actual in (("scenario_person", cfg_persons.get(pid)),
+                                  ("policy_profile", cfg_policy.get(pid))):
+                if actual is not None and "building_id" in profile[field]:
+                    profile[field]["building_id"] = actual.get("building_id")
     return expected
 
 
@@ -343,6 +358,22 @@ def export_portable(matrix_path, output_dir, *, data_root):
                 target = warm_dir / name
                 shutil.copyfile(source, target)
                 shared[field] = f"warmups/{task['task_id']}/{name}"
+            # The frozen warmup config is copied verbatim, so its input
+            # paths still name the original data root. Re-spell them
+            # bundle-relative (two levels up from warmups/<task_id>/) so
+            # warmup-vs-evaluation input content is provable after
+            # relocation, then bind the rewritten file by hash.
+            warm_cfg_path = warm_dir / "warmup_config.yaml"
+            warm_cfg = yaml.safe_load(warm_cfg_path.read_text())
+            w_source = warm_cfg["closed_loop"].get("source") or {}
+            if w_source.get("kind") == "hvac15min":
+                w_source["path"] = "../../inputs/activity.csv"
+            w_weather = warm_cfg["scenario"].get("weather") or {}
+            if w_weather.get("epw_path"):
+                w_weather["epw_path"] = "../../inputs/weather.epw"
+            warm_cfg_path.write_text(yaml.safe_dump(warm_cfg, sort_keys=False),
+                                     encoding="utf-8")
+            shared["config_sha256"] = sha256(warm_cfg_path)
             checkpoint = json.loads((warm_dir / "checkpoint.json").read_text())
             weather = checkpoint.get("weather") or {}
             if weather.get("kind") == "epw":

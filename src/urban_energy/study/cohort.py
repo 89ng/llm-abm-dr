@@ -311,8 +311,15 @@ def thermal_record(row: Mapping[str, Any], priors: EngineeringPriors | None = No
 
 
 def audit_cohort(data_root: str | Path, output_dir: str | Path | None = None,
-                 *, priors: EngineeringPriors | None = None, building_assignments=None) -> dict:
-    """Audit all rows without exporting address, coordinates or biographies."""
+                 *, priors: EngineeringPriors | None = None,
+                 building_assignments=None,
+                 equipment_recipe: str = "legacy_qb_first_v1",
+                 qb_equipment_fallback: bool = False) -> dict:
+    """Audit all rows without exporting address, coordinates or biographies.
+
+    ``equipment_recipe`` selects the resolution used for the no-heat
+    exclusion and the resolved carrier/status counters — audit, candidate
+    selection and prepare all consume the same equipment result."""
     root = Path(data_root)
     unresolved = set()
     if building_assignments is not None:
@@ -361,6 +368,8 @@ def audit_cohort(data_root: str | Path, output_dir: str | Path | None = None,
     eligible_carriers=Counter()
     all_sources=Counter()
     all_systems=Counter()
+    resolved_status=Counter()
+    resolved_carriers=Counter()
     egids=Counter(row.get("qb_egid") for row in rows.values() if row.get("qb_egid"))
     tau=[]
     for hid, row in sorted(rows.items(),key=lambda x:int(x[0])):
@@ -377,7 +386,19 @@ def audit_cohort(data_root: str | Path, output_dir: str | Path | None = None,
             hp_cop=(priors or EngineeringPriors()).heat_pump_cop)
         all_carriers[classified[0].carrier.value] += 1
         all_carrier_flags.update(cflags)
-        no_heat_generator=(system or "").strip().lower()=="no heat generator"
+        # The resolved equipment result is the single authority for the
+        # no-heat exclusion and the audit carrier label; QB labels remain
+        # provenance only (a QB 'No heat generator' cannot exclude a
+        # household whose survey declares a valid device).
+        from .equipment import resolve_equipment as _resolve_equipment
+        eq_res=_resolve_equipment(row,row,recipe=equipment_recipe,
+            priors=priors or EngineeringPriors(),
+            qb_equipment_fallback=qb_equipment_fallback,
+            valid_match=(hid not in unresolved
+                         if unresolved is not None else None))
+        resolved_status[eq_res["status"]] += 1
+        resolved_carriers[eq_res["carrier"]] += 1
+        no_heat_generator=eq_res["no_heat_generator"]
         if no_heat_generator:
             reasons.append("equipment:no_heat_generator")
         try:
@@ -404,6 +425,12 @@ def audit_cohort(data_root: str | Path, output_dir: str | Path | None = None,
             "shared_equipment_enabled":False,
             "candidate_carrier":classified[0].carrier.value,
             "candidate_carrier_flags":cflags,
+            "resolved_carrier":eq_res["carrier"],
+            "resolved_status":eq_res["status"],
+            "resolved_technology":eq_res.get("technology"),
+            "final_energy_available":eq_res.get(
+                "final_energy_available"),
+            "final_energy_available":eq_res.get("final_energy_available"),
             "system_no_heat_generator":no_heat_generator,
             "system_mentions_no_heat_generator":"no heat generator" in (system or "").lower()})
     tcounts=Counter()
@@ -426,6 +453,9 @@ def audit_cohort(data_root: str | Path, output_dir: str | Path | None = None,
         "no_heat_generator_ids":[r["household_id"] for r in records if r["system_no_heat_generator"]],
         "eligible_no_heat_generator_ids":[r["household_id"] for r in records if r["included"] and r["system_no_heat_generator"]],
         "raw_source_labels":dict(all_sources),"raw_system_labels":dict(all_systems),
+        "equipment_recipe":equipment_recipe,
+        "resolved_status_counts":dict(resolved_status),
+        "resolved_carrier_counts":dict(resolved_carriers),
         "unique_egids":len(egids),"reused_egids":sum(n>1 for n in egids.values()),
         "households_on_reused_egids":sum(n for n in egids.values() if n>1),
         "invalid_building_area_households":[hid for hid,row in rows.items()
@@ -454,7 +484,7 @@ def audit_cohort(data_root: str | Path, output_dir: str | Path | None = None,
     if output_dir is not None:
         out=Path(output_dir);out.mkdir(parents=True,exist_ok=True)
         (out/"cohort_audit.json").write_text(json.dumps(result,indent=2,sort_keys=True),encoding="utf-8")
-        fields=["household_id","included","exclusion_reasons","egid_reused_count","carrier","area_m2","C_J_K","UA_W_K","tau_h","heating_capacity_W","heating_capacity_source","capacity_area_share","trajectory_rows","missing_total_kw","aggregate_kWh","appliance_kWh"]
+        fields=["household_id","included","exclusion_reasons","egid_reused_count","carrier","resolved_carrier","resolved_status","resolved_technology","final_energy_available","area_m2","C_J_K","UA_W_K","tau_h","heating_capacity_W","heating_capacity_source","capacity_area_share","trajectory_rows","missing_total_kw","aggregate_kWh","appliance_kWh"]
         with (out/"cohort_manifest.csv").open("w",newline="",encoding="utf-8") as stream:
             writer=csv.DictWriter(stream,fieldnames=fields);writer.writeheader()
             for r in records:
@@ -462,7 +492,11 @@ def audit_cohort(data_root: str | Path, output_dir: str | Path | None = None,
                 writer.writerow({"household_id":r["household_id"],"included":r["included"],
                     "exclusion_reasons":";".join(r["exclusion_reasons"]),"egid_reused_count":r["egid_reused_count"],
                     "carrier":th.get("carriers",[{}])[0].get("carrier"),
-                    **{key:th.get(key) for key in fields[5:13]},
+                    "resolved_carrier":r.get("resolved_carrier"),
+                    "resolved_status":r.get("resolved_status"),
+                    "resolved_technology":r.get("resolved_technology"),
+                    "final_energy_available":r.get("final_energy_available"),
+                    **{key:th.get(key) for key in fields[9:16]},
                     "trajectory_rows":tr.get("n_rows"),"missing_total_kw":tr.get("missing_total_kw"),
                     "aggregate_kWh":tr.get("aggregate_sum_kWh"),"appliance_kWh":tr.get("appliance_sum_kWh")})
         (out/"cohort_methods.md").write_text(_methods(summary),encoding="utf-8")
@@ -547,8 +581,6 @@ def build_run_config(household_ids: Sequence[str], frozen_profiles: Sequence[Any
         rows = load_household_rows(data_root)
     households=[];persons=[];policy_profiles=[];overrides={};permissions={}
     for hid in map(str,household_ids):
-        if (rows[hid].get("qb_system_heating") or rows[hid].get("space_heating_system") or "").strip().lower()=="no heat generator":
-            raise ValueError(f"{hid}: equipment:no_heat_generator; excluded from heating study")
         frozen=by_hid[hid]
         person=dict(frozen.scenario_person)
         policy=dict(frozen.policy_profile)
@@ -560,6 +592,11 @@ def build_run_config(household_ids: Sequence[str], frozen_profiles: Sequence[Any
             thermal["C_J_K"]=overlay["C_J_K"]
             thermal["c_source"]=overlay.get("sources",{}).get("C_J_K","thermal_profile")
         if equipment_profile is not None:
+            # The resolved equipment result is the single authority: a
+            # valid survey device is never excluded because the QB proxy
+            # labels the building 'No heat generator' (the 938 case), and
+            # explicit survey no-heat rejects prepare unless an explicit
+            # counterfactual override marks the run.
             eq_res=equipment_profile["households"][hid]
             if not eq_res["included_in_equipped_experiment"]:
                 raise ValueError(f"{hid}: equipment:{eq_res['status']}; excluded from heating study")
@@ -567,6 +604,21 @@ def build_run_config(household_ids: Sequence[str], frozen_profiles: Sequence[Any
             thermal["carriers"]=carriers
             thermal["equipment_status"]=eq_res["status"]
             thermal["equipment_scenario"]=equipment_scenario
+            from .equipment import final_energy_available as _fe_avail
+            _avail, _reason = _fe_avail(eq_res, equipment_scenario)
+            thermal["equipment_evidence"]={
+                "technology":eq_res.get("technology"),
+                "conversion_status":eq_res.get("conversion_status"),
+                "declared_carrier":eq_res.get("declared_carrier"),
+                "final_energy_available":_avail,
+                "unavailable_reason":_reason,
+                "ambient_source":eq_res.get("ambient_source")}
+        else:
+            # Without a frozen profile the QB label is the only evidence;
+            # a real 'no heat generator' still excludes the household from
+            # a heating study.
+            if (rows[hid].get("qb_system_heating") or rows[hid].get("space_heating_system") or "").strip().lower()=="no heat generator":
+                raise ValueError(f"{hid}: equipment:no_heat_generator; excluded from heating study")
         if building_assignments is not None:
             # Only the building reference follows the new proxy. Frozen traits,
             # preferences, event parameters and RNG identities stay unchanged.
@@ -592,14 +644,25 @@ def build_run_config(household_ids: Sequence[str], frozen_profiles: Sequence[Any
             "local_setpoint_effective":mode!="wcc_fixed_terminal",
             "wcc":thermal["wcc"],"emitter":thermal["emitter"],"terminal":thermal["terminal"],
             "solar_aperture_factor":0.0}
+        if thermal.get("equipment_evidence") is not None:
+            overrides[hid]["equipment"]=dict(thermal["equipment_evidence"],
+                scenario=thermal.get("equipment_scenario","observed"),
+                status=thermal.get("equipment_status"))
     if len({h["household_id"] for h in households})!=len(households):raise ValueError("duplicate selection")
     windows=study_windows(warmup_days,evaluation_days,event_start_hour,event_duration_h)
     horizon=horizon_s if horizon_s is not None else windows["evaluation_end_s"]
     if horizon<=warmup_days*86400:raise ValueError("horizon must exceed warmup")
     tile_days=max(warmup_days+evaluation_days,(horizon+86399)//86400)
     sid=run_id or f"parameterized-{mode}-{replicate_id}"
+    # Local-date arithmetic keeps calendar midnights across DST
+    # transitions (a fixed-offset subtraction would drift by an hour).
+    from zoneinfo import ZoneInfo as _ZoneInfo
+    _tz=_ZoneInfo("Europe/Zurich")
+    _cal_day=(evaluation_dt.date()-timedelta(days=warmup_days))
+    _calendar_start=datetime(_cal_day.year,_cal_day.month,_cal_day.day,
+                             tzinfo=_tz)
     scenario={"schema_version":"0.1","run_id":sid,"mode":"offline",
-        "calendar_start":(evaluation_dt-timedelta(days=warmup_days)).isoformat(),
+        "calendar_start":_calendar_start.isoformat(),
         "calendar_timezone":"Europe/Zurich","id_namespace":"verified_household_crosswalk_v1",
         "horizon_s":horizon,"decision_check_s":decision_check_s,
         "physics_substep_s":physics_substep_s,"thermal_model":"rc_1r1c","equipment_mode":mode,

@@ -42,10 +42,38 @@ def rebranch(matrix_path, output_dir, decision_check_s=300):
             raise ValueError("source DR configuration changed")
         expected_warm = yaml.safe_load(source_config.read_text())
         expected_warm["scenario"]["horizon_s"] = old["windows"]["evaluation"][0]
+        if old.get("warmup_decision_check_s"):
+            expected_warm["scenario"]["decision_check_s"] = int(
+                old["warmup_decision_check_s"])
         actual_warm = yaml.safe_load((Path(result["attempt_dir"])/"warmup_config.yaml").read_text())
         if actual_warm != expected_warm:
             raise ValueError("completed warmup configuration differs from source task")
     matrix = copy.deepcopy(original)
+    # Frozen v2 profile artifacts are copied first so the rebranched tasks
+    # reference the copies under this output root — portable export and
+    # relocation must never reach back into the source matrix tree.
+    profile_targets = {}
+    if (matrix_path.parent/"thermal_profiles").is_dir():
+        shutil.copytree(matrix_path.parent/"thermal_profiles",
+                        output_dir/"thermal_profiles")
+    for name in ("equipment_profile.json", "schedule_profile.json"):
+        src = matrix_path.parent/name
+        if src.exists():
+            shutil.copyfile(src, output_dir/name)
+    def _copied_profile(task, field):
+        """Redirect a task's profile path to the copy under output_dir."""
+        src = task.get(field)
+        if not src:
+            return
+        p = Path(src)
+        if field == "thermal_profile":
+            cand = output_dir/"thermal_profiles"/p.name
+        else:
+            cand = output_dir/p.name
+        if cand.exists():
+            # Path relocation never changes identity: the task's recorded
+            # sha256 still binds the content.
+            task[field] = str(cand)
     matrix["input_hashes"] = {
         str(Path(raw) if Path(raw).is_absolute() else (matrix_path.parent / raw).resolve()): digest
         for raw, digest in original["input_hashes"].items()}
@@ -65,10 +93,19 @@ def rebranch(matrix_path, output_dir, decision_check_s=300):
         attempt = Path(result["attempt_dir"])
         cp = attempt/"warmup/checkpoint.json"
         config = attempt/"warmup_config.yaml"
+        for field in ("thermal_profile", "equipment_profile",
+                      "schedule_profile"):
+            _copied_profile(task, field)
         task["shared_warmup"] = dict(checkpoint=str(cp), sha256=sha256(cp),
             config=str(config), config_sha256=sha256(config),
             decision_check_s=original["decision_check_s"],
             scenario_id=task.get("scenario_id", task["mode"]),
+            # Reuse is bound to the same frozen research identity: a warmup
+            # produced under another schedule/thermal/equipment profile is
+            # rejected even when the plain config signature agrees.
+            thermal_profile_sha256=task.get("thermal_profile_sha256"),
+            equipment_profile_sha256=task.get("equipment_profile_sha256"),
+            schedule_profile_sha256=task.get("schedule_profile_sha256"),
             rationale="fixed common operational initial state; same policy/device with a coarser declared warmup grid")
         matrix["input_hashes"][str(cp)] = sha256(cp)
         matrix["input_hashes"][str(config)] = sha256(config)
@@ -104,14 +141,6 @@ def rebranch(matrix_path, output_dir, decision_check_s=300):
         shutil.copytree(matrix_path.parent/name, output_dir/name)
     for name in ("category_audit.json", "policy_parameters.json"):
         shutil.copyfile(matrix_path.parent/name, output_dir/name)
-    # Frozen v2 profiles follow the rebanched matrix and stay hash-bound.
-    if (matrix_path.parent/"thermal_profiles").is_dir():
-        shutil.copytree(matrix_path.parent/"thermal_profiles",
-                        output_dir/"thermal_profiles")
-    for name in ("equipment_profile.json", "schedule_profile.json"):
-        src = matrix_path.parent/name
-        if src.exists():
-            shutil.copyfile(src, output_dir/name)
     matrix["initialization_matrix"] = str(matrix_path.resolve())
     matrix["warmup_decision_check_s"] = original["decision_check_s"]
     matrix["decision_check_s"] = decision_check_s

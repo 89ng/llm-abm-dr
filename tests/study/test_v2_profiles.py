@@ -105,13 +105,24 @@ def test_composite_components_alignment():
     assert [c["period_mapped"] for c in comps] == ["1946-1960", "2001-2010"]
     with pytest.raises(ValueError):
         tr.building_components(record(id_class="I/II", ratio="0.5"), r)
-    # Fewer eras than components -> equal-weight era mixture, not a guess.
-    mixed = tr.building_components(
-        record(id_class="I/I/I", ratio="0.5/0.3/0.2"),
-        row(qb_period="1919-1945/1946-1960"))
-    assert len(mixed) == 6
-    assert abs(sum(c["ratio"] for c in mixed) - 1.0) < 1e-9
-    assert all("period_component_ambiguity" in c["flags"] for c in mixed)
+    # Fewer eras than components with >1 periods is an alignment ambiguity:
+    # it must fail loudly, never equal-mix or guess (R4 acceptance).
+    with pytest.raises(ValueError):
+        tr.building_components(
+            record(id_class="I/I/I", ratio="0.5/0.3/0.2"),
+            row(qb_period="1919-1945/1946-1960"))
+    # A single period token is broadcast to every component and flagged.
+    bcast = tr.building_components(
+        record(id_class="I/II", ratio="0.5/0.5"),
+        row(qb_period="1946-1960"))
+    assert len(bcast) == 2
+    assert all("common_period_broadcast_to_components" in c["flags"]
+               for c in bcast)
+    # Zero-share components are legal and carry no probability mass.
+    zeroed = tr.building_components(
+        record(id_class="I/II", ratio="1/0"),
+        row(qb_period="1961-1970"))
+    assert [c["ratio"] for c in zeroed] == [1.0, 0.0]
 
 
 def test_freeze_profile_same_building_shared_class():
@@ -350,8 +361,11 @@ def test_task_profile_binding(tmp_path):
             "equipment_profile": str(ep),
             "schedule_recipe": "legacy_single_evening_v1",
             "schedule_profile_sha256": sched.schedule_profile_sha256(sprof),
-            "schedule_profile": str(sp), "scenario": {}}
+            "schedule_profile": str(sp), "scenario": {},
+            "windows": sprof["windows"]}
     good = {"scenario": {"horizon_s": sprof["horizon_s"],
+                         "calendar_start": sprof["calendar_start"],
+                         "calendar_timezone": sprof["timezone"],
                          "households": [{"household_id": "1",
                                          "C_J_K": thermal["1"]["C_J_K"],
                                          "UA_W_K": thermal["1"]["UA_W_K"],
