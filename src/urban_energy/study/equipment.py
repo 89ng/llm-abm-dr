@@ -51,7 +51,8 @@ from ..parameters.thermal.mapping import carrier_components_from_source
 
 EQUIPMENT_RECIPES = ("legacy_qb_first_v1", "survey_primary_v1")
 EQUIPMENT_SCENARIOS = (
-    "observed", "gas_accounting", "oil_accounting", "heat_pump_accounting")
+    "observed", "gas_accounting", "oil_accounting", "heat_pump_accounting",
+    "counterfactual_heat_pump_retrofit")
 UNKNOWN_STRATEGY = "thermal_only_unknown"
 PROFILE_SCHEMA = "equipment_profile_v1"
 STATUS_ORDER = (
@@ -216,6 +217,28 @@ def _normalize_source(raw: Any) -> dict[str, Any]:
             "informative": informative}
 
 
+def _system_token_tech(token: str) -> str:
+    """Technology family of ONE raw system token, keeping slot positions:
+    empty/unknown/no-heat tokens are 'uninformative'; labels that parse
+    but do not name a device family are 'uninterpretable'."""
+    if not token or token in _SOURCE_UNKNOWN_TOKENS \
+            or token in _NO_HEAT_TOKENS:
+        return "uninformative"
+    if token in _SYSTEM_TECH:
+        return _SYSTEM_TECH[token]
+    if "heat pump" in token:
+        return "heat_pump"          # QB "air/water heat pump ..." aliases
+    if token.startswith("heat exchanger"):
+        return "district_exchanger"
+    if "electrical heater" in token or "electric heater" in token:
+        return "direct_electric"
+    if "boiler" in token:
+        return "fuel_boiler"
+    if "stove" in token:
+        return "stove"
+    return "uninterpretable"
+
+
 def _normalize_system(raw: Any) -> dict[str, Any]:
     """Normalize a heating-system label into a technology family."""
     tokens, empty_slot = _split_field(raw)
@@ -233,20 +256,8 @@ def _normalize_system(raw: Any) -> dict[str, Any]:
                 "tokens": tokens, "unmapped": [],
                 "declared_no_heat": False, "empty_slot": empty_slot}
     token = informative[0]
-    if token in _SYSTEM_TECH:
-        tech = _SYSTEM_TECH[token]
-    elif "heat pump" in token:
-        tech = "heat_pump"          # QB "air/water heat pump ..." aliases
-    elif token.startswith("heat exchanger"):
-        tech = "district_exchanger"
-    elif "electrical heater" in token or "electric heater" in token:
-        tech = "direct_electric"
-    elif "boiler" in token:
-        tech = "fuel_boiler"
-    elif "stove" in token:
-        tech = "stove"
-    else:
-        tech = "uninterpretable"
+    tech = _system_token_tech(token)
+    if tech == "uninterpretable":
         return {"kind": "uninterpretable", "tech": tech, "tokens": tokens,
                 "unmapped": [token], "declared_no_heat": False,
                 "empty_slot": empty_slot}
@@ -272,137 +283,212 @@ def _unknown_equivalent(priors, *, provenance: str) -> dict:
 
 def _resolved_result(*, status, carrier, technology, is_hp, carriers,
                      ambient, conversion, evidence, flags,
-                     declared_carrier=None):
+                     declared_carrier=None, unavailable_reason=None):
     available = (conversion == "resolved"
-                 and carrier not in ("unknown",)
+                 and carrier not in ("unknown", "other")
                  and status in ("resolved", "assumption_resolved",
                                 "annotated_qb_proxy"))
-    reasons = {"conversion_unknown": "conversion unknown for declared "
-                                     "carrier; delivered-heat equivalent "
-                                     "only",
-               "unresolved": "equipment unresolved; delivered-heat "
-                             "equivalent only"}
+    if not available and unavailable_reason is None:
+        if carrier == "other":
+            # 'Other' is always an accounting-equivalent channel, never
+            # metered final energy. Solar-labelled others get their own
+            # boundary reason instead of being lumped with generic
+            # 'Others/Others'.
+            solar = any("solar" in (c.get("technology") or "")
+                        or "solar" in (c.get("provenance") or "")
+                        for c in carriers if isinstance(c, dict))
+            unavailable_reason = (
+                "solar thermal delivered heat is unmetered; "
+                "accounting-equivalent boundary only" if solar else
+                "carrier 'other' is an accounting equivalent, not "
+                "metered final energy")
+        else:
+            reasons = {"conversion_unknown":
+                           "conversion unknown for declared carrier; "
+                           "delivered-heat equivalent only",
+                       "unresolved":
+                           "equipment unresolved; delivered-heat "
+                           "equivalent only"}
+            unavailable_reason = reasons.get(conversion,
+                                             "equipment unresolved")
     return {"status": status, "carrier": carrier,
             "declared_carrier": declared_carrier or carrier,
             "technology": technology, "is_heat_pump": is_hp,
             "ambient_source": ambient,
             "conversion_status": conversion,
             "final_energy_available": bool(available),
-            "unavailable_reason": None if available else reasons.get(
-                conversion, "equipment unresolved"),
+            "unavailable_reason": None if available else unavailable_reason,
             "carriers": carriers, "evidence": evidence,
             "quality_flags": flags,
             "included_in_equipped_experiment": True,
             "no_heat_generator": False}
 
 
-def _composite_resolution(src, shares_raw, priors, evidence, flags):
-    """Resolve a composite source ONLY with explicit delivered-heat shares.
+def _composite_unresolved(provenance, flag, priors, evidence, flags):
+    return _resolved_result(
+        status="composite_unresolved", carrier="unknown",
+        technology="composite", is_hp=False,
+        carriers=[_unknown_equivalent(priors, provenance=provenance)],
+        ambient="unspecified", conversion="unresolved",
+        evidence=evidence, flags=flags + [flag])
 
-    Shares must exist, align one-to-one with source tokens, be finite,
-    non-negative and sum to one within float tolerance. Any violation keeps
-    the source unresolved — never equal-mix or assume all-heat-pump."""
+
+def _slot_technology(carrier, src_tech, sys_tech):
+    """Apply the compatibility rules to ONE source/system slot pair.
+
+    Returns (component_technology, None, None) on success or
+    (None, failure_kind, reason) where failure_kind is 'conflict' (a true
+    technical contradiction like fuel + heat pump) or
+    'conversion_unknown'/'unresolved' (insufficient evidence)."""
+    if src_tech == "heat_pump":
+        if sys_tech in ("heat_pump", "uninformative"):
+            return "heat_pump", None, None
+        return None, "conflict", f"heat_pump_source_vs_{sys_tech}"
+    if carrier == "electricity":
+        if sys_tech == "heat_pump":
+            return "heat_pump", None, None
+        if sys_tech == "direct_electric":
+            return "direct_electric", None, None
+        if sys_tech == "fuel_boiler":
+            return "electric_boiler", None, None
+        if sys_tech in ("uninformative", "uninterpretable", "composite"):
+            return None, "conversion_unknown", \
+                "electricity_declared_conversion_unknown"
+        return None, "conflict", f"electricity_vs_{sys_tech}"
+    allowed = _SOURCE_COMPATIBLE_TECH.get(carrier, set())
+    if sys_tech in allowed:
+        return (sys_tech if sys_tech != "uninformative"
+                else src_tech or "fuel_conversion"), None, None
+    return None, "conflict", f"{carrier}_vs_{sys_tech}"
+
+
+def _composite_resolution(src, sysinfo, shares_raw, priors, evidence,
+                          flags):
+    """Resolve a composite source ONLY with explicit delivered-heat
+    shares, aligning source, system and share arrays by ORIGINAL slot
+    position — empty and unknown slots are preserved and never re-packed
+    before matching.
+
+    Shares must exist, align one-to-one with source slots, be finite,
+    non-negative and sum to one within float tolerance. A single system
+    token broadcasts to every slot; a composite system must align
+    slot-by-slot. Any violation keeps the source unresolved — never
+    equal-mix, drop slots, or assume all-heat-pump."""
     assumptions = _accounting(priors)
-    tokens = src["informative"]
+    slots = src["tokens"]  # original split: keeps empty/unknown positions
+    if not slots or src["empty_slot"]:
+        # An empty slot makes positional evidence unalignable: the share
+        # attached to that position cannot be attributed to any carrier.
+        return _composite_unresolved(
+            "composite_source_empty_slot_thermal_only",
+            "composite_source_empty_slot", priors, evidence, flags)
     if shares_raw is None:
-        return _resolved_result(
-            status="composite_unresolved", carrier="unknown",
-            technology="composite", is_hp=False,
-            carriers=[_unknown_equivalent(
-                priors, provenance="composite_source_without_delivered_"
-                                   "shares_thermal_only")],
-            ambient="unspecified", conversion="unresolved",
-            evidence=evidence,
-            flags=flags + ["composite_source_without_delivered_shares"])
+        return _composite_unresolved(
+            "composite_source_without_delivered_shares_thermal_only",
+            "composite_source_without_delivered_shares",
+            priors, evidence, flags)
     if isinstance(shares_raw, str):
         share_tokens = [t.strip() for t in shares_raw.split("/")]
     else:
         share_tokens = list(shares_raw)
-    if len(share_tokens) != len(tokens):
-        return _resolved_result(
-            status="composite_unresolved", carrier="unknown",
-            technology="composite", is_hp=False,
-            carriers=[_unknown_equivalent(
-                priors, provenance="composite_shares_misaligned_"
-                                   "thermal_only")],
-            ambient="unspecified", conversion="unresolved",
-            evidence=evidence,
-            flags=flags + ["composite_share_length_mismatch:"
-                           f"{len(share_tokens)}vs{len(tokens)}"])
+    if len(share_tokens) != len(slots):
+        return _composite_unresolved(
+            "composite_shares_misaligned_thermal_only",
+            f"composite_share_length_mismatch:"
+            f"{len(share_tokens)}vs{len(slots)}", priors, evidence, flags)
     shares = []
     for t in share_tokens:
         try:
             s = float(t)
         except (TypeError, ValueError):
-            return _resolved_result(
-                status="composite_unresolved", carrier="unknown",
-                technology="composite", is_hp=False,
-                carriers=[_unknown_equivalent(
-                    priors, provenance="composite_share_nonnumeric_"
-                                       "thermal_only")],
-                ambient="unspecified", conversion="unresolved",
-                evidence=evidence,
-                flags=flags + [f"composite_share_nonnumeric:{t}"])
+            return _composite_unresolved(
+                "composite_share_nonnumeric_thermal_only",
+                f"composite_share_nonnumeric:{t}", priors, evidence, flags)
         if not math.isfinite(s) or s < 0:
-            return _resolved_result(
-                status="composite_unresolved", carrier="unknown",
-                technology="composite", is_hp=False,
-                carriers=[_unknown_equivalent(
-                    priors, provenance="composite_share_invalid_"
-                                       "thermal_only")],
-                ambient="unspecified", conversion="unresolved",
-                evidence=evidence,
-                flags=flags + [f"composite_share_invalid:{t}"])
+            return _composite_unresolved(
+                "composite_share_invalid_thermal_only",
+                f"composite_share_invalid:{t}", priors, evidence, flags)
         shares.append(s)
     if not math.isclose(sum(shares), 1.0, abs_tol=1e-6):
-        return _resolved_result(
-            status="composite_unresolved", carrier="unknown",
-            technology="composite", is_hp=False,
-            carriers=[_unknown_equivalent(
-                priors, provenance="composite_shares_not_unit_"
-                                   "thermal_only")],
-            ambient="unspecified", conversion="unresolved",
-            evidence=evidence,
-            flags=flags + ["composite_shares_do_not_sum_to_one"])
-    components = []
-    is_hp = False
-    primary = None
-    for token, share in zip(tokens, shares):
+        return _composite_unresolved(
+            "composite_shares_not_unit_thermal_only",
+            "composite_shares_do_not_sum_to_one", priors, evidence, flags)
+    # System slots: a single token (or an uninformative declaration)
+    # broadcasts to every component; a composite system must align
+    # one-to-one with the source slots.
+    sys_tokens = sysinfo["tokens"]
+    if len(sys_tokens) <= 1:
+        sys_techs = [sysinfo["tech"]] * len(slots)
+    elif len(sys_tokens) == len(slots):
+        sys_techs = [_system_token_tech(t) for t in sys_tokens]
+    else:
+        return _composite_unresolved(
+            "composite_system_source_misaligned_thermal_only",
+            f"composite_system_source_slot_mismatch:"
+            f"{len(sys_tokens)}vs{len(slots)}", priors, evidence, flags)
+    merged: dict[tuple, dict] = {}
+    order: list[tuple] = []
+    ambient = "unspecified"
+    for token, share, sys_tech in zip(slots, shares, sys_techs):
+        if not token or token in _SOURCE_UNKNOWN_TOKENS \
+                or token in _NO_HEAT_TOKENS:
+            # A declared share attached to an empty/unknown slot cannot be
+            # attributed to any carrier — the whole mix stays unresolved.
+            return _composite_unresolved(
+                "composite_slot_unknown_carrier_thermal_only",
+                f"composite_slot_unknown_carrier:{token or '<empty>'}",
+                priors, evidence, flags)
         info = dict(src["mapped"]).get(token)
-        if info is None or info["carrier"] is None:
-            return _resolved_result(
-                status="composite_unresolved", carrier="unknown",
-                technology="composite", is_hp=False,
-                carriers=[_unknown_equivalent(
-                    priors, provenance="composite_token_unmapped_"
-                                       "thermal_only")],
-                ambient="unspecified", conversion="unresolved",
-                evidence=evidence,
-                flags=flags + [f"composite_token_unmapped:{token}"])
+        if info is None:
+            return _composite_unresolved(
+                "composite_token_unmapped_thermal_only",
+                f"composite_token_unmapped:{token}",
+                priors, evidence, flags)
         if info["technology"] == "ambient":
-            return _resolved_result(
-                status="composite_unresolved", carrier="unknown",
-                technology="composite", is_hp=False,
-                carriers=[_unknown_equivalent(
-                    priors, provenance="composite_ambient_without_"
-                                       "technology_thermal_only")],
-                ambient="unspecified", conversion="unresolved",
-                evidence=evidence,
-                flags=flags + ["composite_ambient_label_needs_"
-                               "heat_pump_technology"])
-        comp = _component(info["carrier"],
-                          info["technology"], assumptions,
+            if sys_tech != "heat_pump":
+                return _composite_unresolved(
+                    "composite_ambient_without_technology_thermal_only",
+                    "composite_ambient_label_needs_heat_pump_technology",
+                    priors, evidence, flags)
+            carrier, technology = "electricity", "heat_pump"
+            ambient = info["ambient"]
+        else:
+            carrier = info["carrier"]
+            technology, failure, reason = _slot_technology(
+                carrier, info["technology"], sys_tech)
+            if failure == "conflict":
+                return _conflict(evidence, flags, priors,
+                                 "composite:" + "+".join(slots),
+                                 "composite system", reason)
+            if failure:
+                return _composite_unresolved(
+                    f"composite_slot_{reason}_thermal_only",
+                    f"composite_slot_{reason}:{token}",
+                    priors, evidence, flags)
+            if ambient == "unspecified":
+                ambient = info.get("ambient") or "unspecified"
+        comp = _component(carrier, technology, assumptions,
                           provenance="composite_explicit_delivered_share")
         comp["share"] = share
-        components.append(comp)
-        if info["technology"] == "heat_pump":
-            is_hp = True
+        key = (carrier, technology)
+        if key in merged:
+            # Same-class duplicate slots ('Gas/Gas'+'Boiler/Boiler')
+            # merge into one component with the summed share.
+            merged[key]["share"] += share
+        else:
+            merged[key] = comp
+            order.append(key)
+    components = [merged[k] for k in order]
+    is_hp = any(k[1] == "heat_pump" for k in order)
+    primary = None
+    for k in order:
+        share = merged[k]["share"]
         if share and (primary is None or share > primary[1]):
-            primary = (info["carrier"], share)
+            primary = (k[0], share)
     return _resolved_result(
         status="resolved", carrier=primary[0] if primary else "unknown",
         technology="composite_explicit_shares", is_hp=is_hp,
-        carriers=components, ambient="unspecified",
+        carriers=components, ambient=ambient,
         conversion="resolved", evidence=evidence,
         flags=flags + ["composite_source_explicit_delivered_shares"])
 
@@ -435,10 +521,8 @@ def _survey_pair_resolution(survey_source, survey_system, priors,
             src_tech = info["technology"]
             ambient = info.get("ambient") or "unspecified"
     elif src["kind"] == "composite":
-        if src["empty_slot"]:
-            flags.append("composite_source_empty_slot")
-        return _composite_resolution(src, delivered_shares, priors,
-                                     evidence, flags)
+        return _composite_resolution(src, sysinfo, delivered_shares,
+                                     priors, evidence, flags)
     if src["kind"] == "ambient_only":
         # An ambient-source label alone cannot confirm equipment.
         return _unknown_or_fallback(
@@ -566,14 +650,33 @@ def _unknown_or_fallback(src, sysinfo, priors, evidence, flags, *,
     return None  # caller decides QB fallback / unknown
 
 
+def _collapse_same_tokens(raw: Any) -> Any:
+    """Collapse a composite field whose every non-empty slot repeats the
+    same token ('Gas/Gas' -> 'Gas'). Empty slots or differing tokens keep
+    the original string so slot alignment still applies."""
+    if raw is None:
+        return raw
+    parts = [p.strip() for p in str(raw).split("/")]
+    if len(parts) < 2:
+        return raw
+    if any(p == "" for p in parts):
+        return raw
+    if len({_norm(p) for p in parts}) == 1:
+        return parts[0]
+    return raw
+
+
 def _qb_pair_resolution(qb_source, qb_system, priors, flags, *,
                         valid_match=True):
     """QB annotated-proxy rules (spec §6.3): HP system aliases, ambient
-    source aliases, composite needs explicit shares, No heat generator is
-    never usable as equipment evidence."""
+    source aliases, composite needs explicit shares (identical repeated
+    tokens collapse first), No heat generator is never usable as
+    equipment evidence."""
     assumptions = _accounting(priors)
     if not valid_match:
         return None, flags + ["qb_proxy_match_unresolved_not_usable"]
+    qb_source = _collapse_same_tokens(qb_source)
+    qb_system = _collapse_same_tokens(qb_system)
     src = _normalize_source(qb_source)
     sysinfo = _normalize_system(qb_system)
     if sysinfo["declared_no_heat"] or src["kind"] == "no_heat":
@@ -612,15 +715,42 @@ def _qb_pair_resolution(qb_source, qb_system, priors, flags, *,
                     "carrier": "electricity", "technology": "heat_pump",
                     "is_heat_pump": True, "carriers": [comp],
                     "ambient_source": ambient}, flags
-        return None, flags + ["qb_proxy_hp_system_vs_known_source_"
-                              "discrepancy"]
-    if sysinfo["kind"] == "known" and src["kind"] == "known":
+        # A known *electric* source + HP system is compatible evidence:
+        # Electricity declares only the carrier, and the system supplies
+        # the conversion (same rule as the survey decision table).
+        if src["kind"] == "known":
+            info = dict(src["mapped"]).get(src["informative"][0])
+            if info and info["carrier"] == "electricity" \
+                    and info["technology"] != "heat_pump":
+                comp = _component(
+                    "electricity", "heat_pump", assumptions,
+                    provenance="qb_annotated_proxy_heat_pump")
+                return {"status": "annotated_qb_proxy",
+                        "carrier": "electricity",
+                        "technology": "heat_pump",
+                        "is_heat_pump": True, "carriers": [comp],
+                        "ambient_source": ambient}, flags + [
+                            "qb_electricity_source_heat_pump_system"]
+            # Fuel/other source vs HP system remains a discrepancy, not
+            # an HP; a declared heat-pump *source* resolves below.
+            if info and info["technology"] != "heat_pump":
+                return None, flags + [
+                    "qb_proxy_hp_system_vs_known_source_discrepancy"]
+        # fall through to the generic pair path for a declared HP source
+    if src["kind"] == "known":
+        # Known QB source: apply the same source/system compatibility
+        # table as the survey path — an uninformative or absent system
+        # keeps the declared carrier instead of discarding the evidence.
         pair = _survey_pair_resolution(qb_source, qb_system, priors,
                                        {}, list(flags))
         if pair is not None and pair.get("status") in (
-                "resolved", "assumption_resolved"):
+                "resolved", "assumption_resolved") \
+                and pair.get("conversion_status") == "resolved":
             pair["status"] = "annotated_qb_proxy"
             return pair, flags + pair["quality_flags"][len(flags):]
+        return None, flags + ["qb_proxy_pair_not_resolvable:" +
+                              str(None if pair is None else
+                                  pair.get("conversion_status"))]
     return None, flags + ["qb_proxy_not_usable"]
 
 
@@ -746,7 +876,7 @@ def resolve_equipment(survey_row: Mapping[str, Any],
             if qb_res is not None:
                 flags.append("proxy_equipment_fallback")
                 qb_status = qb_res.get("status", "annotated_qb_proxy")
-                return _resolved_result(
+                res = _resolved_result(
                     status=qb_status,
                     carrier=qb_res["carrier"],
                     technology=qb_res["technology"],
@@ -756,7 +886,8 @@ def resolve_equipment(survey_row: Mapping[str, Any],
                     conversion=("resolved" if qb_status == "annotated_qb_proxy"
                                 else qb_res.get("conversion_status",
                                                "unresolved")),
-                    evidence=evidence, flags=flags)
+                    evidence=evidence, flags=flags,
+                    unavailable_reason=qb_res.get("unavailable_reason"))
         else:
             if not both_survey_unknown:
                 flags.append("qb_fallback_not_permitted_"
@@ -765,13 +896,14 @@ def resolve_equipment(survey_row: Mapping[str, Any],
                 flags.append("qb_fallback_disabled")
             elif not match_ok:
                 flags.append("qb_fallback_match_invalid")
-        res = _resolved_result(
-            status="unknown", carrier="unknown", technology="unknown",
-            is_hp=False,
-            carriers=[_unknown_equivalent(
-                priors, provenance="thermal_only_unknown")],
-            ambient="unspecified", conversion="unresolved",
-            evidence=evidence, flags=flags)
+        if res is None:
+            res = _resolved_result(
+                status="unknown", carrier="unknown", technology="unknown",
+                is_hp=False,
+                carriers=[_unknown_equivalent(
+                    priors, provenance="thermal_only_unknown")],
+                ambient="unspecified", conversion="unresolved",
+                evidence=evidence, flags=flags)
     if strict_final_energy and not res["final_energy_available"]:
         hid = (matched_row or {}).get("household_id") \
             or (survey_row or {}).get("household_id") or "?"
@@ -826,6 +958,14 @@ def counterfactual_carriers(equipment_scenario: str, priors) -> list[dict]:
     if equipment_scenario == "heat_pump_accounting":
         return [_component("electricity", "heat_pump", assumptions,
                            provenance="counterfactual_accounting_only:heat_pump")]
+    if equipment_scenario == "counterfactual_heat_pump_retrofit":
+        # Explicit supported override: a declared retrofit installs an
+        # electric heat pump — this is the ONLY scenario under which an
+        # observed 'no heat generator' household may enter a heating
+        # study (enforced in build_run_config).
+        return [_component("electricity", "heat_pump", assumptions,
+                           provenance="counterfactual_retrofit_"
+                                      "heat_pump_installed")]
     if equipment_scenario == "observed":
         raise ValueError("observed scenario uses resolved carriers")
     raise ValueError(f"unknown equipment_scenario {equipment_scenario!r}")

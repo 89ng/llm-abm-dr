@@ -372,10 +372,18 @@ def test_task_profile_binding(tmp_path):
                                          "heating_capacity_W": thermal["1"]["heating_capacity_W"],
                                          "building_id": "1001"}]},
             "closed_loop": {"dr_events": [],
+                            # prepare always writes this binding; a
+                            # hand-rolled config without it must fail.
+                            "schedule_identity": {
+                                "recipe": sprof["schedule_recipe"],
+                                "profile_sha256":
+                                    sched.schedule_profile_sha256(sprof)},
                             "household_overrides": {"1": {"carriers":
                                 eprof["households"]["1"]["carriers"]}}}}
     dr_cfg = {"scenario": dict(good["scenario"]),
               "closed_loop": {"dr_events": sched.dr_event_list(sprof),
+                              "schedule_identity": dict(
+                                  good["closed_loop"]["schedule_identity"]),
                               "household_overrides": good["closed_loop"]["household_overrides"]}}
     _verify_task_profiles(task, {"no_dr": good, "with_dr": dr_cfg})
     bad = json.loads(json.dumps(good))

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Mapping
@@ -42,6 +43,51 @@ def _parse_local_midnight(value: str, tz: ZoneInfo) -> datetime:
             f"evaluation_start offset {dt.utcoffset()} does not match "
             f"{tz} on {dt.date()} (expected {local.utcoffset()})")
     return local
+
+
+def _integral_param(spec: Mapping[str, Any], key: str, default: int) -> int:
+    """Integer calendar parameter (day counts). A non-integral value must
+    be rejected — ``int()`` truncation would silently change the declared
+    schedule (e.g. event_days=2.9 -> 2)."""
+    raw = spec.get(key, default)
+    if isinstance(raw, bool):
+        raise ValueError(f"{key} must be an integer, got {raw!r}")
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        raise ValueError(f"{key} must be an integer, got {raw!r}")
+    if not value.is_integer():
+        raise ValueError(
+            f"{key}={raw!r} is not integral; calendar day counts must be "
+            "whole days (no implicit truncation)")
+    return int(value)
+
+
+def _hour_param(spec: Mapping[str, Any], key: str,
+                default: float) -> float:
+    """Hour-valued calendar parameter at explicit second precision.
+    Fractional hours (17.75 -> 17:45) are supported; values not resolving
+    to whole seconds are rejected rather than truncated."""
+    raw = spec.get(key, default)
+    if isinstance(raw, bool):
+        raise ValueError(f"{key} must be a number of hours, got {raw!r}")
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        raise ValueError(f"{key} must be a number of hours, got {raw!r}")
+    if not math.isfinite(value):
+        raise ValueError(f"{key} must be finite, got {raw!r}")
+    seconds = value * 3600
+    if abs(seconds - round(seconds)) > 1e-6:
+        raise ValueError(
+            f"{key}={raw!r} does not resolve to whole seconds; calendar "
+            "parameters support explicit second precision only")
+    return value
+
+
+def _fmt_hour(hours: float) -> str:
+    total = int(round(hours * 3600)) % 86400
+    return f"{total // 3600:02d}:{(total % 3600) // 60:02d}"
 
 
 def _check_local_time(local: datetime, tz: ZoneInfo, label: str) -> None:
@@ -84,7 +130,7 @@ def compile_schedule(spec: Mapping[str, Any]) -> dict[str, Any]:
     tz = ZoneInfo(spec.get("timezone") or DEFAULT_TZ)
     evaluation_start = _parse_local_midnight(
         str(spec["evaluation_start"]), tz)
-    warmup_days = int(spec.get("warmup_days", 0))
+    warmup_days = _integral_param(spec, "warmup_days", 0)
     if warmup_days < 0:
         raise ValueError("warmup_days must be non-negative")
     # Local-date arithmetic, not fixed-offset subtraction: a warmup window
@@ -106,9 +152,9 @@ def compile_schedule(spec: Mapping[str, Any]) -> dict[str, Any]:
     # transition it is not exactly warmup_days*86400 physical seconds.
     eval_start_s = to_elapsed(evaluation_start)
     if recipe == "legacy_single_evening_v1":
-        evaluation_days = int(spec.get("evaluation_days", 3))
-        start_hour = float(spec.get("event_start_hour", 18.0))
-        duration_h = float(spec.get("event_duration_h", 2.0))
+        evaluation_days = _integral_param(spec, "evaluation_days", 3)
+        start_hour = _hour_param(spec, "event_start_hour", 18.0)
+        duration_h = _hour_param(spec, "event_duration_h", 2.0)
         if evaluation_days < 1 or not (0 <= start_hour < 24) \
                 or duration_h <= 0 or start_hour + duration_h > 24 * evaluation_days:
             raise ValueError("legacy event outside evaluation horizon")
@@ -125,7 +171,12 @@ def compile_schedule(spec: Mapping[str, Any]) -> dict[str, Any]:
             start_s=e, end_s=f,
             offered_delta_K=float(spec.get("offered_delta_K", 2.0)),
             direction=str(spec.get("direction", "heating"))))
-        eval_end_s = eval_start_s + evaluation_days * 86400
+        # Local-midnight arithmetic: a multi-day evaluation crossing a DST
+        # transition is not evaluation_days*86400 physical seconds.
+        end_date = evaluation_start.date() + timedelta(days=evaluation_days)
+        eval_end_s = to_elapsed(
+            datetime(end_date.year, end_date.month, end_date.day,
+                     tzinfo=tz))
         windows = {"evaluation": [eval_start_s, eval_end_s],
                    "pre_event": [eval_start_s, e],
                    "event": [e, f],
@@ -135,10 +186,10 @@ def compile_schedule(spec: Mapping[str, Any]) -> dict[str, Any]:
                          "event_start_hour": start_hour,
                          "event_duration_h": duration_h}
     else:
-        days = int(spec.get("event_days", 7))
-        start_hour = int(spec.get("start_hour", 17))
-        end_hour = int(spec.get("end_hour", 22))
-        tail_h = int(spec.get("post_event_observation_h", 72))
+        days = _integral_param(spec, "event_days", 7)
+        start_hour = _hour_param(spec, "start_hour", 17.0)
+        end_hour = _hour_param(spec, "end_hour", 22.0)
+        tail_h = _hour_param(spec, "post_event_observation_h", 72.0)
         if days < 1 or not (0 <= start_hour < end_hour <= 24) or tail_h < 0:
             raise ValueError("invalid daily_peak schedule parameters")
         if "evaluation_days" in spec:
@@ -163,9 +214,9 @@ def compile_schedule(spec: Mapping[str, Any]) -> dict[str, Any]:
             day = evaluation_start.date() + timedelta(days=i)
             end_day = day if end_hour < 24 else day + timedelta(days=1)
             start_local = datetime(day.year, day.month, day.day,
-                                   start_hour, tzinfo=tz)
+                                   tzinfo=tz) + timedelta(hours=start_hour)
             end_local = datetime(end_day.year, end_day.month, end_day.day,
-                                 end_hour % 24, tzinfo=tz)
+                                 tzinfo=tz) + timedelta(hours=end_hour % 24)
             _check_local_time(start_local, tz, f"event_{i+1}_start")
             _check_local_time(end_local, tz, f"event_{i+1}_end")
             e, f = to_elapsed(start_local), to_elapsed(end_local)
@@ -190,7 +241,7 @@ def compile_schedule(spec: Mapping[str, Any]) -> dict[str, Any]:
                 offered_delta_K=delta, direction=direction))
             cursor = f
         last_end = events[-1]["end_s"]
-        eval_end_s = last_end + tail_h * 3600
+        eval_end_s = last_end + int(round(tail_h * 3600))
         windows["post_recovery"] = [cursor, eval_end_s]
         partitions.append("post_recovery")
         windows["evaluation"] = [eval_start_s, eval_end_s]
@@ -210,7 +261,8 @@ def compile_schedule(spec: Mapping[str, Any]) -> dict[str, Any]:
             windows[f"day_{day_count}"] = [a, b]
             day = nxt
         schedule_core = {"event_days": days,
-                         "local_window": f"{start_hour:02d}:00-{end_hour:02d}:00",
+                         "local_window": f"{_fmt_hour(start_hour)}-"
+                                         f"{_fmt_hour(end_hour)}",
                          "post_event_observation_h": tail_h}
     # partition integrity: contiguous, non-overlapping coverage of evaluation
     a_eval, b_eval = windows["evaluation"]

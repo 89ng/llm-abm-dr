@@ -40,7 +40,11 @@ def write_csv(path, rows):
         writer.writerows(rows)
 
 
-KNOWN_CARRIERS = tuple(c for c in CARRIERS if c != "unknown")
+# Metered final-energy channels only. 'other' is an accounting-
+# equivalent channel (unmetered delivered heat — e.g. solar thermal or
+# undetermined others) and 'unknown' is the thermal-only equivalent;
+# neither may enter known final-energy totals.
+KNOWN_CARRIERS = tuple(c for c in CARRIERS if c not in ("unknown", "other"))
 
 
 def extract_run(run_dir, scenario, windows, *, initial_checkpoint=None,
@@ -220,7 +224,9 @@ def extract_run(run_dir, scenario, windows, *, initial_checkpoint=None,
                     requested_target_C=requests[hid][-1] if requests[hid] else None,
                     comfort_low_C=p["comfort_low_C"], comfort_high_C=p["comfort_high_C"],
                     occupied=int(occupied), heat_kW=h["heating_delivered_W_avg"]/1000,
-                    hvac_electric_kW=h["hvac_final_energy_kWh"]["electricity"]*3600/dt,
+                    hvac_electric_kW=(None if not availability[hid][0]
+                        else h["hvac_final_energy_kWh"]["electricity"]
+                        * 3600 / dt),
                     non_hvac_kW=h["non_hvac_electricity_kWh"]*3600/dt,
                     capacity_limited=int(h["capacity_limited"]),
                     dr_status_at_end=ds.get("status"),
@@ -239,7 +245,7 @@ def extract_run(run_dir, scenario, windows, *, initial_checkpoint=None,
             r[key] = (comfort_at[b].get(pid, {}).get(key) or 0.) - (comfort_at[a].get(pid, {}).get(key) or 0.)
         r["mean_temperature_C"] /= b-a
         r["hvac_final_known_kWh"] = sum(r[f"hvac_{c}_kWh"]
-                                      for c in KNOWN_CARRIERS)
+                                        for c in KNOWN_CARRIERS)
         avail, reason = availability[hid]
         r["hvac_final_available"] = avail
         if avail:
@@ -247,9 +253,16 @@ def extract_run(run_dir, scenario, windows, *, initial_checkpoint=None,
                                    + r["hvac_unknown_kWh"])
             r["hvac_final_unavailable_reason"] = None
         else:
-            # Null, never zero: the unknown conversion must not enter known
-            # final-energy totals and must not be written as a real zero.
+            # Null, never zero: an unresolved/unmetered carrier means the
+            # metered components, the known total and the electricity
+            # peak are all unknown too — only the delivered-heat
+            # equivalent (hvac_unknown_kWh / hvac_other_kWh) stays as a
+            # diagnostic, never entering known totals.
             r["hvac_final_kWh"] = None
+            r["hvac_final_known_kWh"] = None
+            for c in KNOWN_CARRIERS:
+                r[f"hvac_{c}_kWh"] = None
+            r["peak_hvac_electric_kW"] = None
             r["hvac_final_unavailable_reason"] = reason
         start_t = temp_at.get(a, {}).get(hid)
         end_t = temp_at.get(b, {}).get(hid)
@@ -275,6 +288,8 @@ def pair_metrics(no_dr, with_dr, *, metadata=None):
             *[f"hvac_{c}_kWh" for c in CARRIERS], *COMFORT,
             "ordinary_requests", "ordinary_applied", "capacity_limited_h",
             "mean_temperature_C", "storage_delta_kWh",
+            "min_temperature_C", "max_temperature_C",
+            "peak_heat_kW", "peak_hvac_electric_kW", "occupied_h",
             "window_start_temperature_C", "window_end_temperature_C"]
     for dr in with_dr:
         no = base[dr["household_id"], dr["window"]]
@@ -288,8 +303,16 @@ def pair_metrics(no_dr, with_dr, *, metadata=None):
         for k in ("dr_accepted", "dr_declined", "dr_withdrawn", "dr_apply_executed",
                   "dr_apply_rejected", "restore_executed", "restore_rejected"):
             row[k] = dr[k]
-        row["hvac_final_available"] = dr.get("hvac_final_available", True)
-        row["hvac_final_unavailable_reason"] = dr.get(
-            "hvac_final_unavailable_reason")
+        # Per-arm availability fields — readers, union synthesis and the
+        # report must never infer availability from null energy alone.
+        for arm, src in (("no_dr", no), ("dr", dr)):
+            row[f"{arm}_hvac_final_available"] = src.get(
+                "hvac_final_available", True)
+            row[f"{arm}_hvac_final_unavailable_reason"] = src.get(
+                "hvac_final_unavailable_reason")
+        # Legacy unprefixed duplicates (DR arm) for older readers.
+        row["hvac_final_available"] = row["dr_hvac_final_available"]
+        row["hvac_final_unavailable_reason"] = row[
+            "dr_hvac_final_unavailable_reason"]
         out.append(row)
     return out

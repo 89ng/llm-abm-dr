@@ -599,7 +599,14 @@ def build_run_config(household_ids: Sequence[str], frozen_profiles: Sequence[Any
             # counterfactual override marks the run.
             eq_res=equipment_profile["households"][hid]
             if not eq_res["included_in_equipped_experiment"]:
-                raise ValueError(f"{hid}: equipment:{eq_res['status']}; excluded from heating study")
+                # Observed no-heat households stay safely excluded from a
+                # heating study — the only supported override is the
+                # explicit counterfactual retrofit scenario, which
+                # installs the device it declares.
+                if not (equipment_scenario
+                        == "counterfactual_heat_pump_retrofit"
+                        and eq_res.get("no_heat_generator")):
+                    raise ValueError(f"{hid}: equipment:{eq_res['status']}; excluded from heating study")
             carriers=effective_carriers(eq_res,equipment_scenario,priors or EngineeringPriors())
             thermal["carriers"]=carriers
             thermal["equipment_status"]=eq_res["status"]

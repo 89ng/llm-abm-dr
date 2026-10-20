@@ -279,6 +279,35 @@ def components_signature(components: Sequence[Mapping[str, Any]]) -> str:
         json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
+def _raw_source_signature(row_evidence: Mapping[str, Any]) -> dict:
+    """Raw building-level physical evidence that must agree across all
+    households sharing a canonical building. Numeric-looking values are
+    compared as floats so '2.0' and '2.00' agree; per-dwelling fields
+    (survey floor area, UA_W_K) are deliberately absent."""
+    sig = {}
+    for key in ("qb_egid", "qb_period", "qb_area_era_m2",
+                "qb_thermal_transmittance_signature_kW_m2_K"):
+        value = row_evidence.get(key)
+        try:
+            # Quantize at 1e-12: '0.00181' and '0.0018100000000000002'
+            # are the same physical figure spelled by different CSV
+            # writers — a genuinely different source value differs by
+            # far more than this.
+            value = round(float(value), 12)
+        except (TypeError, ValueError):
+            pass
+        sig[key] = value
+    return sig
+
+
+# Raw H signature assigned to the newest construction class by the GEAK
+# prior table (0.83 W/(m2 K) in kW units). Rows carrying exactly this
+# value received the modern-class default rather than a measured older
+# signature — the H parameter is period-extrapolated even when the
+# component period itself was not.
+GEAK_MODERN_H_SIGNATURE_KW_M2_K = 0.00083
+
+
 def mass_class_distribution(components: Sequence[Mapping[str, Any]],
                             priors: Mapping[tuple[str, str], Any]
                             ) -> dict[str, float]:
@@ -383,9 +412,13 @@ def freeze_thermal_profile(
         }
         priors = geak_priors()
         # Spec §8: households sharing a canonical building must carry
-        # identical source metadata (use class, ratios, periods). Detect
-        # conflicts BEFORE any first-row-wins selection and list every
-        # involved household/building identifier.
+        # identical source metadata (use class, ratios, periods) AND
+        # identical raw building-level physical evidence (raw H signature,
+        # source ERA, declared period, selected EGID). Detect conflicts
+        # BEFORE any first-row-wins selection and list every involved
+        # household/building identifier. Ordinary household floor-area
+        # scaling (survey_floor_area_m2, UA_W_K) is per-dwelling and never
+        # participates in this comparison.
         canonical_members: dict[str, dict[str, Any]] = {}
         for hid in household_ids:
             ctx = building_context.get(hid)
@@ -396,7 +429,8 @@ def freeze_thermal_profile(
                     f"{hid}: thermal inputs rejected — "
                     f"{ctx.get('rejection_reason')}")
             canonical = ctx["canonical_building_id"]
-            sig = components_signature(ctx["components"])
+            sig = (components_signature(ctx["components"]),
+                   _raw_source_signature(ctx.get("row_evidence") or {}))
             member = canonical_members.setdefault(
                 canonical, {"signature": sig, "households": []})
             member["households"].append(hid)
@@ -404,8 +438,9 @@ def freeze_thermal_profile(
                 raise ValueError(
                     f"conflicting source metadata for canonical building "
                     f"{canonical}: households {member['households']} supply "
-                    "different use/ratio/period components; refusing to let "
-                    "the first row win")
+                    "different use/ratio/period components or raw "
+                    "building-level evidence (H signature / source ERA / "
+                    "declared period); refusing to let the first row win")
         buildings: dict[str, Any] = {}
         for hid in household_ids:
             ctx = building_context.get(hid)
@@ -467,11 +502,25 @@ def freeze_thermal_profile(
             entry["sources"]["UA_W_K"]["raw_value"] = evidence.get(
                 "qb_thermal_transmittance_signature_kW_m2_K")
             entry["source_record"] = ctx.get("source_record")
-            entry["h_period_extrapolation"] = any(
-                f.startswith("latest_period_proxy")
-                or f.startswith("period_missing_defaulted")
-                or f == "common_period_broadcast_to_components"
-                for c in ctx["components"] for f in c["flags"])
+            # H-period extrapolation tracks the provenance of the H
+            # parameter itself: the modern-class default signature
+            # (0.83 W/m2K) or an H/period provenance that had to be
+            # defaulted. A single declared period broadcast across
+            # components is NOT an extrapolation — it only shares the
+            # period evidence between components.
+            raw_h = evidence.get(
+                "qb_thermal_transmittance_signature_kW_m2_K")
+            try:
+                raw_h = float(raw_h)
+            except (TypeError, ValueError):
+                raw_h = None
+            entry["h_period_extrapolation"] = (
+                raw_h is not None
+                and abs(raw_h - GEAK_MODERN_H_SIGNATURE_KW_M2_K) < 1e-10) \
+                or any(
+                    f.startswith("latest_period_proxy")
+                    or f.startswith("period_missing_defaulted")
+                    for c in ctx["components"] for f in c["flags"])
             building = profile["buildings"][ctx["canonical_building_id"]]
             if building["canonical_building_id"] != rec["building_id"]:
                 # Matched CSV qb_egid and canonical proxy identity must agree.

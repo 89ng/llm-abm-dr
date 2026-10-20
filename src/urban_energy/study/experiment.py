@@ -112,6 +112,10 @@ def _config_signature(cfg):
     source = signature["closed_loop"].get("source") or {}
     if "path" in source:
         source["path"] = None
+    # An absent event list and an explicit empty list are the same
+    # warmup contract; non-empty lists still compare element-wise.
+    if not signature["closed_loop"].get("dr_events"):
+        signature["closed_loop"]["dr_events"] = []
     return signature
 
 
@@ -191,16 +195,31 @@ _PROFILE_FIELDS = ("thermal_profile", "thermal_profile_sha256",
                    "schedule_profile", "schedule_profile_sha256")
 
 
+# Recipes that mark a task as new-schema even when the profile fields
+# themselves were stripped — a new-schema task may never downgrade to
+# the legacy code path.
+_LEGACY_RECIPES = {"thermal_recipe": "legacy",
+                   "equipment_recipe": "legacy_qb_first_v1",
+                   "schedule_recipe": "legacy_single_evening_v1"}
+
+
 def _verify_task_profiles(task, configs):
     """Bind frozen thermal/equipment/schedule profiles to the arm configs.
 
-    Older matrices carry no profile fields: they keep running through the
-    explicit historical compatibility path (returned as ``None``). A task
-    that carries ANY profile field but not the complete set is a malformed
-    new-schema task and fails, never silently downgraded to legacy.
+    A task is new-schema when it carries any profile field, any
+    non-legacy recipe, or configs carrying a frozen ``schedule_identity``.
+    Such a task must present the COMPLETE profile set — a stripped task
+    fails instead of silently downgrading to the historical
+    compatibility path (returned as ``None`` only for true legacy tasks).
     """
     present = [f for f in _PROFILE_FIELDS if task.get(f)]
-    if not present:
+    non_legacy = any(task.get(field) is not None
+                     and task.get(field) != legacy
+                     for field, legacy in _LEGACY_RECIPES.items())
+    config_bound = any(
+        (cfg.get("closed_loop") or {}).get("schedule_identity")
+        for cfg in configs.values())
+    if not present and not non_legacy and not config_bound:
         return None
     if len(present) != len(_PROFILE_FIELDS):
         missing = [f for f in _PROFILE_FIELDS if not task.get(f)]
@@ -226,6 +245,22 @@ def _verify_task_profiles(task, configs):
     # and the arm configs must not re-declare different ones.
     if task.get("windows") != sprof["windows"]:
         raise ValueError("task metric windows differ from frozen schedule")
+    # Schedule identity chain: each arm config must bind THIS frozen
+    # schedule — a config that keeps a stale schedule_identity while the
+    # task's schedule profile changed would reuse an incompatible warmup.
+    want_si = {"recipe": sprof["schedule_recipe"],
+               "profile_sha256": task["schedule_profile_sha256"]}
+    for arm, cfg in configs.items():
+        si = (cfg.get("closed_loop") or {}).get("schedule_identity")
+        if si is None:
+            raise ValueError(
+                f"{arm}: config lacks the schedule_identity binding "
+                "required by a new-schema task")
+        if si.get("recipe") != want_si["recipe"] \
+                or si.get("profile_sha256") != want_si["profile_sha256"]:
+            raise ValueError(
+                f"{arm}: schedule_identity {si!r} differs from the "
+                f"frozen schedule profile {want_si!r}")
     for arm, cfg in configs.items():
         scenario = cfg["scenario"]
         if scenario.get("calendar_start") != sprof["calendar_start"]:
@@ -284,17 +319,22 @@ def _csv_bool(value) -> bool:
     return str(value).strip().lower() in ("true", "1", "yes")
 
 
-def _occupancy_at(arm_dir, events, household_ids):
-    """Occupancy flag at each event start, from the retained observations."""
-    starts = {int(e["start_s"]) for e in events}
+def _occupancy_at(arm_dir, times, household_ids):
+    """Occupancy flags at the requested elapsed times, read from the
+    retained observations. Times cover event starts AND each recorded
+    apply/restore instant — occupancy at the actual apply time is a
+    distinct physical fact, never inferred from the event start."""
+    wanted = {int(t) for t in times}
     occupied = {}
+    if not wanted:
+        return occupied
     for obs in jsonlines(Path(arm_dir) / "trace" / "observations.jsonl"):
         t = int(obs["elapsed_s"])
-        if t in starts:
+        if t in wanted:
             for p in obs["persons"]:
                 occupied[(t, str(p["household_id"]))] = bool(
                     p.get("presence", True))
-        if t > max(starts):
+        if t > max(wanted):
             break
     return occupied
 
@@ -371,8 +411,15 @@ def _event_ledger(arm_dir, task, configs, checkpoints, profiles,
         household_ids = sorted({str(r.get("household_id"))
                                 for r in event_rows
                                 if r.get("household_id")})
-    occupied_at = _occupancy_at(arm_dir, events, household_ids) \
+    occupancy_times = {int(e["start_s"]) for e in events}
+    for r in event_rows:
+        if r.get("reason") in ("dr_participation", "dr_revoke") \
+                and r.get("elapsed_s") not in (None, ""):
+            occupancy_times.add(int(r["elapsed_s"]))
+    occupied_at = _occupancy_at(arm_dir, occupancy_times, household_ids) \
         if (Path(arm_dir)/"trace").exists() else {}
+    c_by_h = {str(h.get("household_id")): h.get("C_J_K")
+              for h in scenario_households}
     # Window metric rows keyed (household, window) for boundary temps.
     mrows = {}
     if metrics:
@@ -436,14 +483,24 @@ def _event_ledger(arm_dir, task, configs, checkpoints, profiles,
                            if r.get("requested_value") else None,
                            "executed": _csv_bool(r.get("executed")),
                            "status": r.get("status"),
-                           "outcome_reason": r.get("outcome_reason")}
+                           "outcome_reason": r.get("outcome_reason"),
+                           # Occupancy at the actual apply instant — kept
+                           # None when the observations cannot prove it.
+                           "occupied": (occupied_at.get(
+                               (int(r["elapsed_s"]), hid))
+                               if r.get("elapsed_s") not in (None, "")
+                               else None)}
                           for r in applied],
                 "restore": [{"elapsed_s": int(r["elapsed_s"])
                              if r.get("elapsed_s") not in (None, "")
                              else None,
                              "executed": _csv_bool(r.get("executed")),
                              "status": r.get("status"),
-                             "outcome_reason": r.get("outcome_reason")}
+                             "outcome_reason": r.get("outcome_reason"),
+                             "occupied": (occupied_at.get(
+                                 (int(r["elapsed_s"]), hid))
+                                 if r.get("elapsed_s") not in (None, "")
+                                 else None)}
                             for r in restores],
                 "occupied_at_start": occupied_at.get(
                     (int(spec["start_s"]), hid)),
@@ -455,14 +512,79 @@ def _event_ledger(arm_dir, task, configs, checkpoints, profiles,
                     dr or {}).get("window_start_temperature_C")
                 record["temperature_end_C"] = (
                     dr or {}).get("window_end_temperature_C")
+                record["within_window_storage_delta_kWh"] = (
+                    dr or {}).get("storage_delta_kWh")
                 if dr and nd:
                     record["paired_temperature_start_C"] = nd.get(
                         "window_start_temperature_C")
                     record["paired_temperature_end_C"] = nd.get(
                         "window_end_temperature_C")
+                    record["paired_within_window_storage_delta_kWh"] = \
+                        nd.get("storage_delta_kWh")
+                    # C × paired temperature difference: stored-heat
+                    # offset between the arms at this event's
+                    # boundaries (kWh thermal).
+                    c = c_by_h.get(hid)
+                    if c is not None:
+                        for label, dkey, nkey in (
+                                ("start", "window_start_temperature_C",
+                                 "window_start_temperature_C"),
+                                ("end", "window_end_temperature_C",
+                                 "window_end_temperature_C")):
+                            dv, nv = dr.get(dkey), nd.get(nkey)
+                            if dv is not None and nv is not None:
+                                record[f"paired_storage_difference_"
+                                       f"{label}_kWh"] = (
+                                    c * (float(dv) - float(nv)) / 3.6e6)
             per_household.append(record)
-        next_start = (event_list[idx + 1]["start_s"]
-                      if idx + 1 < len(event_list) else None)
+        # Next-event-start temperatures: the paired arm temperatures at
+        # the following event's start boundary. For the last event the
+        # final temperatures are the post-recovery window end instead.
+        next_spec = (event_list[idx + 1] if idx + 1 < len(event_list)
+                     else None)
+        next_win = window_of.get(next_spec["event_id"]) if next_spec \
+            else None
+        next_start = next_spec["start_s"] if next_spec else None
+        tail_win = (next((n for n in (profiles["schedule"]["windows"] if
+                                      profiles else {})
+                         if n == "post_recovery"), None)
+                    or ("recovery" if profiles and "recovery" in
+                        profiles["schedule"]["windows"] else None))
+        for record in per_household:
+            hid = record["household_id"]
+            record["temperature_next_event_start_C"] = None
+            record["paired_temperature_next_event_start_C"] = None
+            record["paired_storage_difference_next_start_kWh"] = None
+            record["temperature_final_C"] = None
+            record["paired_temperature_final_C"] = None
+            record["paired_storage_difference_final_kWh"] = None
+            if not metrics:
+                continue
+            c = c_by_h.get(hid)
+            if next_win:
+                dn = mrows.get(("with_dr", hid, next_win)) or {}
+                nn = mrows.get(("no_dr", hid, next_win)) or {}
+                record["temperature_next_event_start_C"] = dn.get(
+                    "window_start_temperature_C")
+                record["paired_temperature_next_event_start_C"] = nn.get(
+                    "window_start_temperature_C")
+                dv, nv = (dn.get("window_start_temperature_C"),
+                          nn.get("window_start_temperature_C"))
+                if c is not None and dv is not None and nv is not None:
+                    record["paired_storage_difference_next_start_kWh"] = (
+                        c * (float(dv) - float(nv)) / 3.6e6)
+            elif tail_win:
+                dn = mrows.get(("with_dr", hid, tail_win)) or {}
+                nn = mrows.get(("no_dr", hid, tail_win)) or {}
+                record["temperature_final_C"] = dn.get(
+                    "window_end_temperature_C")
+                record["paired_temperature_final_C"] = nn.get(
+                    "window_end_temperature_C")
+                dv, nv = (dn.get("window_end_temperature_C"),
+                          nn.get("window_end_temperature_C"))
+                if c is not None and dv is not None and nv is not None:
+                    record["paired_storage_difference_final_kWh"] = (
+                        c * (float(dv) - float(nv)) / 3.6e6)
         ledger["events"].append({
             "event_id": ev_id, "start_s": spec["start_s"],
             "end_s": spec["end_s"],
@@ -694,10 +816,12 @@ def run_pair(task, *, base_dir=None):
                      [w for w in task["windows"] if w not in ("evaluation",)]
                      if task.get("schedule_recipe") != "legacy_single_evening_v1"
                      else ["pre_event", "event", "recovery"])
-        closure_keys = ("thermal_kWh", "hvac_final_known_kWh",
-                        "hvac_unknown_kWh",
+        closure_keys = ("thermal_kWh", "hvac_unknown_kWh",
                         "occupied_cold_degree_hours",
                         "occupied_degree_hours")
+        # These keys are null when final energy is unavailable — close them
+        # only on availability consistency plus a numeric sum when present.
+        nullable_keys = ("hvac_final_known_kWh", "hvac_final_kWh")
         for arm_key, rows in metrics.items():
             arm = "dr" if arm_key == "with_dr" else "no_dr"
             for hid in task["household_ids"]:
@@ -713,22 +837,22 @@ def run_pair(task, *, base_dir=None):
                         raise ValueError(
                             f"{arm}:{hid}:{key}: window partition does not "
                             "close")
-                if eval_row["hvac_final_kWh"] is None:
-                    if any(r["hvac_final_kWh"] is not None
-                           for r in part_rows):
-                        raise ValueError(
-                            f"{arm}:{hid}: final energy availability "
-                            "inconsistent across windows")
-                else:
-                    summed = sum(r["hvac_final_kWh"] for r in part_rows)
-                    if abs(summed - eval_row["hvac_final_kWh"]) > 1e-8:
-                        raise ValueError(
-                            f"{arm}:{hid}:hvac_final_kWh: window partition "
-                            "does not close")
+                for key in nullable_keys:
+                    if eval_row[key] is None:
+                        if any(r[key] is not None for r in part_rows):
+                            raise ValueError(
+                                f"{arm}:{hid}: final energy availability "
+                                "inconsistent across windows")
+                    else:
+                        summed = sum(r[key] for r in part_rows)
+                        if abs(summed - eval_row[key]) > 1e-8:
+                            raise ValueError(
+                                f"{arm}:{hid}:{key}: window partition "
+                                "does not close")
         ledger["full_cycle_check"] = dict(partition=partition,
                                           arms=("no_dr", "dr"),
                                           keys=list(closure_keys)
-                                          + ["hvac_final_kWh"],
+                                          + list(nullable_keys),
                                           status="closed")
         save_json(root / "event_ledger.json", ledger)
         result["event_ledger"] = str(root / "event_ledger.json")

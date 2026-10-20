@@ -45,9 +45,24 @@ def rebranch(matrix_path, output_dir, decision_check_s=300):
         if old.get("warmup_decision_check_s"):
             expected_warm["scenario"]["decision_check_s"] = int(
                 old["warmup_decision_check_s"])
-        actual_warm = yaml.safe_load((Path(result["attempt_dir"])/"warmup_config.yaml").read_text())
-        if actual_warm != expected_warm:
-            raise ValueError("completed warmup configuration differs from source task")
+        warm_cfg_path = Path(result["attempt_dir"])/"warmup_config.yaml"
+        actual_warm = yaml.safe_load(warm_cfg_path.read_text())
+        # Compare canonically, not textually: a copied warmup config may
+        # spell identical inputs as '../inputs' vs '../../inputs' or carry
+        # a bundle-rooted outputs_dir. Identity is bound by the physics
+        # signature, the schedule identity, and input CONTENT hashes —
+        # not by path spelling.
+        from .experiment import _verify_warmup_compatible
+        try:
+            _verify_warmup_compatible(
+                actual_warm, expected_warm,
+                warm_base=warm_cfg_path.parent,
+                eval_base=source_config.parent,
+                repo_root=old.get("repo_root"))
+        except ValueError as exc:
+            raise ValueError(
+                "completed warmup configuration differs from source "
+                f"task: {exc}") from exc
     matrix = copy.deepcopy(original)
     # Frozen v2 profile artifacts are copied first so the rebranched tasks
     # reference the copies under this output root — portable export and

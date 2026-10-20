@@ -117,6 +117,9 @@ def report(matrix_path, archive_href=None, path_map=None, baseline_matrix=None, 
             else rec_name
 
     # --- headline --------------------------------------------------------
+    # A headline number is only publishable when the event-union and
+    # full-evaluation metrics actually exist — missing windows or
+    # unavailable fields must never render as a fabricated zero.
     if prop:
         lead_sid, lead_mode = max(prop, key=lambda pair: -num(pair[0], event_row))
         lead_alpha = lead_mode["scenario"]["room_feedback_alpha"]
@@ -124,13 +127,27 @@ def report(matrix_path, archive_href=None, path_map=None, baseline_matrix=None, 
     else:
         lead_sid = ideal[0] if ideal else next(iter(s["modes"]))
         lead_identity = label[lead_sid]
-    event_phrase = ("during the combined events" if event_row == "event_union"
-                    else "during the event")
-    key_message = (
-        f'In this cohort, the largest mean event heat reduction is '
-        f'{-num(lead_sid,event_row):.3f} kWh_th per household {event_phrase} at {lead_identity}. '
-        f'For that controller, occupied discomfort changes by '
-        f'{comfort_number(num(lead_sid,"evaluation","occupied_degree_hours"),True)} K·h over the full observation window.')
+    n_events = len(event_names)
+    single_event_h = ((win[event_names[0]][1] - win[event_names[0]][0])
+                      / 3600.0)
+    event_phrase = (f"during the {n_events} daily events "
+                    f"({n_events} × {single_event_h:g} h = {event_h:g} h "
+                    "combined)" if n_events > 1 else "during the event")
+    headline_reduction = measure(lead_sid, event_row)
+    headline_comfort = measure(lead_sid, "evaluation",
+                               "occupied_degree_hours")
+    if headline_reduction is None or headline_comfort is None:
+        key_message = (
+            "The paired event-window and evaluation metrics are "
+            "incomplete for this matrix — the event-union or evaluation "
+            "distribution is missing, so no headline reduction is "
+            "published. See the window table for the available evidence.")
+    else:
+        key_message = (
+            f'In this cohort, the largest mean event heat reduction is '
+            f'{-headline_reduction:.3f} kWh_th per household {event_phrase} at {lead_identity}. '
+            f'For that controller, occupied discomfort changes by '
+            f'{comfort_number(headline_comfort,True)} K·h over the full observation window.')
     title = 'How room feedback changes household demand response'
 
     # --- main comparison table -------------------------------------------
@@ -384,11 +401,11 @@ PYTHONPATH=src /home/zhang/llm_abm/.venv/bin/python scripts/write_alpha_report.p
 <p>Compare weather-compensated control (WCC) with proportional valves at <a href="#mechanism" title="Alpha controls how strongly room temperature changes the valve opening; see the response curves and equation.">alpha = 0, 0.25 and 1 ⓘ</a>, alongside ideal room tracking. Paired runs use the same frozen household inputs.</p>
 <a class="button" href="#results">Explore the results</a></header>
 <main><section id="results"><h2>Demand response: reduction, recovery and comfort</h2>
-<p>Means cover all {n} households × {reps} repeats, including declined and unexecuted events. Heat uses kWh_th, electricity kWh, and comfort change the sum of occupied cold and hot degree-hours (K·h). Event reduction and full-window heat difference use no DR minus DR: positive values mean less heat with DR. Post-event extra heat uses DR minus no DR: positive values mean more recovery heat. The {eval_hours}-hour heat difference includes any remaining stored-heat difference at the observation end.</p>
+<p>Means cover all {n} households × {reps} repeats, including declined and unexecuted events. The schedule runs {n_events} daily event{'s' if n_events != 1 else ''} of {single_event_h:g} h each — {event_h:g} h of event windows in total — followed by a {rec_h:g}-hour post-event observation period inside a {eval_hours}-hour evaluation. Warmup ran {warmup_days} days on a {warmup_decision_s} s decision grid; evaluation decisions use {decision_s} s steps over {physics_s} s physics substeps. Heat uses kWh_th, electricity kWh, and comfort change the sum of occupied cold and hot degree-hours (K·h). Event reduction and full-window heat difference use no DR minus DR: positive values mean less heat with DR. Post-event extra heat uses DR minus no DR: positive values mean more recovery heat. The {eval_hours}-hour heat difference includes any remaining stored-heat difference at the observation end.</p>
 {table_html(headings, table)}
 <p>{html.escape(findings[1])}</p></section>
 <section><h2>How much heat is reduced, and how much returns?</h2>
-<p>The top two rows keep the absolute mean power of both arms; the x-axis is hours from DR start and the shaded band is the {event_h:g}-hour event. Each row shares one y-axis across controllers. The bottom row shows household × repeat pairs of event reduction, post-event extra heat and the {eval_hours}-hour difference; boxes show medians and quartiles, dots are pairs.</p>
+<p>The top two rows keep the absolute mean power of both arms; the x-axis is hours from DR start and the shaded bands mark the {n_events} event window{'s' if n_events != 1 else ''} ({single_event_h:g} h each, {event_h:g} h combined). Each row shares one y-axis across controllers. The bottom row shows household × repeat pairs of event reduction, post-event extra heat and the {eval_hours}-hour difference; boxes show medians and quartiles, dots are pairs.</p>
 <figure><img src="02_reduction_and_recovery.png" alt="Absolute power trajectories and paired reduction/recovery distributions across controllers"><figcaption>Heating, ventilation and air conditioning (HVAC) energy covers the heating-system channel in this winter experiment. Final-electricity means include the zero electricity channel of non-electric households; carrier-specific final energy is available in the summary JSON and paired CSV. <a href="02_reduction_and_recovery.pdf">Vector PDF</a></figcaption></figure>
 <details><summary>Heating-system electricity over {eval_hours} hours</summary>{table_html(["Controller", "No DR (kWh/hh)", "DR (kWh/hh)"], electricity_rows)}</details>
 {table_html(pheaders, participation)}

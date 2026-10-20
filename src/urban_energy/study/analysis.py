@@ -103,7 +103,16 @@ NUMERIC_METRICS = ("thermal_kWh", "hvac_final_kWh", "hvac_final_known_kWh",
     "non_hvac_kWh",
     *[f"hvac_{c}_kWh" for c in CARRIERS], "occupied_cold_degree_hours",
     "occupied_hot_degree_hours", "occupied_degree_hours", "uncomfortable_occupied_s",
-    "ordinary_requests", "ordinary_applied", "capacity_limited_h", "mean_temperature_C")
+    "ordinary_requests", "ordinary_applied", "capacity_limited_h", "mean_temperature_C",
+    "min_temperature_C", "max_temperature_C",
+    "peak_heat_kW", "peak_hvac_electric_kW", "occupied_h",
+    "storage_delta_kWh")
+
+# Non-contiguous union aggregation: energies/integrals add, means are
+# duration-weighted, extrema combine as min/max — never summed.
+_UNION_MIN_KEYS = {"min_temperature_C"}
+_UNION_MAX_KEYS = {"max_temperature_C", "peak_heat_kW",
+                   "peak_hvac_electric_kW"}
 
 
 def analysis_windows(matrix):
@@ -140,7 +149,10 @@ def _union_pair_rows(rows, union_members, durations=None):
         if r["window"] in union_members:
             grouped[(r["task_id"], r["household_id"])].append(r)
     out = []
-    sum_keys = [k for k in NUMERIC_METRICS if k != "mean_temperature_C"]
+    sum_keys = [k for k in NUMERIC_METRICS
+                if k not in ({"mean_temperature_C"}
+                             | _UNION_MIN_KEYS | _UNION_MAX_KEYS)]
+    extremum_keys = sorted(_UNION_MIN_KEYS | _UNION_MAX_KEYS)
     for (tid, hid), members in grouped.items():
         members.sort(key=lambda r: _window_order_key(r["window"]))
         m0 = members[0]
@@ -158,6 +170,14 @@ def _union_pair_rows(rows, union_members, durations=None):
                 row[f"{arm}_{key}"] = (None if any(v in (None, "", "None")
                                                    for v in vals)
                                        else sum(_val(v) for v in vals))
+            for key in extremum_keys:
+                vals = [r.get(f"{arm}_{key}") for r in members]
+                if any(v in (None, "", "None") for v in vals):
+                    row[f"{arm}_{key}"] = None
+                elif key in _UNION_MIN_KEYS:
+                    row[f"{arm}_{key}"] = min(_val(v) for v in vals)
+                else:
+                    row[f"{arm}_{key}"] = max(_val(v) for v in vals)
             if total_s > 0 and any(f"{arm}_mean_temperature_C" in r
                                    for r in members):
                 num = sum(_val(r.get(f"{arm}_mean_temperature_C"))
@@ -172,7 +192,30 @@ def _union_pair_rows(rows, union_members, durations=None):
                 value = pick(members).get(key)
                 if value not in (None, "", "None"):
                     row[key] = float(value)
-        for key in sum_keys + ["mean_temperature_C"]:
+            # Availability propagates: any unavailable member window makes
+            # the union unavailable with the collected reasons.
+            # A missing availability column means the run predates the
+            # contract — infer availability from the metered total; an
+            # explicit False always propagates.
+            def _member_available(r):
+                flag = r.get(f"{arm}_hvac_final_available")
+                if flag in (None, ""):
+                    return (r.get(f"{arm}_hvac_final_kWh")
+                            not in (None, "", "None"))
+                return str(flag).strip().lower() in ("true", "1", "yes")
+            row[f"{arm}_hvac_final_available"] = all(
+                _member_available(r) for r in members)
+            reasons = sorted({str(
+                r.get(f"{arm}_hvac_final_unavailable_reason"))
+                for r in members
+                if r.get(f"{arm}_hvac_final_unavailable_reason")
+                not in (None, "", "None")})
+            row[f"{arm}_hvac_final_unavailable_reason"] = (
+                ";".join(reasons) or None)
+        row["hvac_final_available"] = row["dr_hvac_final_available"]
+        row["hvac_final_unavailable_reason"] = row[
+            "dr_hvac_final_unavailable_reason"]
+        for key in sum_keys + extremum_keys + ["mean_temperature_C"]:
             a, b = row.get(f"no_dr_{key}"), row.get(f"dr_{key}")
             row[f"delta_{key}"] = (None if a in (None, "", "None")
                                           or b in (None, "", "None")
@@ -235,7 +278,12 @@ def load_completed(matrix_path):
                 for arm in ("no_dr", "dr"):
                     r[f"{arm}_hvac_final_known_kWh"] = r.get(
                         f"{arm}_hvac_final_kWh", "0") or "0"
-                    r[f"{arm}_hvac_final_available"] = "True"
+                    # Availability was not declared in v1 rows: infer it
+                    # from the recorded total so legacy nulls still mark
+                    # the household unaccountable rather than "known".
+                    r[f"{arm}_hvac_final_available"] = (
+                        "True" if r.get(f"{arm}_hvac_final_kWh")
+                        not in (None, "", "None") else "False")
                     r[f"{arm}_hvac_final_unavailable_reason"] = ""
                 a, b = (r.get(f"{arm}_hvac_final_kWh")
                         for arm in ("no_dr", "dr"))
@@ -249,12 +297,48 @@ def load_completed(matrix_path):
             raise ValueError(f"metrics household/window coverage differs: {tid}")
         # hvac_final_kWh may be legitimately null for households whose
         # resolved carrier is not accountable; every other metric must be
-        # present and non-empty.
-        nullable = {"hvac_final_kWh"}
-        required = {f"{arm}_{key}" for arm in ("no_dr","dr","delta")
-                    for key in NUMERIC_METRICS if key not in nullable}
-        if any(not required.issubset(r) or any(r[k] in (None, "") for k in required) for r in task_rows):
-            raise ValueError(f"missing numerical metric fields: {tid}")
+        # present and non-empty. Columns wholly absent from the CSV
+        # (written by an older metrics version) are tolerated but
+        # recorded; present-but-empty cells always fail.
+        # Unresolved carriers null out the whole measured-final-energy
+        # family: totals, per-known-carrier columns and the electric peak.
+        # A null is only legitimate where the matching arm's availability
+        # flag is false (or, for deltas, either arm); elsewhere an empty
+        # numeric cell remains a hard failure.
+        nullable = ({"hvac_final_kWh", "hvac_final_known_kWh",
+                     "peak_hvac_electric_kW"}
+                    | {f"hvac_{c}_kWh"
+                       for c in ("electricity", "gas", "oil", "district",
+                                 "biomass")})
+        base_required = {f"{arm}_{key}" for arm in ("no_dr","dr","delta")
+                         for key in NUMERIC_METRICS if key not in nullable}
+        if task_rows:
+            # Only columns introduced after the original pair contract
+            # may be wholly absent on legacy CSVs; a missing core column
+            # (e.g. dr_thermal_kWh) is always a failure.
+            optional = {f"{arm}_{key}" for arm in ("no_dr", "dr", "delta")
+                        for key in ("min_temperature_C",
+                                    "max_temperature_C", "peak_heat_kW",
+                                    "peak_hvac_electric_kW", "occupied_h",
+                                    "storage_delta_kWh")}
+            absent = {k for k in base_required & optional
+                      if k not in task_rows[0]}
+            if absent:
+                matrix.setdefault("_reader_missing_columns", {})[
+                    tid] = sorted(absent)
+                base_required -= absent
+        def _unavailable(r, arm):
+            return r.get(f"{arm}_hvac_final_available") in (False, "False")
+        for r in task_rows:
+            required = set(base_required)
+            for arm in ("no_dr", "dr"):
+                if _unavailable(r, arm):
+                    required -= {f"{arm}_{k}" for k in nullable}
+            if (_unavailable(r, "no_dr") or _unavailable(r, "dr")):
+                required -= {f"delta_{k}" for k in nullable}
+            if (not required.issubset(r)
+                    or any(r[k] in (None, "") for k in required)):
+                raise ValueError(f"missing numerical metric fields: {tid}")
         rows.extend(task_rows)
     # Synthesize union rows over event windows for repeated-event
     # schedules; legacy single-event studies keep their contiguous
@@ -337,8 +421,18 @@ def summarize(matrix, tasks, results, rows, statuses, carriers):
                 for r in known),
             "unchanged_energy_pairs": sum(abs(numeric(r, "delta_hvac_final_kWh")) <= 1e-8 for r in known),
         }
-        for carrier in CARRIERS:
-            subset = [r for r in evaluation if carriers.get(r["household_id"], "unknown") == carrier]
+        # Group by the carrier that ACTUALLY took effect for the task
+        # (equipment_profile + the task's equipment_scenario), not the
+        # observed survey label: counterfactual runs must compare like-
+        # for-like final-energy channels. The observed resolved label is
+        # preserved separately below.
+        def _eff(r):
+            if callable(carriers):
+                return carriers(r)
+            return carriers.get(r["household_id"], "unknown")
+        labels = sorted({_eff(r) for r in evaluation})
+        for carrier in labels:
+            subset = [r for r in evaluation if _eff(r) == carrier]
             known = [r for r in subset if r["delta_hvac_final_kWh"]
                      not in (None, "", "None")]
             output["carriers"][carrier] = {
@@ -435,24 +529,32 @@ def plot_household(matrix, tasks, results, rows, out, plt):
     evaluation = sorted((r for r in rows if r["window"] == "evaluation"),
                         key=lambda r: (r["replicate_id"], int(r["household_id"]), r["task_id"]))
     specs = scenario_specs(matrix)
-    # The principal mechanism example uses the full room-feedback
-    # proportional terminal (alpha = 1, the project's preferred mechanical
-    # TRV approximation), independently of benchmark-arm ordering.
-    def is_full_feedback(row):
+    # The mechanism example prefers the LOW-feedback proportional
+    # terminals (alpha = 0 first, then 0.25): they show the DR mechanism
+    # most clearly because the resident's setting dominates the valve
+    # response. Higher-alpha or non-proportional scenarios only fill in
+    # when no low-alpha candidate exists.
+    def _alpha_of(row):
         spec = specs.get(scenario_key(row)) or {}
-        return (spec.get("mode") == _PROP
-                and spec.get("room_feedback_alpha") == 1.0)
-    preferred = [r for r in evaluation if is_full_feedback(r)]
+        if spec.get("mode") != _PROP:
+            return None
+        return spec.get("room_feedback_alpha")
+    def _pref_rank(row):
+        a = _alpha_of(row)
+        return {0.0: 0, 0.25: 1}.get(a, 2 if a is not None else 3)
+    best_rank = min((_pref_rank(r) for r in evaluation), default=3)
+    preferred = [r for r in evaluation if _pref_rank(r) == best_rank]
     candidates = preferred or [r for r in evaluation if r["mode"] == _PROP] or evaluation
     accepted = [r for r in candidates if numeric(r, "dr_apply_executed") > 0]
     feedback_cases = [r for r in accepted if numeric(r, "dr_ordinary_applied") > 0]
     selected = (feedback_cases or accepted or candidates)[0]
+    sel_alpha = _alpha_of(selected)
     selection_rule = (
-        "preferred_proportional_alpha1_executed_dr_and_resident_adjustment_stable_replicate_household_order"
+        f"preferred_low_alpha({sel_alpha})_proportional_executed_dr_and_resident_adjustment_stable_replicate_household_order"
         if preferred and feedback_cases else
-        "preferred_proportional_alpha1_executed_dr_stable_replicate_household_order"
+        f"preferred_low_alpha({sel_alpha})_proportional_executed_dr_stable_replicate_household_order"
         if preferred and accepted else
-        "preferred_proportional_alpha1_no_executed_dr_available"
+        f"preferred_low_alpha({sel_alpha})_proportional_no_executed_dr_available"
         if preferred else "available_scenario_executed_dr_and_feedback_then_stable_order")
     tid, hid = selected["task_id"], selected["household_id"]
     task, result = tasks[tid], results[tid]
@@ -471,8 +573,14 @@ def plot_household(matrix, tasks, results, rows, out, plt):
                              selected["mode"])
     fig.suptitle(f"{sel_label}: DR and resident comfort feedback\nMechanism example · household {hid} · {selected['replicate_id']} · {carrier_label}",
                  fontsize=15, x=.07, ha="left", y=.995)
-    lo = max(-6., (matrix["windows"]["evaluation"][0]-start)/3600)
-    hi = min(26., (matrix["windows"]["evaluation"][1]-start)/3600)
+    # Full-run overview: every event and the whole recovery/tail period
+    # stay inside the x-limits (no clipping of later events or the
+    # post-event observation tail). A second zoomed figure focuses on the
+    # first event neighbourhood.
+    lo = (matrix["windows"]["evaluation"][0]-start)/3600 - .5
+    hi = (matrix["windows"]["evaluation"][1]-start)/3600 + .5
+    zoom_lo = max(lo, -6.)
+    zoom_hi = min(hi, 26.)
     for arm, color, label in (("no_dr", BLUE, "No DR"), ("with_dr", RED, "DR")):
         data = series[arm]
         x = np.array([numeric(r, "interval_end_s")-start for r in data])/3600
@@ -515,18 +623,29 @@ def plot_household(matrix, tasks, results, rows, out, plt):
         labels.add(label)
     axes[3].set_yticks([.25,.85,1.35,1.9], ["At home", "Limited", "Device", "Decision"])
     axes[3].set_ylim(-.1,2.2)
-    axes[3].set_xlabel(f"Hours from DR start (shaded interval spans {(end-start)/3600:g} h of events)")
+    n_ev = len(event_windows)
+    axes[3].set_xlabel(
+        f"Hours from first DR event (shaded: {n_ev} event"
+        f"{'s' if n_ev != 1 else ''} spanning "
+        f"{(end-start)/3600:g} h)")
     for ax in axes:
         for w in event_windows:
             ws,we = matrix["windows"][w]
             ax.axvspan((ws-start)/3600,(we-start)/3600,color="#ead9be",alpha=.35,zorder=-1)
         ax.set_xlim(lo,hi)
         ax.legend(loc="upper right", fontsize=8, ncol=3)
-    selection_caption = ("Selection: preferred alpha = 1 proportional-WCC scenario; executed DR with resident adjustment where available."
-                         if preferred else "Selection: available scenario; executed DR with resident adjustment where available.")
+    selection_caption = (f"Selection: preferred low-alpha (α = {sel_alpha:g}) proportional-WCC scenario; executed DR with resident adjustment where available."
+                         if preferred and sel_alpha is not None else
+                         "Selection: available scenario; executed DR with resident adjustment where available.")
     fig.text(.07,.008,selection_caption+"\nStable replicate/household order; illustrates DR and resident actions. Comfort band stays fixed.\nSolid power = delivered heat; dashed power = final HVAC electricity. Filled actions succeeded; hollow actions were rejected.",fontsize=9,color=GREY)
     fig.tight_layout(rect=[.02,.065,1,.94])
     save_figure(fig,out,"01_household_event")
+    if zoom_hi - zoom_lo < hi - lo - 1.:
+        # Local zoom around the first events; the full-run figure above
+        # always keeps every event and the final recovery visible.
+        for ax in axes:
+            ax.set_xlim(zoom_lo, zoom_hi)
+        save_figure(fig,out,"01b_household_event_first_events_zoom")
     plt.close(fig)
     return {"task_id": tid, "household_id": hid, "mode": selected["mode"],
             "scenario_id": scenario_key(selected),
@@ -639,8 +758,10 @@ def plot_heterogeneity(matrix,rows,carriers,out,plt):
             axes[1,column].plot([no_comfort,dr_comfort],[y,y],color=GREY,lw=1.2)
             axes[1,column].scatter([no_comfort],[y],color=BLUE,s=23)
             axes[1,column].scatter([dr_comfort],[y],color=RED,s=23,marker="x")
-            carrier=carriers.get(hid,"unknown")
+            carrier=(carriers(hrows[0]) if callable(carriers)
+                     else carriers.get(hid,"unknown"))
             all_carriers.add(carrier)
+            color=CARRIER_COLORS.get(carrier, "#626a75")
             # Pairs with null final energy are not plotted at (0, q):
             # no-energy-claim rows stay visible in the window summary but
             # never pollute the energy-discomfort scatter.
@@ -649,8 +770,8 @@ def plot_heterogeneity(matrix,rows,carriers,out,plt):
             x=[numeric(r,"delta_hvac_final_kWh") for r in known]
             q=[numeric(r,"delta_occupied_degree_hours") for r in known]
             if x:
-                axes[2,column].scatter(x,q,color=CARRIER_COLORS[carrier],s=12,alpha=.25)
-                axes[2,column].scatter([np.mean(x)],[np.mean(q)],color=CARRIER_COLORS[carrier],s=42,
+                axes[2,column].scatter(x,q,color=color,s=12,alpha=.25)
+                axes[2,column].scatter([np.mean(x)],[np.mean(q)],color=color,s=42,
                                       edgecolors="white",linewidths=.7,zorder=3)
         axes[0,column].set_yticks(range(len(ids)),ids,fontsize=8)
         axes[0,column].set_ylabel("Household ID")
@@ -672,8 +793,10 @@ def plot_heterogeneity(matrix,rows,carriers,out,plt):
     upper=max(ax.get_ylim()[1] for ax in axes[2])
     for ax in axes[2]:
         ax.set_ylim(lower,upper)
-    handles=[plt.Line2D([0],[0],marker="o",color="none",markerfacecolor=CARRIER_COLORS[c],label=c)
-             for c in CARRIERS if c in all_carriers]
+    handles=[plt.Line2D([0],[0],marker="o",color="none",
+                        markerfacecolor=CARRIER_COLORS.get(c, "#626a75"),
+                        label=c)
+             for c in sorted(all_carriers)]
     fig.legend(handles=handles,loc="lower center",ncol=min(7,len(handles)),bbox_to_anchor=(.5,.047),frameon=False)
     fig.text(.05,.01,"Top two rows: absolute household means across repeats; blue dots = no DR, red crosses = DR. Bottom: pale dots = repeats; larger dots = household means.\nCarrier colors distinguish final-energy channels, including unknown. Occupied discomfort combines cold and hot degree-hours; the summary retains both separately.",fontsize=9,color=GREY)
     fig.tight_layout(rect=[.01,.09,1,.95])
@@ -790,7 +913,9 @@ def analyze(matrix_path,output_dir=None,plots=True):
     # label; legacy manifests without the resolved column fall back to
     # their declared carrier.
     manifest = read_csv(matrix_path.parent/"cohort/cohort_manifest.csv")
-    carriers={r["household_id"]:r.get("resolved_carrier") or r["carrier"]
+    # Observed resolved carrier (survey/QB parse) — retained for
+    # provenance but NOT used to group counterfactual results.
+    observed={r["household_id"]:r.get("resolved_carrier") or r["carrier"]
               for r in manifest}
     techs={r["household_id"]:r.get("resolved_technology","")
            for r in manifest}
@@ -803,12 +928,48 @@ def analyze(matrix_path,output_dir=None,plots=True):
     equip_rows = ({str(k): v for k, v in eh.items()}
                   if isinstance(eh, dict)
                   else {r["household_id"]: r for r in eh})
-    summary=summarize(matrix,tasks,results,rows,statuses,carriers)
+    # Effective carrier label per metric row: the equipment_profile
+    # resolution combined with the task's declared equipment_scenario.
+    # A heat_pump_accounting run therefore groups households under the
+    # electricity channel they were actually billed against, while
+    # `observed` above still records the survey label.
+    from .cohort import EngineeringPriors
+    from .equipment import effective_carriers as _effective_carriers
+    _priors = EngineeringPriors()
+    _specs = scenario_specs(matrix)
+
+    def _scenario_of_row(r):
+        return (r.get("scenario_id")
+                or (tasks.get(r["task_id"]) or {}).get("scenario_id")
+                or r.get("mode"))
+
+    def effective_label(r):
+        spec = _specs.get(_scenario_of_row(r)) or {}
+        eq_scen = spec.get("equipment_scenario") or "observed"
+        res = equip_rows.get(str(r["household_id"]))
+        if res is None:
+            return observed.get(str(r["household_id"]), "unknown")
+        comps = _effective_carriers(res, eq_scen, _priors)
+        return "+".join(c.get("carrier") or "unknown" for c in comps) \
+            or "unknown"
+
+    summary=summarize(matrix,tasks,results,rows,statuses,effective_label)
+    summary["equipment_labels"] = {
+        "grouping": "carriers[] groups pairs by the task-effective carrier "
+                    "(equipment_profile + equipment_scenario)",
+        "observed_resolved_carrier": observed,
+        "observed_resolved_technology": techs,
+        "observed_resolved_status": statuses_map,
+    }
+    if matrix.get("_reader_missing_columns"):
+        summary["reader_notes"] = {
+            "legacy_missing_pair_columns":
+                matrix["_reader_missing_columns"]}
     if plots:
         plt=configure_plots()
         summary["representative"]=plot_household(matrix,tasks,results,rows,out,plt)
         plot_reduction(matrix,tasks,results,rows,out,plt)
-        plot_heterogeneity(matrix,rows,carriers,out,plt)
+        plot_heterogeneity(matrix,rows,effective_label,out,plt)
         summary["room_feedback"]=plot_room_feedback(matrix,tasks,out,plt)
     (out/"summary.json").write_text(json.dumps(summary,indent=2,allow_nan=False),encoding="utf-8")
     print(json.dumps({"complete":summary["complete"],"completed_tasks":len(results),
