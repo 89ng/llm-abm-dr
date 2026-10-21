@@ -503,15 +503,23 @@ def audit_cohort(data_root: str | Path, output_dir: str | Path | None = None,
     return result
 
 
-def select_representative_households(audit: dict, count: int=24) -> list[str]:
+def select_representative_households(audit: dict, count: int=24,
+                                     allow_no_heat_generator: bool=False) -> list[str]:
     """Deterministic coverage sample across carriers and thermal inertia.
 
     This purposive mechanism sample is not a population-weighted estimator.
+    ``allow_no_heat_generator`` admits only households whose sole exclusion
+    reason is a declared no-heat-generator record — the named retrofit
+    counterfactual installs that device; every other exclusion still
+    applies.
     """
     if count<1: raise ValueError("count must be positive")
     groups=defaultdict(list)
     for rec in audit["records"]:
-        if rec["included"]:
+        admissible = rec["included"] or (
+            allow_no_heat_generator
+            and rec["exclusion_reasons"] == ["equipment:no_heat_generator"])
+        if admissible and rec["thermal"]:
             groups[rec["thermal"]["carriers"][0]["carrier"]].append(rec)
     queues={}
     for carrier,recs in groups.items():

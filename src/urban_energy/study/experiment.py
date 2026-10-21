@@ -332,8 +332,13 @@ def _occupancy_at(arm_dir, times, household_ids):
         t = int(obs["elapsed_s"])
         if t in wanted:
             for p in obs["persons"]:
-                occupied[(t, str(p["household_id"]))] = bool(
-                    p.get("presence", True))
+                # Unobserved occupancy stays unknown: an explicit null
+                # or a missing field records None rather than being
+                # coerced to "not at home" (bool(None)) or silently
+                # assumed at home (default True).
+                presence = p.get("presence")
+                occupied[(t, str(p["household_id"]))] = (
+                    None if presence is None else bool(presence))
         if t > max(wanted):
             break
     return occupied

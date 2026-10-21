@@ -261,6 +261,7 @@ def building_components(record: Mapping[str, Any],
             "use_class": cls, "building_type": btype,
             "ratio": share,
             "period_raw": raw_period, "period_mapped": mapped,
+            "h_signature_kW_m2K": QB_ERA_H_SIGNATURE_KW_M2_K.get(raw_period),
             "flags": pflags + flags})
     return components
 
@@ -306,6 +307,24 @@ def _raw_source_signature(row_evidence: Mapping[str, Any]) -> dict:
 # signature — the H parameter is period-extrapolated even when the
 # component period itself was not.
 GEAK_MODERN_H_SIGNATURE_KW_M2_K = 0.00083
+
+# Canonical QB transmittance signature per raw construction-period token
+# (kW/(m2 K)). The aggregate row signature is a use-ratio-weighted mix of
+# these per-component values, so a modern-default component is diluted
+# below 0.00083 whenever it shares the building with older-era mass —
+# it must be detected at component level, not by comparing the mix.
+QB_ERA_H_SIGNATURE_KW_M2_K = {
+    "<1919": 0.00181,
+    "1919-1945": 0.00202,
+    "1946-1960": 0.00202,
+    "1961-1970": 0.00202,
+    "1971-1980": 0.00209,
+    "1981-1990": 0.00152,
+    "1991-2000": 0.00152,
+    "2001-2005": 0.00152,
+    "2006-2010": GEAK_MODERN_H_SIGNATURE_KW_M2_K,
+    ">2010": GEAK_MODERN_H_SIGNATURE_KW_M2_K,
+}
 
 
 def mass_class_distribution(components: Sequence[Mapping[str, Any]],
@@ -520,7 +539,18 @@ def freeze_thermal_profile(
                 or any(
                     f.startswith("latest_period_proxy")
                     or f.startswith("period_missing_defaulted")
-                    for c in ctx["components"] for f in c["flags"])
+                    for c in ctx["components"] for f in c["flags"]) \
+                or any(
+                    c["ratio"] > 0
+                    and c.get("h_signature_kW_m2K") is not None
+                    and abs(c["h_signature_kW_m2K"]
+                            - GEAK_MODERN_H_SIGNATURE_KW_M2_K) < 1e-10
+                    for c in ctx["components"])
+            entry["h_component_provenance"] = [
+                {"period_raw": c["period_raw"], "ratio": c["ratio"],
+                 "h_signature_kW_m2K": c.get("h_signature_kW_m2K")}
+                for c in ctx["components"]
+                if c.get("h_signature_kW_m2K") is not None]
             building = profile["buildings"][ctx["canonical_building_id"]]
             if building["canonical_building_id"] != rec["building_id"]:
                 # Matched CSV qb_egid and canonical proxy identity must agree.

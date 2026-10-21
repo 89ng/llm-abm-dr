@@ -171,8 +171,22 @@ def prepare(*, data_root, output_dir, repo_root, count=20, households=None,
                          equipment_recipe=equipment_recipe,
                          qb_equipment_fallback=qb_equipment_fallback)
     inputs = load_inputs(data_root)
-    ids = list(map(str, households)) if households else select_representative_households(audit, count)
-    if not ids or not set(ids).issubset(audit["summary"]["eligible_ids"]):
+    retrofit_only = ({s.equipment_scenario for s in specs}
+                     == {"counterfactual_heat_pump_retrofit"})
+    ids = (list(map(str, households)) if households else
+           select_representative_households(
+               audit, count, allow_no_heat_generator=retrofit_only))
+    eligible = set(audit["summary"]["eligible_ids"])
+    if retrofit_only:
+        # The named counterfactual installs the device it declares, so a
+        # household excluded ONLY because its record says no heat
+        # generator is admissible through the public prepare path too;
+        # every other exclusion reason still applies, and the observed
+        # scenario continues to refuse these households downstream.
+        eligible |= {r["household_id"] for r in audit["records"]
+                     if r["exclusion_reasons"]
+                     == ["equipment:no_heat_generator"]}
+    if not ids or not set(ids).issubset(eligible):
         raise ValueError("requested household has incomplete/invalid inputs")
     params = study_policy_parameters(**(policy_overrides or {}))
     preference = preference or PreferencePrior()
@@ -341,10 +355,26 @@ def prepare(*, data_root, output_dir, repo_root, count=20, households=None,
         destination = output_dir / "source_snapshot" / relative
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(repo_root/relative, destination)
+    # Public reference artifacts declared by the recipes (GEAK prior CSV
+    # and its manifest). They are copied beside the frozen profiles and
+    # bound by hash so portable export can actually deliver the declared
+    # provenance instead of only naming it.
+    reference_hashes = {}
+    ref_src = repo_root / "data/reference/thermal"
+    if ref_src.is_dir():
+        for p in sorted(ref_src.iterdir()):
+            if not p.is_file():
+                continue
+            rel = f"reference/thermal/{p.name}"
+            dest = output_dir / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(p, dest)
+            reference_hashes[rel] = sha256(dest)
     matrix = dict(version="parameterized_paired_study_v2", tasks=tasks,
                   scenarios={s.scenario_id(): s.to_dict() for s in specs},
                   input_hashes=path_hashes,
                   source_hashes=source_hashes,
+                  reference_hashes=reference_hashes,
                   base_commit=subprocess.check_output(["git","-C",str(repo_root),"rev-parse","HEAD"], text=True).strip(),
                   eligible_count=audit["summary"]["eligible_households"], selected_ids=ids,
                   sample_design="purposive carrier and thermal-inertia coverage; unweighted mechanism sample",

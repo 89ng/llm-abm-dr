@@ -73,7 +73,12 @@ def report(matrix_path, archive_href=None, path_map=None, baseline_matrix=None, 
     config = yaml.safe_load(config_path.read_text())
     physics_s = matrix.get("physics_substep_s", config["scenario"].get("physics_substep_s"))
     decision_s = matrix.get("decision_check_s", config["scenario"]["decision_check_s"])
-    warmup_decision_s = matrix.get("warmup_decision_check_s", decision_s)
+    # The warmup decision grid is per-task metadata; only fall back to the
+    # evaluation grid when the task does not record it.
+    warmup_decision_s = matrix.get(
+        "warmup_decision_check_s",
+        first_task.get("warmup_decision_check_s")
+        or config.get("warmup_decision_check_s") or decision_s)
     preference = (matrix.get("assumptions") or {}).get("preference") or {}
     if preference.get("mean_C") is not None:
         preference_C = preference["mean_C"]
@@ -99,8 +104,13 @@ def report(matrix_path, archive_href=None, path_map=None, baseline_matrix=None, 
                  .get(metric) or {}).get(arm) or {}).get(stat)
 
     def num(sid, window, metric="thermal_kWh", arm="delta", stat="mean"):
-        v = measure(sid, window, metric, arm, stat)
-        return 0.0 if v is None else v
+        return measure(sid, window, metric, arm, stat)
+
+    def fmt(sid, window, metric="thermal_kWh", arm="delta",
+            stat="mean", spec=".3f"):
+        # An absent value is unavailable evidence, not a zero — the
+        # report renders an em-dash and never fabricates a number.
+        return _g(measure(sid, window, metric, arm, stat), "{:" + spec + "}")
 
     def neg(sid, window, metric="thermal_kWh", arm="delta", stat="mean"):
         v = measure(sid, window, metric, arm, stat)
@@ -120,10 +130,18 @@ def report(matrix_path, archive_href=None, path_map=None, baseline_matrix=None, 
     # A headline number is only publishable when the event-union and
     # full-evaluation metrics actually exist — missing windows or
     # unavailable fields must never render as a fabricated zero.
-    if prop:
-        lead_sid, lead_mode = max(prop, key=lambda pair: -num(pair[0], event_row))
+    prop_scored = [(sid, m) for sid, m in prop
+                   if measure(sid, event_row) is not None]
+    if prop_scored:
+        lead_sid, lead_mode = max(prop_scored,
+                                  key=lambda pair: -num(pair[0], event_row))
         lead_alpha = lead_mode["scenario"]["room_feedback_alpha"]
         lead_identity = f'alpha = {lead_alpha:g}, among the tested WCC valves'
+    elif prop:
+        # Every proportional controller lacks an accountable event metric:
+        # fall back to the first controller but publish no number.
+        lead_sid = prop[0][0]
+        lead_identity = label[lead_sid]
     else:
         lead_sid = ideal[0] if ideal else next(iter(s["modes"]))
         lead_identity = label[lead_sid]
@@ -163,7 +181,7 @@ def report(matrix_path, archive_href=None, path_map=None, baseline_matrix=None, 
             _g(neg(sid, event_row)), _g(measure(sid, rec_name)),
             _g(neg(sid, "evaluation")),
             _g(neg(sid, "evaluation", "hvac_electricity_kWh")),
-            comfort_number(num(sid, "evaluation", "occupied_degree_hours"),True)])
+            _g(measure(sid, "evaluation", "occupied_degree_hours"), "{:+.3f}")])
     table = [["0.000" if c == "-0.000" else c for c in row] for row in table]
 
     # --- participation table ----------------------------------------------
@@ -192,6 +210,9 @@ def report(matrix_path, archive_href=None, path_map=None, baseline_matrix=None, 
     metrics_csv = root / "paired_metrics.csv"
     rows = (list(csv.DictReader(metrics_csv.open()))
             if metrics_csv.exists() else [])
+    union_csv = out / "paired_metrics_event_union.csv"
+    if union_csv.exists():
+        rows += list(csv.DictReader(union_csv.open()))
     if baseline_matrix:
         from alpha_building_comparison import matched_rows
         matched_evaluation=[(old,new) for key,old,new in matched_rows(matrix_path,baseline_matrix) if key[3]=='evaluation']
@@ -239,21 +260,24 @@ def report(matrix_path, archive_href=None, path_map=None, baseline_matrix=None, 
     context_rows, comfort_components, action_rows, electricity_rows = [], [], [], []
     for sid, m in s["modes"].items():
         context_rows.append([label[sid],
-            f'{num(sid,"evaluation","mean_temperature_C","no_dr"):.2f} / {num(sid,"evaluation","mean_temperature_C","dr"):.2f}',
-            f'{num(sid,"evaluation","occupied_degree_hours","no_dr"):.3f} / {num(sid,"evaluation","occupied_degree_hours","dr"):.3f}',
+            f'{fmt(sid,"evaluation","mean_temperature_C","no_dr",spec=".2f")} / {fmt(sid,"evaluation","mean_temperature_C","dr",spec=".2f")}',
+            f'{fmt(sid,"evaluation","occupied_degree_hours","no_dr")} / {fmt(sid,"evaluation","occupied_degree_hours","dr")}',
             _g(m["recovery"]["end_delta_temperature_C"].get("mean"), "{:+.3f}"),
             _g(m["recovery"]["residual_storage_kWh"].get("mean"), "{:+.3f}")])
         comfort_components.append([label[sid], *[
-            f'{num(sid,"evaluation",metric,arm):.3f}'
+            fmt(sid,"evaluation",metric,arm)
             for metric in ("occupied_cold_degree_hours", "occupied_hot_degree_hours")
             for arm in ("no_dr", "dr")]])
         action_rows.append([label[sid], *[
-            f'{num(sid,"evaluation",metric,arm):.2f}'
+            fmt(sid,"evaluation",metric,arm,spec=".2f")
             for metric in ("ordinary_requests", "ordinary_applied")
             for arm in ("no_dr", "dr")]])
+        cov = m.get("final_energy_coverage") or {}
         electricity_rows.append([label[sid], *[
-            f'{num(sid,"evaluation","hvac_electricity_kWh",arm):.3f}'
-            for arm in ("no_dr", "dr")]])
+            fmt(sid,"evaluation","hvac_electricity_kWh",arm)
+            for arm in ("no_dr", "dr")],
+            f'{cov.get("known_households", "?")}'
+            f'/{cov.get("total_households", "?")}'])
 
     # --- representative example --------------------------------------------
     example = s.get("representative", {})
@@ -262,17 +286,28 @@ def report(matrix_path, archive_href=None, path_map=None, baseline_matrix=None, 
                               example.get("scenario_id", "controller"))
     ex_ev = float(example_row.get("delta_thermal_kWh", 0.0)) if example_row else None
     example_story = ""
-    selection_rule=example.get('selection_rule','')
-    has_resident_requests=float(example_row.get('dr_ordinary_requests',0))>0
-    example_selection=('The selection prioritizes alpha = 1 with an executed DR application, then uses stable repeat and household order. '
-                       + ('This case includes resident comfort requests and shows how they interact with DR and recovery.' if has_resident_requests else
-                          'This case has no resident comfort request; it shows the automatic response to the DR setting change and subsequent restoration.'))
-    if 'resident_adjustment' in selection_rule:
-        example_selection='The selection prioritizes alpha = 1 with an executed DR application and resident adjustment, then uses stable repeat and household order. This case shows how resident actions interact with DR and recovery.'
+    selection_rule = example.get('selection_rule', '')
+    has_resident_requests = float(example_row.get('dr_ordinary_requests', 0)) > 0
+    example_scenario = (s.get("scenarios") or {}).get(example.get("scenario_id")) or {}
+    example_alpha = (example_scenario.get("spec") or example_scenario).get(
+        "room_feedback_alpha")
+    example_alpha_text = (f'alpha = {example_alpha:g}'
+                          if example_alpha is not None else example_label)
+    example_selection = (
+        f'The selection rule ({selection_rule or "stable order"}) picked '
+        f'{example_alpha_text} with an executed DR application'
+        + (' and resident adjustment'
+           if 'resident_adjustment' in selection_rule else '')
+        + ', then stable repeat and household order. '
+        + ('This case includes resident comfort requests and shows how '
+           'they interact with DR and recovery.' if has_resident_requests
+           else 'This case has no resident comfort request; it shows the '
+                'automatic response to the DR setting change and '
+                'subsequent restoration.'))
     if example_row:
         ev_rows = [r for r in rows if r["task_id"] == example["task_id"]
                    and r["household_id"] == example["household_id"]
-                   and r["window"] in ("event", "event_union")]
+                   and r["window"] in (event_row, "event", "event_union")]
         eval_row = next((r for r in rows if r["task_id"] == example["task_id"]
                          and r["household_id"] == example["household_id"]
                          and r["window"] == "evaluation"), None)
@@ -281,7 +316,8 @@ def report(matrix_path, archive_href=None, path_map=None, baseline_matrix=None, 
             example_story = (
                 f'<p>In this pair, {int(float(eval_row["dr_accepted"]))} event acceptance and '
                 f'{int(float(eval_row["dr_apply_executed"]))} executed DR application are recorded. The event heat reduction is '
-                f'{-float(er["delta_thermal_kWh"]):.3f} kWh_th during the {event_h:g} hours of events, while the '
+                f'{-float(er["delta_thermal_kWh"]):.3f} kWh_th across the {n_events} '
+                f'event{"s" if n_events != 1 else ""} ({event_h:g} h combined), while the '
                 f'full-window heat difference is {-float(eval_row["delta_thermal_kWh"]):.3f} kWh_th and occupied '
                 f'discomfort changed by {float(eval_row["delta_occupied_degree_hours"]):+.3f} K·h. '
                 f'The absolute no-DR level ({float(eval_row["no_dr_thermal_kWh"]):.2f} kWh_th over {eval_hours} h) is shown '
@@ -364,9 +400,12 @@ PYTHONPATH=source_snapshot/src "$STUDY_PYTHON" -s {shlex.quote(str(writer_path))
         report_location_note = ("Report and analysis artifacts: "
                                 + html.escape(str(out)) + ".")
     else:
-        commands = f'''# Local WSL Bash — run the full pilot recipe in a new output root
+        commands = f'''# Local WSL Bash — re-execute the frozen matrix in a new output root
 cd {source_root}
-bash scripts/run_alpha_study.sh /home/zhang/llm_abm/outputs/parameterized_alpha_pilot21_reproduction
+# matrix.json records the frozen task list, inputs and source hash;
+# experiment re-runs it verbatim (prepare metadata is in the matrix).
+PYTHONPATH=src /home/zhang/llm_abm/.venv/bin/python -m urban_energy.study.experiment \\
+  --matrix {matrix_path} --workers 4
 
 # Re-render figures and this report only (no physics re-run)
 PYTHONPATH=src:/home/zhang/llm_abm/outputs/parameterized_study_2026-10-13/plot_deps /home/zhang/llm_abm/.venv/bin/python -m urban_energy.study.analysis \\
@@ -406,8 +445,8 @@ PYTHONPATH=src /home/zhang/llm_abm/.venv/bin/python scripts/write_alpha_report.p
 <p>{html.escape(findings[1])}</p></section>
 <section><h2>How much heat is reduced, and how much returns?</h2>
 <p>The top two rows keep the absolute mean power of both arms; the x-axis is hours from DR start and the shaded bands mark the {n_events} event window{'s' if n_events != 1 else ''} ({single_event_h:g} h each, {event_h:g} h combined). Each row shares one y-axis across controllers. The bottom row shows household × repeat pairs of event reduction, post-event extra heat and the {eval_hours}-hour difference; boxes show medians and quartiles, dots are pairs.</p>
-<figure><img src="02_reduction_and_recovery.png" alt="Absolute power trajectories and paired reduction/recovery distributions across controllers"><figcaption>Heating, ventilation and air conditioning (HVAC) energy covers the heating-system channel in this winter experiment. Final-electricity means include the zero electricity channel of non-electric households; carrier-specific final energy is available in the summary JSON and paired CSV. <a href="02_reduction_and_recovery.pdf">Vector PDF</a></figcaption></figure>
-<details><summary>Heating-system electricity over {eval_hours} hours</summary>{table_html(["Controller", "No DR (kWh/hh)", "DR (kWh/hh)"], electricity_rows)}</details>
+<figure><img src="02_reduction_and_recovery.png" alt="Absolute power trajectories and paired reduction/recovery distributions across controllers"><figcaption>Heating, ventilation and air conditioning (HVAC) energy covers the heating-system channel in this winter experiment. Electricity means average the accountable subset only — a real zero for a known non-electric system is kept, an unmetered household is excluded with its coverage noted on the panel; carrier-specific final energy is in the summary JSON and paired CSV. <a href="02_reduction_and_recovery.pdf">Vector PDF</a></figcaption></figure>
+<details><summary>Heating-system electricity over {eval_hours} hours (accountable subset)</summary>{table_html(["Controller", "No DR (kWh/hh)", "DR (kWh/hh)", "Accountable households"], electricity_rows)}</details>
 {table_html(pheaders, participation)}
 <p class="note">Acceptance is counted against actually offered person-events; each person's decision is deduplicated per event. DR application and restoration columns count executed or rejected device requests. The last column counts household × repeat pairs whose absolute end room-temperature difference exceeds 0.1 K. Read it together with the end-state gaps below.</p>
 </section>
@@ -431,7 +470,7 @@ PYTHONPATH=src /home/zhang/llm_abm/.venv/bin/python scripts/write_alpha_report.p
 <section><h2>Study conditions and definitions</h2>
 <details><summary>Inputs, comfort prior and simulation timing</summary>
 <p>The input is one supplied simulated day of parameterized stochastic occupancy and appliance load, replayed day by day, with Lausanne TMY weather. Each household has one representative decision-maker; household load and gains are counted once. Temperature preference and comfort limits are declared priors, separate from surveyed comfort labels.</p>
-<p>Results fork from the same {warmup_days}-day warmup checkpoint per pair, with {physics_s:g} s physics substeps, {warmup_decision_s:g} s warmup decision checks and {decision_s:g} s evaluation decision checks. Ordinary comfort feedback stays on in both arms. The DR event starts {ev_start_h:g} h into the evaluation window, lasts {event_h:g} h, and {rec_h:g} recovery hours are observed. Warmup energy and comfort accumulation are excluded from all metrics. Study terminal parameters: {html.escape(mech_params)}.</p></details>
+<p>Results fork from the same {warmup_days}-day warmup checkpoint per pair, with {physics_s:g} s physics substeps, {warmup_decision_s:g} s warmup decision checks and {decision_s:g} s evaluation decision checks. Ordinary comfort feedback stays on in both arms. The schedule places {n_events} event{'s' if n_events != 1 else ''} of {single_event_h:g} h each ({event_h:g} h of event windows in total), the first starting {ev_start_h:g} h into the evaluation, and {rec_h:g} recovery hours are observed after the last event. Warmup energy and comfort accumulation are excluded from all metrics. Study terminal parameters: {html.escape(mech_params)}.</p></details>
 <details><summary>Cohort selection, verification and shared-layer provenance</summary>
 <p>The cohort is the frozen {n}-household selection from the parameterized study, reusing its profiles, random-stream semantics and input hashes. Households are the reporting unit. Duplicate EGIDs stay independent building prototypes with no shared heat source. Protocol participation and device execution are recorded separately by the shared runner, DR session manager, arbitration and thermal backend.</p>
 <p>Historical results under <code>parameterized_study_2026-10-13</code> used different terminal parameters (B = 2 K, offset = 1 K); their numbers are compatibility references only and are not pooled with this matrix. The archived report stays available in that output directory.</p></details></section>

@@ -181,6 +181,12 @@ def _verify_frozen(matrix, source_dir, data_root, assignment=None):
     for relative, expected in matrix["source_hashes"].items():
         if sha256(snapshot / relative) != expected:
             raise ValueError(f"frozen source snapshot changed: {relative}")
+    # Declared public reference artifacts must exist in the source tree
+    # with the frozen content before they can be delivered in a bundle.
+    for relative, expected in (matrix.get("reference_hashes") or {}).items():
+        path = source_dir / relative
+        if not path.exists() or sha256(path) != expected:
+            raise ValueError(f"frozen reference artifact changed: {relative}")
     for task in matrix["tasks"]:
         fingerprint = hashlib.sha256(json.dumps(
             {k: v for k, v in task.items() if k != "task_sha256"},
@@ -296,7 +302,7 @@ def export_portable(matrix_path, output_dir, *, data_root):
         raise ValueError("portable activity export is empty")
 
     # frozen profiles / cohort manifest (analysis + identity) --------------
-    for name in ("profiles", "cohort", "thermal_profiles"):
+    for name in ("profiles", "cohort", "thermal_profiles", "reference"):
         src = source_dir / name
         if src.is_dir():
             shutil.copytree(src, output_dir / name)
@@ -421,6 +427,13 @@ def export_portable(matrix_path, output_dir, *, data_root):
         path = output_dir / name
         if path.exists():
             bundle["input_hashes"][name] = sha256(path)
+    # Deliver the declared public reference artifacts inside the bundle
+    # and bind their bundle-relative paths by content hash.
+    for rel, expected in (matrix.get("reference_hashes") or {}).items():
+        path = output_dir / rel
+        if not path.exists() or sha256(path) != expected:
+            raise ValueError(f"portable reference artifact missing: {rel}")
+        bundle["input_hashes"][rel] = expected
     save_json(output_dir / "matrix.json", bundle)
 
     (output_dir / "requirements-cpu.txt").write_text(CPU_REQUIREMENTS, encoding="utf-8")
@@ -443,7 +456,10 @@ def export_portable(matrix_path, output_dir, *, data_root):
         encoding="utf-8")
     (output_dir / "run_study.sh").chmod(0o755)
     checksums = {str(path.relative_to(output_dir)): sha256(path)
-                 for path in sorted(output_dir.rglob("*")) if path.is_file()}
+                 for path in sorted(output_dir.rglob("*"))
+                 # The manifest must never bind itself — exclude it by name
+                 # even if a previous export artifact somehow lingers.
+                 if path.is_file() and path.name != "manifest.json"}
     save_json(output_dir / "manifest.json", dict(
         bundle="urban_energy_portable_study_v1", matrix=str(matrix_path),
         selected_ids=sorted(selected, key=int), python="3.12.3",

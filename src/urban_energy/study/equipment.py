@@ -281,27 +281,59 @@ def _unknown_equivalent(priors, *, provenance: str) -> dict:
                       provenance=provenance)
 
 
+def _positive_share_components(carriers):
+    """Components that actually meter delivered heat — a declared zero
+    share (or the missing default 1.0) contributes nothing."""
+    out = []
+    for c in carriers:
+        if not isinstance(c, dict):
+            continue
+        share = c.get("share")
+        try:
+            share = 1.0 if share in (None, "") else float(share)
+        except (TypeError, ValueError):
+            share = 0.0
+        if share > 0:
+            out.append(c)
+    return out
+
+
 def _resolved_result(*, status, carrier, technology, is_hp, carriers,
                      ambient, conversion, evidence, flags,
                      declared_carrier=None, unavailable_reason=None):
+    # Availability is decided jointly by EVERY positive-share component:
+    # a composite whose second slot is 'other'/'unknown' is as
+    # unaccountable as one whose first slot is — slot order and the
+    # largest share can never flip the measured-final-energy claim.
+    active = _positive_share_components(carriers)
+    unaccounted = sorted({c.get("carrier") for c in active
+                          if c.get("carrier") in ("unknown", "other")})
     available = (conversion == "resolved"
-                 and carrier not in ("unknown", "other")
+                 and not unaccounted
                  and status in ("resolved", "assumption_resolved",
                                 "annotated_qb_proxy"))
     if not available and unavailable_reason is None:
-        if carrier == "other":
+        if unaccounted:
             # 'Other' is always an accounting-equivalent channel, never
             # metered final energy. Solar-labelled others get their own
             # boundary reason instead of being lumped with generic
             # 'Others/Others'.
-            solar = any("solar" in (c.get("technology") or "")
-                        or "solar" in (c.get("provenance") or "")
-                        for c in carriers if isinstance(c, dict))
-            unavailable_reason = (
-                "solar thermal delivered heat is unmetered; "
-                "accounting-equivalent boundary only" if solar else
-                "carrier 'other' is an accounting equivalent, not "
-                "metered final energy")
+            solar = any("solar" in (c.get("provenance") or "")
+                        or "solar" in str(technology)
+                        for c in active)
+            if unaccounted == ["other"] and solar:
+                unavailable_reason = (
+                    "solar thermal delivered heat is unmetered; "
+                    "accounting-equivalent boundary only")
+            elif unaccounted == ["other"]:
+                unavailable_reason = (
+                    "carrier 'other' is an accounting equivalent, not "
+                    "metered final energy")
+            else:
+                unavailable_reason = (
+                    f"unmetered component carrier(s) "
+                    f"{'+'.join(unaccounted)} in resolved equipment; "
+                    "delivered-heat equivalent only")
         else:
             reasons = {"conversion_unknown":
                            "conversion unknown for declared carrier; "
@@ -468,7 +500,8 @@ def _composite_resolution(src, sysinfo, shares_raw, priors, evidence,
             if ambient == "unspecified":
                 ambient = info.get("ambient") or "unspecified"
         comp = _component(carrier, technology, assumptions,
-                          provenance="composite_explicit_delivered_share")
+                          provenance="composite_explicit_delivered_share:"
+                                     f"{technology}")
         comp["share"] = share
         key = (carrier, technology)
         if key in merged:

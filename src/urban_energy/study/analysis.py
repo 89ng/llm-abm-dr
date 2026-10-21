@@ -143,7 +143,9 @@ def _union_pair_rows(rows, union_members, durations=None):
     contiguous union of windows. Energies, comfort integrals and counts
     add; mean temperature is duration-weighted (never an average of
     averages); null final energy stays null; boundary temperatures use
-    the first member's start and the last member's end."""
+    the first member's start and the last member's end. The union row
+    keeps the research identity shared by its members — a disagreement
+    across member windows fails instead of silently merging."""
     grouped = defaultdict(list)
     for r in rows:
         if r["window"] in union_members:
@@ -159,6 +161,21 @@ def _union_pair_rows(rows, union_members, durations=None):
         row = {k: m0[k] for k in
                ("task_id", "household_id", "scenario_id", "mode",
                 "replicate_id", "variant")}
+        # Frozen research identity travels with the union row whenever
+        # every member window declares it consistently.
+        for field in ("thermal_recipe", "thermal_realization_id",
+                      "thermal_profile_sha256", "equipment_recipe",
+                      "equipment_profile_sha256", "schedule_recipe",
+                      "schedule_profile_sha256", "equipment_scenario"):
+            declared = {r.get(field) for r in members}
+            declared.discard(None)
+            if len(declared) > 1:
+                raise ValueError(
+                    f"event_union members of {m0['task_id']}/"
+                    f"{m0['household_id']} disagree on {field}: "
+                    f"{sorted(declared)}")
+            if declared:
+                row[field] = m0[field]
         row["window"] = "event_union"
         total_s = sum((durations or {}).get(r["window"], 0.0)
                       for r in members)
@@ -386,13 +403,29 @@ def summarize(matrix, tasks, results, rows, statuses, carriers):
                 output["windows"][window][key] = stats
             # Separate stochastic-repeat variation of the selected-cohort mean
             # from variation of each household's mean effect across repeats.
+            # The same nullable contract as the main distributions applies:
+            # an identity contributes its mean over KNOWN paired deltas —
+            # a null is never a fabricated zero change — and identities
+            # with no accountable delta are reported in the denominator,
+            # not averaged in as 0.
             for key in ("thermal_kWh","hvac_final_known_kWh","hvac_electricity_kWh","occupied_degree_hours"):
                 for grouping,label in (("replicate_id","between_replicate_mean_delta"),
                                        ("household_id","between_household_mean_delta")):
+                    identities = sorted({r[grouping] for r in subset})
                     means=[]
-                    for identity in sorted({r[grouping] for r in subset}):
-                        means.append(float(np.mean([numeric(r,f"delta_{key}") for r in subset if r[grouping]==identity])))
-                    output["windows"][window][key][label]=distribution(means)
+                    for identity in identities:
+                        present = [r[f"delta_{key}"] for r in subset
+                                   if r[grouping] == identity
+                                   and r.get(f"delta_{key}")
+                                   not in (None, "", "None")]
+                        if present:
+                            means.append(float(np.mean(
+                                [float(v) for v in present])))
+                    dist = distribution(means)
+                    dist["n_total_identities"] = len(identities)
+                    dist["n_unavailable_identities"] = (
+                        len(identities) - len(means))
+                    output["windows"][window][key][label]=dist
         evaluation = grouped[mode, "evaluation"]
         output["households"] = len({r["household_id"] for r in evaluation})
         output["replicates"] = len({r["replicate_id"] for r in evaluation})
@@ -591,7 +624,13 @@ def plot_household(matrix, tasks, results, rows, out, plt):
             axes[1].scatter([(numeric(r,"elapsed_s")-start)/3600 for r in req],
                 [numeric(r,"requested_target_C") for r in req], marker="x", color="black", s=30, zorder=4, label="DR: requested")
         axes[2].step(x, [numeric(r,"heat_kW") for r in data], where="pre", color=color, lw=1.6, label=f"{label}: heat")
-        axes[2].step(x, [numeric(r,"hvac_electric_kW") for r in data], where="pre", color=color, lw=1.2, ls="--", label=f"{label}: electricity")
+        # Unmetered electricity stays empty on the household figure — a
+        # known non-electric system still shows its real zero.
+        axes[2].step(x, [(float(r["hvac_electric_kW"])
+                          if r.get("hvac_electric_kW")
+                          not in (None, "", "None") else float("nan"))
+                         for r in data],
+                     where="pre", color=color, lw=1.2, ls="--", label=f"{label}: electricity")
     data = series["with_dr"]
     x = np.array([numeric(r,"interval_end_s")-start for r in data])/3600
     axes[0].fill_between(x, [numeric(r,"comfort_low_C") for r in data], [numeric(r,"comfort_high_C") for r in data],
@@ -655,6 +694,11 @@ def plot_household(matrix, tasks, results, rows, out, plt):
 
 
 def aggregate_series(tasks, results):
+    """Per-timestamp cohort means. ``heat_kW`` is accountable for every
+    household; ``hvac_electric_kW`` is the mean over the KNOWN subset —
+    a household whose electricity is unmetered must not collapse into a
+    fabricated zero — with the known/total coverage recorded beside it
+    (None when no household is accountable at that timestamp)."""
     collected = defaultdict(lambda: defaultdict(list))
     expected_counts=Counter()
     for tid, task in tasks.items():
@@ -666,11 +710,28 @@ def aggregate_series(tasks, results):
                 raise ValueError(f"compact series is not complete all-step evidence: {tid}/{arm}")
             for row in arm_rows:
                 key = (int(numeric(row,"elapsed_s")),int(numeric(row,"interval_end_s")))
-                collected[task_scenario(task),arm][key].append((numeric(row,"heat_kW"),numeric(row,"hvac_electric_kW")))
+                electric = row.get("hvac_electric_kW")
+                electric = (None if electric in (None, "", "None")
+                            else float(electric))
+                collected[task_scenario(task),arm][key].append(
+                    (numeric(row,"heat_kW"), electric))
     for (mode,arm),values in collected.items():
         if any(len(v)!=expected_counts[mode] for v in values.values()):
             raise ValueError(f"inconsistent averaging coverage: {mode}/{arm}")
-    return {key: {t: np.mean(v,axis=0) for t,v in vals.items()} for key,vals in collected.items()}
+    aggregated = {}
+    for key, vals in collected.items():
+        per_t = {}
+        for t, pairs in vals.items():
+            heats = [p[0] for p in pairs]
+            known_electric = [p[1] for p in pairs if p[1] is not None]
+            per_t[t] = {
+                "heat_kW": float(np.mean(heats)),
+                "hvac_electric_kW": (float(np.mean(known_electric))
+                                     if known_electric else None),
+                "hvac_electric_known_n": len(known_electric),
+                "n_households": len(pairs)}
+        aggregated[key] = per_t
+    return aggregated
 
 
 def plot_reduction(matrix,tasks,results,rows,out,plt):
@@ -688,8 +749,28 @@ def plot_reduction(matrix,tasks,results,rows,out,plt):
             vals = aggregate[mode,arm]
             grid = sorted(vals)
             x = [(t[1]-start)/3600 for t in grid]
-            for k in range(2):
-                axes[k,column].step(x,[vals[t][k] for t in grid],where="pre",color=color,lw=1.5,label=label)
+            # A null electricity mean is genuinely unaccountable at that
+            # instant — the line stays empty there rather than dropping
+            # to a fabricated zero.
+            heat_y = [vals[t]["heat_kW"] for t in grid]
+            electric_y = [(vals[t]["hvac_electric_kW"]
+                           if vals[t]["hvac_electric_kW"] is not None
+                           else float("nan")) for t in grid]
+            axes[0,column].step(x, heat_y, where="pre", color=color,
+                                lw=1.5, label=label)
+            axes[1,column].step(x, electric_y, where="pre", color=color,
+                                lw=1.5, label=label)
+        # Report the electricity coverage alongside the mean — the known
+        # subset can differ from the cohort size (e.g. gas boilers have
+        # a real zero while unresolved equipment contributes nothing).
+        coverages = {
+            f'{aggregate[mode,arm][t]["hvac_electric_known_n"]}/'
+            f'{aggregate[mode,arm][t]["n_households"]}'
+            for arm in ("no_dr", "with_dr") for t in aggregate[mode,arm]}
+        axes[1,column].text(
+            .99, .02, f'electricity mean over {"/".join(sorted(coverages))}'
+            ' accountable', transform=axes[1,column].transAxes,
+            fontsize=8, color=GREY, ha="right", va="bottom")
         for k,label in ((0,"Heat (kW thermal / hh)"),(1,"HVAC electricity (kW / hh)")):
             ax=axes[k,column]
             for w in event_windows:
@@ -727,7 +808,7 @@ def plot_reduction(matrix,tasks,results,rows,out,plt):
         upper=max(ax.get_ylim()[1] for ax in row_axes)
         for ax in row_axes:
             ax.set_ylim(lower,upper)
-    fig.text(.05,.01,"Top: unweighted means across all households and repeats; non-electric HVAC contributes zero electricity. WCC = weather-compensated supply control.\nBottom: dots are household × replicate pairs; boxes show median and quartiles. Positive reduction means less heat within that window.\nThe full-window difference includes changed targets and terminal stored heat. Positive post-event extra heat means more heat with DR. Shading marks DR.",fontsize=9,color=GREY)
+    fig.text(.05,.01,"Top: unweighted means; heat averages over all households while HVAC electricity averages over the accountable subset only (coverage noted on each panel — a real zero for a known non-electric system is kept).\nBottom: dots are household × replicate pairs; boxes show median and quartiles. Positive reduction means less heat within that window.\nThe full-window difference includes changed targets and terminal stored heat. Positive post-event extra heat means more heat with DR. Shading marks DR.",fontsize=9,color=GREY)
     fig.tight_layout(rect=[.01,.075,1,.95])
     save_figure(fig,out,"02_reduction_and_recovery")
     plt.close(fig)
@@ -953,6 +1034,13 @@ def analyze(matrix_path,output_dir=None,plots=True):
         return "+".join(c.get("carrier") or "unknown" for c in comps) \
             or "unknown"
 
+    # Persist the synthesized union rows so downstream consumers (the
+    # report's representative-example story, external audits) read the
+    # same identity/availability-checked aggregation instead of
+    # re-deriving it from member windows.
+    union_rows = [r for r in rows if r["window"] == "event_union"]
+    if union_rows:
+        write_csv(out / "paired_metrics_event_union.csv", union_rows)
     summary=summarize(matrix,tasks,results,rows,statuses,effective_label)
     summary["equipment_labels"] = {
         "grouping": "carriers[] groups pairs by the task-effective carrier "

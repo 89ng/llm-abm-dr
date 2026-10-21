@@ -154,6 +154,12 @@ def rebranch(matrix_path, output_dir, decision_check_s=300):
         shutil.copyfile(repo/relative, dest)
     for name in ("profiles", "cohort"):
         shutil.copytree(matrix_path.parent/name, output_dir/name)
+    # Public reference artifacts travel with the frozen identity so a
+    # rebranched matrix still carries (and can re-export) its declared
+    # thermal provenance.
+    if (matrix_path.parent/"reference").is_dir():
+        shutil.copytree(matrix_path.parent/"reference",
+                        output_dir/"reference")
     for name in ("category_audit.json", "policy_parameters.json"):
         shutil.copyfile(matrix_path.parent/name, output_dir/name)
     matrix["initialization_matrix"] = str(matrix_path.resolve())
