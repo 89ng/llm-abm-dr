@@ -44,6 +44,7 @@ from .backend import (
     _IntervalAccum,
 )
 from .state import BackendState
+from .ventilation import ExtraVentilationSchedule
 
 try:  # pragma: no cover - import guard exercised indirectly
     import jax
@@ -120,6 +121,12 @@ _MODE_INT = {
     EquipmentMode.WCC_HYSTERESIS_TERMINAL: 3,
 }
 _LATCH_RULE_INT = {"reevaluate": 0, "reset_to_open": 1, "reset_to_closed": 2, "hold": 3}
+# Only the outdoor heat-loss coefficient and its derived RC matrix can vary
+# with the ventilation schedule. All equipment, building and mass arrays
+# remain shared between replicates.
+_VENTILATION_ARRAY_KEYS = (
+    "ua_W_K", "h_out", "a11", "lam1", "lam2", "ai11", "ai12", "ai21", "ai22",
+)
 
 
 def _build_household_arrays(params: ThermalParameterSet) -> _HouseholdArrays:
@@ -463,9 +470,15 @@ class JaxThermalBackend(ThermalBackend):
     [replicates, households]).
     """
 
-    def reset(self, parameters: Any, initial_state: Any) -> None:
+    def reset(
+        self,
+        parameters: Any,
+        initial_state: Any,
+        *,
+        extra_ventilation: ExtraVentilationSchedule | None = None,
+    ) -> None:
         _require_jax()
-        super().reset(parameters, initial_state)
+        super().reset(parameters, initial_state, extra_ventilation=extra_ventilation)
         assert self.params is not None
         self._hp = _build_household_arrays(self.params)
         # traced pytree: array fields only (ids stay on host)
@@ -473,6 +486,7 @@ class JaxThermalBackend(ThermalBackend):
             k: jnp.asarray(getattr(self._hp, k))
             for k in _HouseholdArrays._fields[1:]
         }
+        self._arrays_by_params = {id(self.params): self._hp}
         self._jit_cache: dict[int, Any] = {}
 
     # -- host-side preparation --------------------------------------------
@@ -530,13 +544,16 @@ class JaxThermalBackend(ThermalBackend):
         return out
 
     def _stack_const(
-        self, per_rep: list[dict[str, np.ndarray]], ds: float
+        self,
+        per_rep: list[dict[str, np.ndarray]],
+        ds: float,
+        ua_W_K: np.ndarray | None = None,
     ) -> dict[str, Any]:
+        if ua_W_K is None:
+            ua_W_K = self._hp.ua_W_K[None, :]
         const: dict[str, Any] = {
             "ds": ds,
-            "decay": np.exp(
-                -(self._hp.ua_W_K / self._hp.c_J_K)[None, :] * ds
-            ),
+            "decay": np.exp(-(ua_W_K / self._hp.c_J_K) * ds),
         }
         for k in per_rep[0]:
             const[k] = np.stack([r[k] for r in per_rep])  # [R, N]
@@ -596,9 +613,15 @@ class JaxThermalBackend(ThermalBackend):
         flags: list[dict[str, list[str]]] = []
         start_temps: list[dict[str, tuple[float, float | None]]] = []
         all_gains: list[dict[str, gains_mod.HouseholdGains]] = []
+        interval_arrays: list[_HouseholdArrays] = []
 
         for r in range(R):
             st = BackendState.coerce(states[r]).model_copy(deep=True)
+            interval_params = self._parameters_for_interval(st.elapsed_s, dt_s)
+            params_id = id(interval_params)
+            if params_id not in self._arrays_by_params:
+                self._arrays_by_params[params_id] = _build_household_arrays(interval_params)
+            interval_arrays.append(self._arrays_by_params[params_id])
             sts.append(st)
             fl: dict[str, list[str]] = {hid: [] for hid in params.households}
             flags.append(fl)
@@ -623,11 +646,20 @@ class JaxThermalBackend(ThermalBackend):
             })
             per_rep.append(
                 self._host_prepare(
-                    st, weathers[r], gains, tch, params, float(dt_s), flags=fl
+                    st, weathers[r], gains, tch, interval_params, float(dt_s), flags=fl
                 )
             )
 
-        const = self._stack_const(per_rep, ds)
+        p_jax = self._p_jax
+        ua_W_K = None
+        if any(arr is not self._hp for arr in interval_arrays):
+            varying = {
+                k: np.stack([getattr(arr, k) for arr in interval_arrays])
+                for k in _VENTILATION_ARRAY_KEYS
+            }
+            p_jax = p_jax | {k: jnp.asarray(v) for k, v in varying.items()}
+            ua_W_K = varying["ua_W_K"]
+        const = self._stack_const(per_rep, ds, ua_W_K)
         const["t_out"] = np.asarray(
             [[weathers[r].outdoor_temperature_C] for r in range(R)]
         )
@@ -641,7 +673,7 @@ class JaxThermalBackend(ThermalBackend):
         if fn is None:
             fn = jax.jit(_interval_step_jax, static_argnums=(2,))
             self._jit_cache[n_sub] = fn
-        out = fn(self._p_jax, const_jax, n_sub)
+        out = fn(p_jax, const_jax, n_sub)
         out_np = jax.device_get(out)
 
         results: list[StepResult] = []

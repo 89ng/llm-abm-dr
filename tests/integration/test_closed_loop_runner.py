@@ -128,6 +128,48 @@ def test_resume_equivalence(tmp_path):
         tmp_path / "part", "feedback")
 
 
+def test_ventilation_half_open_window_and_resume(tmp_path):
+    import yaml
+
+    scenario_dict = _scenario_dict() | {"horizon_s": 1800, "permissions": {}}
+    baseline_wiring = _wiring() | {"household_overrides": {"h001": {"area_m2": 100.0}}}
+    ventilation = {"windows": [{
+        "start_s": 600, "end_s": 1200, "extra_ach_by_household": {"h001": 0.4},
+    }]}
+    cfg_path = tmp_path / "ventilation.yaml"
+    cfg_path.write_text(yaml.safe_dump({
+        "scenario": scenario_dict,
+        "closed_loop": baseline_wiring | {"extra_ventilation": ventilation},
+    }))
+    _, wiring = load_wiring(cfg_path)
+    _run(tmp_path, baseline_wiring, name="baseline", scenario_dict=scenario_dict)
+    _run(tmp_path, wiring, name="ventilated", scenario_dict=scenario_dict)
+    nominal = _trace(tmp_path / "baseline", "step_results")
+    ventilated = _trace(tmp_path / "ventilated", "step_results")
+    assert [step["elapsed_s"] for step in ventilated] == list(range(0, 1800, 300))
+    for ordinary, extra in zip(nominal, ventilated, strict=True):
+        delta_loss = (extra["households"][0]["envelope_heat_W_avg"]
+                      - ordinary["households"][0]["envelope_heat_W_avg"])
+        expected_loss = -18.4 * (0.33 * 100.0 * 2.5 * 0.4)
+        assert delta_loss == pytest.approx(
+            expected_loss if 600 <= extra["elapsed_s"] < 1200 else 0.0, abs=1e-6
+        )
+
+    # Both a baseline warmup ending at the first edge and a checkpoint
+    # written by the ventilation run must continue the same trajectory.
+    for initial, ticks in [(baseline_wiring, 2), (wiring, 3), (wiring, 4)]:
+        part_name = f"partial-{ticks}"
+        _run(tmp_path, initial, max_ticks=ticks, name=part_name, scenario_dict=scenario_dict)
+        checkpoint = json.loads((tmp_path / part_name / "checkpoint.json").read_text())
+        if initial is wiring:
+            with pytest.raises(ValueError, match="extra ventilation schedule changed"):
+                _run(tmp_path, baseline_wiring, resume_state=checkpoint, name=part_name,
+                     scenario_dict=scenario_dict)
+        _run(tmp_path, wiring, resume_state=checkpoint, name=part_name,
+             scenario_dict=scenario_dict)
+        assert _trace(tmp_path / part_name, "step_results") == ventilated
+
+
 def test_scripted_policy_uses_same_path(tmp_path):
     status = _run(tmp_path, _wiring("scripted_feedback"), name="sc")
     assert status["status"] == "completed"

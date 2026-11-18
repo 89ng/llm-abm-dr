@@ -50,6 +50,7 @@ from . import carriers as carrier_mod
 from .gains import HouseholdGains, household_gains
 from .rc import required_heat_2r2c_W, step_1r1c, step_2r2c
 from .state import BackendState, BuildingState, HouseholdState
+from .ventilation import ExtraVentilationSchedule, VentilationParameters
 
 
 class WeatherSlice(ContractModel):
@@ -103,10 +104,17 @@ class ThermalBackend(_protocols.ThermalBackend):
     def __init__(self) -> None:
         self.params: ThermalParameterSet | None = None
         self._state: BackendState | None = None
+        self._ventilation: VentilationParameters | None = None
 
     # -- protocol ---------------------------------------------------------
 
-    def reset(self, parameters: Any, initial_state: Any) -> None:
+    def reset(
+        self,
+        parameters: Any,
+        initial_state: Any,
+        *,
+        extra_ventilation: ExtraVentilationSchedule | None = None,
+    ) -> None:
         if isinstance(parameters, ThermalParameterSet):
             params = parameters
         elif isinstance(parameters, Mapping):
@@ -116,6 +124,10 @@ class ThermalBackend(_protocols.ThermalBackend):
                 "ThermalBackend.reset expects a ThermalParameterSet (or dict)"
             )
         self._validate_params(params)
+        self._ventilation = (
+            VentilationParameters(params, extra_ventilation)
+            if extra_ventilation is not None else None
+        )
         self.params = params
         self._state = self._build_initial_state(params, initial_state)
 
@@ -129,13 +141,13 @@ class ThermalBackend(_protocols.ThermalBackend):
     ) -> StepResult:
         if self.params is None:
             raise RuntimeError("ThermalBackend.step before reset")
-        params = self.params
         commit = state is self._state
         st = BackendState.coerce(state).model_copy(deep=True)
         w = WeatherSlice.coerce(weather)
         dt_s = int(dt_s)
         if dt_s <= 0:
             raise ValueError("dt_s must be positive")
+        params = self._parameters_for_interval(st.elapsed_s, dt_s)
 
         flags: dict[str, list[str]] = {hid: [] for hid in params.households}
 
@@ -206,6 +218,16 @@ class ThermalBackend(_protocols.ThermalBackend):
         return self._state
 
     # -- internals ---------------------------------------------------------
+
+    @property
+    def ventilation_boundaries(self) -> set[int]:
+        return self._ventilation.boundaries if self._ventilation is not None else set()
+
+    def _parameters_for_interval(self, elapsed_s: int, dt_s: int) -> ThermalParameterSet:
+        assert self.params is not None
+        if self._ventilation is None:
+            return self.params
+        return self._ventilation.for_interval(elapsed_s, dt_s)
 
     @staticmethod
     def _validate_params(params: ThermalParameterSet) -> None:

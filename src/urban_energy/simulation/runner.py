@@ -18,6 +18,7 @@ resolution, or the contract cadence.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
 import json
 import logging
@@ -47,6 +48,7 @@ from ..contracts import (
 from ..comfort.evaluator import ComfortEvaluator, ComfortSegment, PersonComfortProfile
 from ..parameters.thermal import params_from_scenario
 from ..thermal.backend import ThermalBackend, initial_state_from_scenario
+from ..thermal.ventilation import ExtraVentilationSchedule
 from .action_resolver import ActionResolverSkeleton, batch_matches_snapshot
 from .dr_session import DRSessionManager
 from .sources import make_behavior_source
@@ -597,7 +599,18 @@ async def run_closed_loop(
         scenario, household_overrides=overrides, buildings=buildings)
 
     backend = ThermalBackend()
-    backend.reset(params, initial_state_from_scenario(scenario))
+    extra_ventilation = None
+    ventilation_sha256 = None
+    if "extra_ventilation" in wiring:
+        extra_ventilation = ExtraVentilationSchedule.model_validate(wiring["extra_ventilation"])
+        extra_ventilation.validate_clock(dt, horizon)
+        if any(w.extra_ach_by_household for w in extra_ventilation.windows):
+            schedule_json = json.dumps(extra_ventilation.model_dump(mode="json"), sort_keys=True)
+            ventilation_sha256 = hashlib.sha256(schedule_json.encode("utf-8")).hexdigest()
+    backend.reset(
+        params, initial_state_from_scenario(scenario), extra_ventilation=extra_ventilation
+    )
+    ventilation_boundaries = backend.ventilation_boundaries
 
     comfort_profiles = [
         PersonComfortProfile(
@@ -677,7 +690,7 @@ async def run_closed_loop(
 
         # Interval boundaries (spec: DR arrivals, event times and control
         # expiries must split the integration interval — review A D11).
-        static_boundaries: set[int] = set()
+        static_boundaries = set(ventilation_boundaries)
         for d in wiring.get("dr_events", []):
             for k in ("start_s", "end_s"):
                 if d.get(k) is not None:
@@ -740,6 +753,13 @@ async def run_closed_loop(
             }
             start_tick = int(resume_state["tick"]) + 1
             elapsed0 = int(resume_state.get("elapsed_s", start_tick * dt))
+            previous_ventilation = resume_state.get("extra_ventilation_sha256")
+            if previous_ventilation is not None and previous_ventilation != ventilation_sha256:
+                raise ValueError("resume refused: the extra ventilation schedule changed")
+            # An unconditioned warmup checkpoint can seed a run before its
+            # first prescribed ventilation interval.
+            if previous_ventilation is None and any(b < elapsed0 for b in ventilation_boundaries):
+                raise ValueError("resume refused: checkpoint predates the applied ventilation schedule")
             first_failure = resume_state.get("first_failure")
             prev_snapshot = f"{run_id}:{start_tick - 1}" if start_tick else None
             control_expiries = set(
@@ -1102,6 +1122,8 @@ async def run_closed_loop(
                     pid: o.model_dump(mode="json")
                     for pid, o in last_outcomes.items()},
             }
+            if ventilation_sha256 is not None:
+                cp["extra_ventilation_sha256"] = ventilation_sha256
             _write_checkpoint(run_dir, cp)
             emit("checkpoints", {
                 "tick": tick + 1, "elapsed_s": t + dt_eff, "path": "checkpoint.json",
@@ -1192,7 +1214,7 @@ _WIRING_KEYS = {
     "policy", "profiles", "source", "dr_events", "events",
     "household_overrides", "buildings", "seed_spec", "replicate_id",
     "benchmark", "replay", "weather", "on_policy_failure",
-    "live_smoke",
+    "live_smoke", "extra_ventilation",
 }
 
 # scenario.behavior_source is a declared-intent field; the wiring source
