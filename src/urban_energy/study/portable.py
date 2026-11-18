@@ -36,6 +36,7 @@ import yaml
 
 from ..behavior.adapters.hvac15min import APPLIANCE_COLS
 from .cohort import HOUSEHOLD_FILE, TRACE_FILE, WEATHER_FILE, thermal_record
+from . import ventilation as vent
 from .experiment import save_json, sha256
 
 # Household-table fields the run actually consumes (strict thermal mapping,
@@ -158,6 +159,7 @@ def _assignment_audit(assignment, selected_ids):
 def _verify_frozen(matrix, source_dir, data_root, assignment=None):
     """Check the original identity before transforming any paths or bytes."""
     profile_verification = {}
+    vent.verify_matrix(matrix, source_dir)
     bound_inputs = {str(_bound_path(raw, source_dir).resolve())
                     for raw in matrix["input_hashes"]}
     for raw, expected in matrix["input_hashes"].items():
@@ -199,7 +201,7 @@ def _verify_frozen(matrix, source_dir, data_root, assignment=None):
                 raise ValueError(f"frozen {arm} config changed: {path}")
         # Frozen v2 profiles: verify content hashes and internal consistency
         # before trusting them as the C-override source.
-        task_thermal = None
+        task_thermal = task_schedule = None
         if task.get("thermal_profile_sha256"):
             from .thermal_recipes import load_thermal_profile
             from .equipment import load_equipment_profile
@@ -210,9 +212,15 @@ def _verify_frozen(matrix, source_dir, data_root, assignment=None):
             load_equipment_profile(
                 _bound_path(task["equipment_profile"], source_dir),
                 task["equipment_profile_sha256"])
-            load_schedule_profile(
+            task_schedule = load_schedule_profile(
                 _bound_path(task["schedule_profile"], source_dir),
                 task["schedule_profile_sha256"])
+        configs = {arm: yaml.safe_load(_bound_path(task[f"{arm}_config"], source_dir).read_text())
+                   for arm in ("no_dr", "with_dr")}
+        task_resolved = dict(task)
+        if task.get("ventilation_profile"):
+            task_resolved["ventilation_profile"] = _bound_path(task["ventilation_profile"], source_dir)
+        vent.verify_task(task_resolved, configs, task_schedule)
         profile_path = source_dir / "profiles" / f"{task['replicate_id']}.json"
         if profile_path.exists():
             profile_verification[profile_path.name] = (
@@ -222,7 +230,7 @@ def _verify_frozen(matrix, source_dir, data_root, assignment=None):
             # are already bound by each arm's verified config checksum.
             profiles = json.loads(profile_path.read_text())
             for arm in ("no_dr", "with_dr"):
-                config = yaml.safe_load(_bound_path(task[f"{arm}_config"], source_dir).read_text())
+                config = configs[arm]
                 expected = _runtime_profile_values(profiles, config, assignment,
                                                    thermal_profile=task_thermal)
                 if ([p["policy_profile"] for p in expected] != config["closed_loop"]["policy"]["profiles"]
@@ -232,6 +240,9 @@ def _verify_frozen(matrix, source_dir, data_root, assignment=None):
         if shared:
             if shared.get("scenario_id") != task.get("scenario_id", task["mode"]):
                 raise ValueError("shared warmup scenario identity mismatch")
+            for field in ("ventilation_scenario", "ventilation_profile_sha256"):
+                if shared.get(field) != task.get(field):
+                    raise ValueError("shared warmup ventilation identity mismatch")
             for field, digest in (("checkpoint", "sha256"), ("config", "config_sha256")):
                 if sha256(_bound_path(shared[field], source_dir)) != shared[digest]:
                     raise ValueError(f"shared warmup {field} changed since freeze")
@@ -307,7 +318,7 @@ def export_portable(matrix_path, output_dir, *, data_root):
         if src.is_dir():
             shutil.copytree(src, output_dir / name)
     for name in ("category_audit.json", "policy_parameters.json",
-                 "equipment_profile.json", "schedule_profile.json"):
+                 "equipment_profile.json", "schedule_profile.json", vent.PROFILE_NAME):
         src = source_dir / name
         if src.exists():
             shutil.copyfile(src, output_dir / name)
@@ -346,7 +357,8 @@ def export_portable(matrix_path, output_dir, *, data_root):
                               encoding="utf-8")
             task[f"{arm}_config"] = f"configs/{target.name}"
             task[f"{arm}_sha256"] = sha256(target)
-        for field in ("thermal_profile", "equipment_profile", "schedule_profile"):
+        for field in ("thermal_profile", "equipment_profile", "schedule_profile",
+                      "ventilation_profile"):
             if task.get(field):
                 task[field] = str(Path(task[field]).relative_to(source_dir)) \
                     if Path(task[field]).is_absolute() else task[field]
@@ -397,6 +409,8 @@ def export_portable(matrix_path, output_dir, *, data_root):
 
     bundle = copy.deepcopy(matrix)
     bundle["tasks"] = tasks
+    if bundle.get("ventilation_profile"):
+        bundle["ventilation_profile"] = vent.PROFILE_NAME
     bundle["portable"] = dict(
         exported_from=str(matrix_path),
         original_matrix_sha256=sha256(matrix_path),
@@ -423,7 +437,7 @@ def export_portable(matrix_path, output_dir, *, data_root):
     for profile in sorted((output_dir / "thermal_profiles").glob("*.json")) \
             if (output_dir / "thermal_profiles").is_dir() else []:
         bundle["input_hashes"][f"thermal_profiles/{profile.name}"] = sha256(profile)
-    for name in ("equipment_profile.json", "schedule_profile.json"):
+    for name in ("equipment_profile.json", "schedule_profile.json", vent.PROFILE_NAME):
         path = output_dir / name
         if path.exists():
             bundle["input_hashes"][name] = sha256(path)

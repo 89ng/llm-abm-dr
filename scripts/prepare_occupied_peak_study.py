@@ -1,0 +1,126 @@
+"""Freeze three occupied-peak cases from the accepted original 21-household pilot."""
+from __future__ import annotations
+
+import argparse
+import json
+from functools import cache
+from pathlib import Path
+
+import yaml
+
+from urban_energy.study.experiment import save_json, sha256
+from urban_energy.study.normalization import PreferencePrior
+from urban_energy.study.prepare import prepare
+from urban_energy.study.schedule import load_schedule_profile
+from urban_energy.study.ventilation import VENTILATION_ACH
+
+ORIGINAL_IDS = (
+    "446", "668", "389", "684", "917", "345", "691", "284", "251", "947", "753",
+    "785", "788", "23", "473", "721", "248", "361", "747", "202", "407",
+)
+SMOKE_IDS = ("446", "917", "23")
+
+
+_input_sha256 = cache(sha256)
+
+
+def _config_controls(path):
+    path = Path(path)
+    cfg = yaml.safe_load(path.read_text(encoding="utf-8"))
+    cfg.pop("outputs_dir")
+    cfg["closed_loop"].pop("extra_ventilation", None)
+    source = cfg["closed_loop"]["source"]
+    source["path"] = _input_sha256(path.parent / source["path"])
+    weather = cfg["scenario"]["weather"]
+    weather["epw_path"] = _input_sha256(path.parent / weather["epw_path"])
+    return cfg
+
+
+def _check_baseline(new_matrix, accepted, accepted_dir, *, smoke):
+    for key in ("assumptions", "base_seed", "profile_version", "thermal_recipe",
+                "thermal_seed", "thermal_realization_ids", "equipment_recipe",
+                "equipment_scenarios", "qb_equipment_fallback", "schedule_recipe",
+                "schedule_profile_sha256", "windows", "warmup_days",
+                "decision_check_s", "physics_substep_s", "scenarios", "reference_hashes"):
+        if new_matrix[key] != accepted[key]:
+            raise ValueError(f"frozen pilot differs from accepted baseline for {key}")
+    if smoke:
+        return
+    for key in ("thermal_profile_sha256", "equipment_profile_sha256"):
+        if new_matrix[key] != accepted[key]:
+            raise ValueError(f"frozen pilot differs from accepted baseline for {key}")
+    accepted_tasks = {task["task_id"]: task for task in accepted["tasks"]}
+    if ({task["task_id"] for task in new_matrix["tasks"]} != set(accepted_tasks)
+            or len(new_matrix["tasks"]) != 40 or new_matrix["selected_ids"] != list(ORIGINAL_IDS)):
+        raise ValueError("frozen matrix differs from the accepted original 21×10×4 pilot")
+    for task in new_matrix["tasks"]:
+        original = accepted_tasks[task["task_id"]]
+        if task["warmup_decision_check_s"] != original["warmup_decision_check_s"]:
+            raise ValueError(f"{task['task_id']}: changed warmup decision grid")
+        for arm in ("no_dr", "with_dr"):
+            original_path = accepted_dir / original[f"{arm}_config"]
+            if sha256(original_path) != original[f"{arm}_sha256"]:
+                raise ValueError(f"{task['task_id']} {arm}: accepted config changed")
+            if _config_controls(original_path) != _config_controls(task[f"{arm}_config"]):
+                raise ValueError(f"{task['task_id']} {arm}: changed control inputs")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--accepted-matrix", type=Path, required=True)
+    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--data-root", type=Path, required=True)
+    parser.add_argument("--building-assignments", type=Path, required=True)
+    parser.add_argument("--smoke", action="store_true")
+    args = parser.parse_args(argv)
+    accepted_path = args.accepted_matrix.resolve()
+    accepted_dir = accepted_path.parent
+    accepted = json.loads(accepted_path.read_text(encoding="utf-8"))
+    if (accepted["selected_ids"] != list(ORIGINAL_IDS) or len(accepted["tasks"]) != 40
+            or accepted["thermal_seed"] != 21261016 or accepted["thermal_recipe"] != "geak2009"
+            or accepted["thermal_realization_ids"] != ["t000"]
+            or accepted["equipment_recipe"] != "survey_primary_v1"
+            or accepted["schedule_recipe"] != "daily_peak_17_22_v1"):
+        raise ValueError("expected the accepted original 21-household pilot matrix")
+    schedule = load_schedule_profile(
+        accepted_dir / accepted["tasks"][0]["schedule_profile"], accepted["schedule_profile_sha256"])
+    output_dir = args.output_dir.resolve()
+    if output_dir.exists() and any(output_dir.iterdir()):
+        raise FileExistsError(f"output directory is not empty: {output_dir}")
+    policy = json.loads((accepted_dir / "policy_parameters.json").read_text(encoding="utf-8"))
+    cases = {}
+    for scenario in VENTILATION_ACH:
+        path = prepare(
+            data_root=args.data_root, building_assignments=args.building_assignments,
+            output_dir=output_dir / scenario, repo_root=Path(__file__).resolve().parents[1],
+            households=SMOKE_IDS if args.smoke else ORIGINAL_IDS,
+            replicates=1 if args.smoke else 10, scenarios=accepted["scenarios"].values(),
+            warmup_days=accepted["warmup_days"],
+            decision_check_s=accepted["decision_check_s"],
+            warmup_decision_check_s=accepted["tasks"][0]["warmup_decision_check_s"],
+            physics_substep_s=accepted["physics_substep_s"],
+            variant=accepted["tasks"][0]["variant"], profile_version=accepted["profile_version"],
+            preference=PreferencePrior(**accepted["assumptions"]["preference"]),
+            initial_offset=accepted["assumptions"]["initial_offset_K"], policy_overrides=policy,
+            base_seed=accepted["base_seed"], thermal_recipe=accepted["thermal_recipe"],
+            thermal_seed=accepted["thermal_seed"], equipment_recipe=accepted["equipment_recipe"],
+            qb_equipment_fallback=accepted["qb_equipment_fallback"],
+            unknown_strategy=accepted["unknown_strategy"], ventilation_scenario=scenario,
+            schedule_spec=dict(
+                recipe=accepted["schedule_recipe"], evaluation_start=schedule["evaluation_start"],
+                event_days=schedule["event_days"], post_event_observation_h=schedule["post_event_observation_h"],
+            ),
+        )
+        _check_baseline(json.loads(path.read_text(encoding="utf-8")), accepted, accepted_dir,
+                        smoke=args.smoke)
+        cases[scenario] = dict(matrix=str(path.relative_to(output_dir)), sha256=sha256(path))
+        print(path, flush=True)
+    save_json(output_dir / "study_manifest.json", dict(
+        accepted_matrix=str(accepted_path), accepted_matrix_sha256=sha256(accepted_path),
+        selected_ids=list(SMOKE_IDS if args.smoke else ORIGINAL_IDS),
+        replicates=1 if args.smoke else 10, scenarios=cases,
+    ))
+
+
+if __name__ == "__main__":
+    main()

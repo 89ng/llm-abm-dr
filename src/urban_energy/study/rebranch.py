@@ -8,7 +8,10 @@ from pathlib import Path
 
 import yaml
 
-from .experiment import _resolve_task, save_json, sha256
+from .experiment import (_resolve_task, _verify_warmup_compatible, _warmup_config,
+                         save_json, sha256)
+from . import ventilation as vent
+from .schedule import load_schedule_profile
 from ..config import resolve_path
 
 
@@ -21,6 +24,7 @@ def rebranch(matrix_path, output_dir, decision_check_s=300):
     original = json.loads(matrix_path.read_text())
     # Bind new experiments to the completed, recorded state before making
     # any output. Rehashing an altered checkpoint would hide its alteration.
+    vent.verify_matrix(original, matrix_path.parent)
     resolved_tasks = []
     for original_task in original["tasks"]:
         fingerprint = hashlib.sha256(json.dumps(
@@ -40,11 +44,15 @@ def rebranch(matrix_path, output_dir, decision_check_s=300):
             raise ValueError("source no-DR configuration changed")
         if sha256(old["with_dr_config"]) != old["with_dr_sha256"]:
             raise ValueError("source DR configuration changed")
-        expected_warm = yaml.safe_load(source_config.read_text())
-        expected_warm["scenario"]["horizon_s"] = old["windows"]["evaluation"][0]
-        if old.get("warmup_decision_check_s"):
-            expected_warm["scenario"]["decision_check_s"] = int(
-                old["warmup_decision_check_s"])
+        no_dr = yaml.safe_load(source_config.read_text())
+        with_dr = yaml.safe_load(Path(old["with_dr_config"]).read_text())
+        schedule = (load_schedule_profile(old["schedule_profile"], old["schedule_profile_sha256"])
+                    if old.get("ventilation_scenario") else None)
+        vent.verify_task(old, {"no_dr": no_dr, "with_dr": with_dr}, schedule)
+        for field in ("ventilation_scenario", "ventilation_profile_sha256"):
+            if result.get(field) != old.get(field):
+                raise ValueError("completed warmup ventilation identity differs from source task")
+        expected_warm = _warmup_config(no_dr, old)
         warm_cfg_path = Path(result["attempt_dir"])/"warmup_config.yaml"
         actual_warm = yaml.safe_load(warm_cfg_path.read_text())
         # Compare canonically, not textually: a copied warmup config may
@@ -52,7 +60,6 @@ def rebranch(matrix_path, output_dir, decision_check_s=300):
         # a bundle-rooted outputs_dir. Identity is bound by the physics
         # signature, the schedule identity, and input CONTENT hashes —
         # not by path spelling.
-        from .experiment import _verify_warmup_compatible
         try:
             _verify_warmup_compatible(
                 actual_warm, expected_warm,
@@ -71,7 +78,7 @@ def rebranch(matrix_path, output_dir, decision_check_s=300):
     if (matrix_path.parent/"thermal_profiles").is_dir():
         shutil.copytree(matrix_path.parent/"thermal_profiles",
                         output_dir/"thermal_profiles")
-    for name in ("equipment_profile.json", "schedule_profile.json"):
+    for name in ("equipment_profile.json", "schedule_profile.json", vent.PROFILE_NAME):
         src = matrix_path.parent/name
         if src.exists():
             shutil.copyfile(src, output_dir/name)
@@ -93,6 +100,10 @@ def rebranch(matrix_path, output_dir, decision_check_s=300):
         str(Path(raw) if Path(raw).is_absolute() else (matrix_path.parent / raw).resolve()): digest
         for raw, digest in original["input_hashes"].items()}
     matrix["input_hashes"][str(matrix_path.resolve())] = sha256(matrix_path)
+    if matrix.get("ventilation_profile"):
+        target = output_dir / Path(matrix["ventilation_profile"]).name
+        matrix["ventilation_profile"] = str(target)
+        matrix["input_hashes"][str(target)] = matrix["ventilation_profile_sha256"]
     matrix["tasks"] = []
     config_dir = output_dir/"configs"
     config_dir.mkdir(parents=True)
@@ -109,11 +120,11 @@ def rebranch(matrix_path, output_dir, decision_check_s=300):
         cp = attempt/"warmup/checkpoint.json"
         config = attempt/"warmup_config.yaml"
         for field in ("thermal_profile", "equipment_profile",
-                      "schedule_profile"):
+                      "schedule_profile", "ventilation_profile"):
             _copied_profile(task, field)
         task["shared_warmup"] = dict(checkpoint=str(cp), sha256=sha256(cp),
             config=str(config), config_sha256=sha256(config),
-            decision_check_s=original["decision_check_s"],
+            decision_check_s=task.get("warmup_decision_check_s") or original["decision_check_s"],
             scenario_id=task.get("scenario_id", task["mode"]),
             # Reuse is bound to the same frozen research identity: a warmup
             # produced under another schedule/thermal/equipment profile is
@@ -122,6 +133,9 @@ def rebranch(matrix_path, output_dir, decision_check_s=300):
             equipment_profile_sha256=task.get("equipment_profile_sha256"),
             schedule_profile_sha256=task.get("schedule_profile_sha256"),
             rationale="fixed common operational initial state; same policy/device with a coarser declared warmup grid")
+        for field in ("ventilation_scenario", "ventilation_profile_sha256"):
+            if task.get(field) is not None:
+                task["shared_warmup"][field] = task[field]
         matrix["input_hashes"][str(cp)] = sha256(cp)
         matrix["input_hashes"][str(config)] = sha256(config)
         for arm in ("no_dr", "with_dr"):
@@ -163,7 +177,9 @@ def rebranch(matrix_path, output_dir, decision_check_s=300):
     for name in ("category_audit.json", "policy_parameters.json"):
         shutil.copyfile(matrix_path.parent/name, output_dir/name)
     matrix["initialization_matrix"] = str(matrix_path.resolve())
-    matrix["warmup_decision_check_s"] = original["decision_check_s"]
+    matrix["warmup_decision_check_s"] = (
+        matrix["tasks"][0]["shared_warmup"]["decision_check_s"]
+        if matrix["tasks"] else original["decision_check_s"])
     matrix["decision_check_s"] = decision_check_s
     matrix["evaluation_decision_check_s"] = decision_check_s
     save_json(output_dir/"matrix.json", matrix)

@@ -25,6 +25,7 @@ import yaml
 from urban_energy.contracts import ScenarioConfig
 from urban_energy.simulation.runner import run_closed_loop
 from .metrics import extract_run, jsonlines, pair_metrics, write_csv
+from . import ventilation as vent
 
 
 def sha256(path):
@@ -79,7 +80,8 @@ def _resolve_task(task, base_dir):
         return str(p if p.is_absolute() else (base / p).resolve())
     for key in ("output_dir", "no_dr_config", "with_dr_config", "repo_root"):
         task[key] = rel(task[key])
-    for key in ("thermal_profile", "equipment_profile", "schedule_profile"):
+    for key in ("thermal_profile", "equipment_profile", "schedule_profile",
+                "ventilation_profile"):
         if task.get(key):
             task[key] = rel(task[key])
     shared = task.get("shared_warmup")
@@ -89,6 +91,16 @@ def _resolve_task(task, base_dir):
         if shared.get("portable_weather"):
             shared["portable_weather"]["path"] = rel(shared["portable_weather"]["path"])
     return task
+
+
+def _warmup_config(no_dr, task):
+    """Retain baseline heating and replay before the first treatment window."""
+    warm = copy.deepcopy(no_dr)
+    warm["scenario"]["horizon_s"] = task["windows"]["evaluation"][0]
+    if task.get("warmup_decision_check_s"):
+        warm["scenario"]["decision_check_s"] = int(task["warmup_decision_check_s"])
+    warm["closed_loop"].pop("extra_ventilation", None)
+    return warm
 
 
 def _config_signature(cfg):
@@ -653,6 +665,9 @@ def run_pair(task, *, base_dir=None):
                   mode=task["mode"], replicate_id=task["replicate_id"],
                   household_ids=task["household_ids"], attempt=attempt,
                   attempt_dir=str(work), status="running")
+    if task.get("ventilation_scenario"):
+        result["ventilation_scenario"] = task["ventilation_scenario"]
+        result["ventilation_profile_sha256"] = task["ventilation_profile_sha256"]
     save_json(root / "pair_result.json", result)
     try:
         configs = {}
@@ -667,12 +682,9 @@ def run_pair(task, *, base_dir=None):
         if no != compare:
             raise ValueError("paired configs differ beyond the DR event list")
         profiles = _verify_task_profiles(task, configs)
-        warm_s = task["windows"]["evaluation"][0]
-        warm = copy.deepcopy(no)
-        warm["scenario"]["horizon_s"] = warm_s
-        if task.get("warmup_decision_check_s"):
-            warm["scenario"]["decision_check_s"] = int(
-                task["warmup_decision_check_s"])
+        vent.verify_task(task, configs, profiles["schedule"] if profiles else None)
+        warm = _warmup_config(no, task)
+        warm_s = warm["scenario"]["horizon_s"]
         (work / "warmup_config.yaml").write_text(yaml.safe_dump(warm, sort_keys=False))
         warm_dir = work / "warmup"
         tick_seconds = warm["scenario"]["decision_check_s"]
@@ -703,6 +715,9 @@ def run_pair(task, *, base_dir=None):
                             f"shared warmup {field} differs from the task's "
                             "frozen profile; cross-profile warmup reuse "
                             "rejected")
+            for field in ("ventilation_scenario", "ventilation_profile_sha256"):
+                if shared.get(field) != task.get(field):
+                    raise ValueError("shared warmup ventilation identity mismatch")
             source = Path(shared["checkpoint"])
             if sha256(source) != shared["sha256"]:
                 raise ValueError("shared warmup checkpoint changed")
@@ -785,6 +800,9 @@ def run_pair(task, *, base_dir=None):
                     if task.get(k) is not None}
         identity["equipment_scenario"] = (task.get("scenario") or {}).get(
             "equipment_scenario") or "observed"
+        if task.get("ventilation_scenario"):
+            identity.update(ventilation_scenario_id=task["ventilation_scenario"]["id"],
+                            ventilation_profile_sha256=task["ventilation_profile_sha256"])
         pairs = pair_metrics(metrics["no_dr"], metrics["with_dr"], metadata=dict(
             task_id=task["task_id"], scenario_id=task.get("scenario_id", task["mode"]),
             mode=task["mode"],
@@ -889,6 +907,7 @@ def run_matrix(matrix_path, workers=2):
             candidate = matrix_path.parent / candidate
         if sha256(candidate) != digest:
             raise ValueError(f"study input changed since freeze: {path}")
+    vent.verify_matrix(matrix, matrix_path.parent.resolve())
     tasks = matrix["tasks"]
     results = []
     with ProcessPoolExecutor(max_workers=workers) as pool:

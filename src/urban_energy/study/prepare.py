@@ -19,6 +19,7 @@ from .normalization import PreferencePrior, freeze_profile, load_inputs, study_p
 from . import thermal_recipes as tr
 from . import equipment as eqmod
 from . import schedule as sched
+from . import ventilation as vent
 
 _PRIOR_KEYS = ("proportional_band_K", "close_offset_K", "room_feedback_alpha",
                "feedback_reference_C", "hysteresis_half_band_K")
@@ -136,7 +137,8 @@ def prepare(*, data_root, output_dir, repo_root, count=20, households=None,
             unknown_strategy="thermal_only_unknown",
             strict_final_energy=False,
             schedule_spec=None,
-            evaluation_start="2025-01-15T00:00:00+01:00"):
+            evaluation_start="2025-01-15T00:00:00+01:00",
+            ventilation_scenario=None):
     data_root, output_dir, repo_root = map(lambda p: Path(p).resolve(), (data_root, output_dir, repo_root))
     if unknown_strategy not in ("thermal_only_unknown",
                                 "strict_final_energy"):
@@ -291,6 +293,7 @@ def prepare(*, data_root, output_dir, repo_root, count=20, households=None,
     normalized = getattr(inputs, profile_version)
     config_dir = output_dir / "configs"
     config_dir.mkdir(parents=True)
+    ventilation_binding = {}
     for replicate in range(replicates):
         rid = f"r{replicate:03d}"
         profiles = [freeze_profile(normalized[hid], rid, base_seed,
@@ -315,6 +318,34 @@ def prepare(*, data_root, output_dir, repo_root, count=20, households=None,
                     equipment_profile=equipment_profile,
                     equipment_scenario=spec.equipment_scenario or "observed",
                     horizon_s=horizon_s, evaluation_start=evaluation_start)
+                if ventilation_scenario is not None:
+                    if not ventilation_binding:
+                        source_path = cfg["closed_loop"]["source"]["path"]
+                        vp = vent.freeze_profile(
+                            ventilation_scenario, cfg, schedule_profile, sp_sha,
+                            path_hashes[source_path])
+                        vp["winter_comfort_category_by_household"] = {
+                            hid: inputs.raw[hid].profile.comfort_winter for hid in ids
+                        }
+                        vp["winter_comfort_source"] = dict(
+                            source_field="comfort_winter",
+                            raw_survey_sha256=path_hashes[str(
+                                data_root / "raw/households/data_survey_for_llm.csv")],
+                            crosswalk_sha256=path_hashes[str(
+                                data_root / "derived/entity_crosswalk.csv")],
+                            overall_field=None,
+                        )
+                        vp_path = output_dir / vent.PROFILE_NAME
+                        save_json(vp_path, vp)
+                        vp_sha = sha256(vp_path)
+                        path_hashes[str(vp_path)] = vp_sha
+                        ventilation_binding = dict(
+                            ventilation_scenario=vp["ventilation_scenario"],
+                            ventilation_profile=str(vp_path),
+                            ventilation_profile_sha256=vp_sha)
+                    ventilation = vent.runtime_wiring(vp)
+                    if ventilation is not None:
+                        cfg["closed_loop"]["extra_ventilation"] = ventilation
                 dr = copy.deepcopy(cfg)
                 dr["closed_loop"]["dr_events"] = copy.deepcopy(schedule_events)
                 # Bind every config to the frozen schedule so a later
@@ -342,7 +373,10 @@ def prepare(*, data_root, output_dir, repo_root, count=20, households=None,
                         schedule_profile_sha256=sp_sha,
                         schedule_profile=str(sp_path),
                         warmup_decision_check_s=(
-                            warmup_decision_check_s or decision_check_s))
+                            warmup_decision_check_s or decision_check_s),
+                        **ventilation_binding)
+                if ventilation_binding:
+                    vent.verify_task(task, {"no_dr": cfg, "with_dr": dr}, schedule_profile)
                 for arm, config in (("no_dr", cfg), ("with_dr", dr)):
                     path = config_dir / f"{task_id}-{arm}.yaml"
                     path.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
@@ -394,6 +428,7 @@ def prepare(*, data_root, output_dir, repo_root, count=20, households=None,
                   seed_semantics="entity/replicate/category frozen once; event/hazard separate streams; common warmup checkpoint per pair",
                   retention="all-step compact series and metrics; complete raw trace only when retain_full; failures retained",
                   assumptions=dict(preference=preference.__dict__, initial_offset_K=initial_offset))
+    matrix.update(ventilation_binding)
     if rejected:
         matrix["thermal_rejected_ids"] = dict(sorted(rejected.items()))
     if building_assignments is not None:
@@ -459,6 +494,8 @@ def main(argv=None):
                    help="daily_peak recipe: consecutive event days (default 7)")
     p.add_argument("--post-event-observation-h", type=int, default=None,
                    help="daily_peak recipe: observation tail after last event (default 72)")
+    p.add_argument("--ventilation-scenario", choices=tuple(vent.VENTILATION_ACH),
+                   help="freeze occupied-evening ventilation from the authoritative replay")
     p.add_argument("--evaluation-start", default="2025-01-15T00:00:00+01:00",
                    help="local-midnight ISO datetime with offset")
     args = p.parse_args(argv)
