@@ -795,7 +795,9 @@ def run_pair(task, *, base_dir=None):
             metrics[arm] = extract_run(arm_dir, cfg["scenario"], task["windows"],
                                        initial_checkpoint=checkpoint,
                                        equipment_availability=eq_avail)
-            result["raw_trace_bytes"] += retain_trace(arm_dir, full=task.get("retain_full", False))
+            # The DR ledger still needs the raw observation channel.
+            if arm == "no_dr":
+                result["raw_trace_bytes"] += retain_trace(arm_dir, full=task.get("retain_full", False))
             result[f"{arm}_steps"] = status["steps"]
         identity = {k: task.get(k) for k in
                     ("thermal_recipe", "thermal_realization_id",
@@ -883,6 +885,7 @@ def run_pair(task, *, base_dir=None):
                                           + list(nullable_keys),
                                           status="closed")
         save_json(root / "event_ledger.json", ledger)
+        result["raw_trace_bytes"] += retain_trace(work / "with_dr", full=task.get("retain_full", False))
         result["event_ledger"] = str(root / "event_ledger.json")
         result.update(status="completed", paired_rows=len(pairs),
                       elapsed_wall_s=time.perf_counter()-started,

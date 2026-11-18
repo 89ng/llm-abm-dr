@@ -202,3 +202,32 @@ def test_partial_output_is_preserved_by_prepare_and_rebranch(tmp_path):
         rebranch(tmp_path/"missing-matrix.json",output,300)
     assert evidence.read_text()=='{"original_evidence": true}'
     assert list(output.iterdir())==[evidence]
+
+
+def test_compact_nonfirst_draw_preserves_ledger(tmp_path):
+    full = build_task(tmp_path / "full")
+    compact = build_task(tmp_path / "compact")
+    for task, retain in ((full, True), (compact, False)):
+        task.update(replicate_id="r005", retain_full=retain)
+        for arm in ("no_dr", "with_dr"):
+            path = Path(task[f"{arm}_config"])
+            cfg = yaml.safe_load(path.read_text())
+            cfg["scenario"]["seed_spec"]["replicate_id"] = "r005"
+            path.write_text(yaml.safe_dump(cfg, sort_keys=False))
+            task[f"{arm}_sha256"] = sha256(path)
+        fingerprint(task)
+
+    reference = run_pair(full)
+    result = run_pair(compact)
+    assert reference["status"] == "completed", reference.get("error")
+    assert result["status"] == "completed", result.get("error")
+    ledger = json.loads(Path(result["event_ledger"]).read_text())
+    assert ledger == json.loads(Path(reference["event_ledger"]).read_text())
+    assert ledger["events"][0]["households"][0]["occupied_at_start"] is True
+    assert ledger["full_cycle_check"]["status"] == "closed"
+
+    arm = Path(result["attempt_dir"]) / "with_dr"
+    assert list((arm / "trace").glob("*.jsonl*")) == []
+    retention = json.loads((arm / "trace_retention.json").read_text())
+    assert retention["policy"] == "full_step_metrics_and_compact_series"
+    assert (arm / "timeseries.csv.gz").is_file()
