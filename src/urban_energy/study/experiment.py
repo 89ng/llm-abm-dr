@@ -408,6 +408,11 @@ def _event_ledger(arm_dir, task, configs, checkpoints, profiles,
               "thermal_realization_id": task.get("thermal_realization_id"),
               "schedule_recipe": task.get("schedule_recipe"),
               "events": []}
+    if task.get("ventilation_scenario"):
+        ledger.update(
+            ventilation_scenario_id=task["ventilation_scenario"]["id"],
+            ventilation_profile_sha256=task["ventilation_profile_sha256"],
+        )
     parts = (checkpoints.get("with_dr") or {}).get("dr_sessions", {}).get("parts", {})
     csv_path = Path(arm_dir) / "events.csv"
     if csv_path.exists():
