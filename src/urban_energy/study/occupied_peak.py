@@ -192,7 +192,9 @@ def _paired_metrics(task, windows, unions):
              and result["task_id"] == task["task_id"] and result["shared_state_exact"] is True
              and result["scenario_id"] == task["scenario_id"]
              and result["replicate_id"] == task["replicate_id"]
-             and result["household_ids"] == task["household_ids"],
+             and result["household_ids"] == task["household_ids"]
+             and result["ventilation_scenario"] == task["ventilation_scenario"]
+             and result["ventilation_profile_sha256"] == task["ventilation_profile_sha256"],
              f"{task_dir}: result does not prove a completed matched pair")
     attempt = result["attempt"]
     _require(type(attempt) is int and attempt >= 1, f"{task_dir}: invalid attempt")
@@ -215,8 +217,10 @@ def _paired_metrics(task, windows, unions):
     for (hid, name), row in indexed.items():
         for field in ("task_id", "scenario_id", "mode", "replicate_id",
                       "thermal_realization_id", "schedule_profile_sha256",
-                      "thermal_profile_sha256", "equipment_profile_sha256"):
+                      "thermal_profile_sha256", "equipment_profile_sha256", "ventilation_profile_sha256"):
             _require(row[field] == task[field], f"{task_dir}: paired row differs on {field}")
+        _require(row["ventilation_scenario_id"] == task["ventilation_scenario"]["id"],
+                 f"{task_dir}: paired row ventilation scenario differs from task")
         for prefix in ARMS.values():
             for metric in METRICS:
                 key = f"{prefix}_{metric}"
@@ -243,7 +247,9 @@ def _paired_metrics(task, windows, unions):
 def _ledger(task, schedule):
     task_dir = Path(task["output_dir"])
     ledger = _json(task_dir / "event_ledger.json")
-    _require(ledger["task_id"] == task["task_id"] and ledger["schema"] == "event_ledger_v2",
+    _require(ledger["task_id"] == task["task_id"] and ledger["schema"] == "event_ledger_v2"
+             and ledger["ventilation_scenario_id"] == task["ventilation_scenario"]["id"]
+             and ledger["ventilation_profile_sha256"] == task["ventilation_profile_sha256"],
              f"{task_dir}: event ledger identity mismatch")
     _require(ledger["full_cycle_check"]["status"] == "closed"
              and ledger["full_cycle_check"]["partition"] == schedule["partitions"],
