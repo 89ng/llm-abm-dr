@@ -122,6 +122,13 @@ def main(argv=None):
         selected_ids = [hid for hid in requested_ids if hid not in unresolved_status_by_id]
         if not selected_ids:
             raise ValueError("No requested households have resolved building assignments")
+    building_match = {}
+    if args.corrected_building_match:
+        building_match = dict(
+            building_assignment_schema=assignment_manifest["schema_version"],
+            building_assignment_manifest_sha256=sha256(args.building_assignments / "manifest.json"),
+            requested_ids=list(requested_ids), unresolved_status_by_id=unresolved_status_by_id,
+        )
     cases = {}
     for scenario in VENTILATION_ACH:
         path = prepare(
@@ -145,17 +152,14 @@ def main(argv=None):
                 event_days=schedule["event_days"], post_event_observation_h=schedule["post_event_observation_h"],
             ),
         )
-        _check_baseline(json.loads(path.read_text(encoding="utf-8")), accepted, accepted_dir,
-                        smoke=args.smoke, corrected_building_match=args.corrected_building_match)
+        matrix = json.loads(path.read_text(encoding="utf-8"))
+        _check_baseline(matrix, accepted, accepted_dir, smoke=args.smoke,
+                        corrected_building_match=args.corrected_building_match)
+        if building_match:
+            matrix["building_match_cohort"] = building_match
+            save_json(path, matrix)
         cases[scenario] = dict(matrix=str(path.relative_to(output_dir)), sha256=sha256(path))
         print(path, flush=True)
-    building_match = {}
-    if args.corrected_building_match:
-        building_match = dict(
-            building_assignment_schema=assignment_manifest["schema_version"],
-            building_assignment_manifest_sha256=sha256(args.building_assignments / "manifest.json"),
-            requested_ids=list(requested_ids), unresolved_status_by_id=unresolved_status_by_id,
-        )
     save_json(output_dir / "study_manifest.json", dict(
         accepted_matrix=str(accepted_path), accepted_matrix_sha256=sha256(accepted_path),
         selected_ids=selected_ids, **building_match,
