@@ -563,8 +563,16 @@ def load_verified_bundle(bundle, data_root):
     from .study.normalization import verify_bound_crosswalk
     bundle = Path(bundle)
     manifest = json.loads((bundle / "manifest.json").read_text())
-    schema = manifest.get("schema_version")
-    if schema not in {1, 2} or (schema == 2 and manifest.get("method") != "same_postcode_age_type_distance"):
+    schema = manifest.get("schema_version", 1)
+    postcode_method = "same_postcode_age_type_distance"
+    postcode_manifest_fields = {
+        "source_coverage", "match_age_grade_counts", "match_type_grade_counts",
+        "distance_origin_counts", "comparison_csv_sha256",
+    }
+    if (type(schema) is not int or schema not in {1, 2}
+            or (schema == 2 and manifest.get("method") != postcode_method)
+            or (schema == 1 and (manifest.get("method") == postcode_method
+                                 or postcode_manifest_fields.intersection(manifest)))):
         raise ValueError("Unsupported building assignment schema or method")
     crosswalk, verified = verify_bound_crosswalk(data_root)
     if verified != manifest.get("crosswalk_verification"):
@@ -578,6 +586,14 @@ def load_verified_bundle(bundle, data_root):
         raise ValueError("Building assignment household source mismatch")
     rows, derived_fields = read_csv(derived_path)
     records = json.loads(assignments_path.read_text())
+    postcode_record_fields = {
+        "survey_postal_code", "same_postal_source_candidate_count",
+        "same_postal_thermal_candidate_count", "eligible_candidate_count",
+        "match_grade", "distance_origin", "selection_distance_m",
+    }
+    if schema == 1 and any(record.get("selection_branch") == postcode_method
+                           or postcode_record_fields.intersection(record) for record in records):
+        raise ValueError("Same-postcode assignment records require schema 2")
     if fields != derived_fields or len(original) != len(rows) or len(records) != len(rows):
         raise ValueError("Building assignment schema/cardinality mismatch")
     unresolved = set()

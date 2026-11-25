@@ -135,6 +135,20 @@ class BuildingAssignmentTests(unittest.TestCase):
             consumed, unresolved, _ = load_verified_bundle(p / "first", p)
             self.assertEqual(unresolved, {"1"})
             self.assertEqual(consumed["0"]["qb_egid"], "good")
+            manifest_path = p / "first/manifest.json"
+            original_manifest = manifest_path.read_bytes()
+            changed_manifest = json.loads(original_manifest)
+            changed_manifest.pop("schema_version")
+            manifest_path.write_text(json.dumps(changed_manifest))
+            with self.assertRaisesRegex(ValueError, "Unsupported building assignment schema"):
+                load_verified_bundle(p / "first", p)
+            for key in ("method", "source_coverage", "match_age_grade_counts", "match_type_grade_counts",
+                        "distance_origin_counts", "comparison_csv_sha256"):
+                changed_manifest.pop(key)
+            manifest_path.write_text(json.dumps(changed_manifest))
+            with self.assertRaisesRegex(ValueError, "require schema 2"):
+                load_verified_bundle(p / "first", p)
+            manifest_path.write_bytes(original_manifest)
             args.output = p / "first"
             args.diagnostics_output = p / "diagnostics"
             run(args)
