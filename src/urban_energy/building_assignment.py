@@ -245,7 +245,12 @@ def run(args):
     from shapely.strtree import STRtree
     csv.field_size_limit(sys.maxsize)
     output = Path(args.output)
-    if output.exists():
+    diagnostics_output = getattr(args, "diagnostics_output", None)
+    if diagnostics_output is not None:
+        diagnostics_output = Path(diagnostics_output)
+        if diagnostics_output.exists() or not (output / "manifest.json").is_file():
+            raise ValueError("Diagnostics require an existing bundle and a fresh output directory")
+    elif output.exists():
         raise ValueError("Output already exists; choose a fresh directory")
     households, fields = read_csv(args.households)
     agents = json.loads(Path(args.agents).read_text())
@@ -322,7 +327,7 @@ def run(args):
             source_exclusions["conflicting_canonical_building_metadata"] += len(pool) - len(unique)
             pools[code] = unique
     score = legacy_scorer(args.legacy_matcher)
-    records, derived, comparisons = [], [], []
+    records, derived, comparisons, diagnostics = [], [], [], []
     for h, a in zip(households, agents):
         clicked = a.get("assigned_method") == "clicked"
         clicked_lonlat = coordinates(a.get("assigned_location") or {}, "lon", "lat") if clicked else None
@@ -358,6 +363,7 @@ def run(args):
         area = number(h["floor_area_m2"])
         chosen, grade, selected_distance, best_rank = None, None, None, None
         eligible_count = 0
+        nearest_key, nearest_grade = None, None
         # Many candidates share identical component profiles. Reuse each
         # compatibility calculation for identical profiles in this household.
         rank_cache = {}
@@ -371,6 +377,10 @@ def run(args):
                     rank_cache[profile] = survey_compatibility(h, components)
                 compatibility, evidence = rank_cache[profile]
                 separation = distance(location)
+                if diagnostics_output is not None and separation is not None:
+                    key = separation, building["egid"]
+                    if nearest_key is None or key < nearest_key:
+                        nearest_key, nearest_grade = key, evidence
                 rank = (*compatibility, separation if separation is not None else 0, building["egid"])
                 if best_rank is None or rank < best_rank:
                     chosen, grade, selected_distance, best_rank = building, evidence, separation, rank
@@ -426,6 +436,23 @@ def run(args):
         }
         records.append(record)
         derived.append(row)
+        if diagnostics_output is not None:
+            click_inside = (polygon.covers(Point(*clicked_lonlat))
+                            if polygon is not None and clicked_lonlat is not None else None)
+            diagnostics.append({
+                "household_id": h["household_id"], "survey_postal_code": code, "status": status,
+                "distance_origin": distance_origin, "clicked_anchor_inside_survey_postal": click_inside,
+                "eligible_candidate_count": eligible_count,
+                "selected_egid": record["selected_egid"], "selected_age_grade": grade["age"] if grade else None,
+                "selected_type_grade": grade["type"] if grade else None,
+                "selection_distance_m": selected_distance,
+                "nearest_eligible_egid": nearest_key[1] if nearest_key else None,
+                "nearest_eligible_distance_m": nearest_key[0] if nearest_key else None,
+                "nearest_eligible_age_grade": nearest_grade["age"] if nearest_grade else None,
+                "nearest_eligible_type_grade": nearest_grade["type"] if nearest_grade else None,
+                "additional_distance_for_compatibility_m": (selected_distance - nearest_key[0]
+                                                            if nearest_key else None),
+            })
         area = number(h["floor_area_m2"])
         era = number(h.get("qb_area_era_m2"))
         power = number(h.get("qb_power_heating_signature_kW"))
@@ -444,6 +471,9 @@ def run(args):
             "selected_heat_loss_W_K": record["thermal"].get("heat_loss_W_K"),
         })
     assert all(all(h[k] == d[k] for k in fields if not k.startswith("qb_")) for h, d in zip(households, derived))
+    if diagnostics_output is not None:
+        write_postcode_diagnostics(args, output, diagnostics_output, records, diagnostics)
+        return
     output.mkdir(parents=True)
     csv_path = output / "households_with_reassigned_qbuildings.csv"
     with csv_path.open("w", newline="", encoding="utf-8") as f:
@@ -485,10 +515,42 @@ def run(args):
     print(json.dumps({k: summary[k] for k in ("households", "status_counts", "changed_egid_count")}, indent=2))
 
 
+def write_postcode_diagnostics(args, bundle, output, records, diagnostics):
+    """Bind the sidecar to the exact existing assignments and source inputs."""
+    _, _, manifest = load_verified_bundle(bundle, args.data_root)
+    if manifest.get("schema_version") != 2:
+        raise ValueError("Diagnostics require a same-postcode assignment bundle")
+    recomputed = (json.dumps(records, indent=2) + "\n").encode()
+    if hashlib.sha256(recomputed).hexdigest() != manifest["assignments_sha256"]:
+        raise ValueError("Recomputed assignments differ from the existing bundle")
+    for name, source in manifest["sources"].items():
+        if digest(getattr(args, name)) != source["sha256"]:
+            raise ValueError(f"Diagnostics input differs from assignment source: {name}")
+    output.mkdir(parents=True)
+    csv_path = output / "distance_diagnostics.csv"
+    with csv_path.open("w", newline="", encoding="utf-8") as file:
+        writer = csv.DictWriter(file, diagnostics[0].keys())
+        writer.writeheader()
+        writer.writerows(diagnostics)
+    metadata = {
+        "households": len(diagnostics),
+        "assignments_sha256": manifest["assignments_sha256"],
+        "assignment_manifest_sha256": digest(bundle / "manifest.json"),
+        "distance_diagnostics_sha256": digest(csv_path),
+        "matcher_implementation_sha256": digest(__file__),
+        "clicked_anchor_inside_survey_postal": "True or False for observed clicks when postcode geometry exists. Blank for postcode-only records or unavailable evidence.",
+        "nearest_eligible_distance_m": "Distance from the same reference used to choose the proxy, to the nearest physically and GEAK eligible point in the survey postcode before age or type ranking.",
+        "additional_distance_for_compatibility_m": "Selected distance minus nearest eligible distance. An outside-postcode click can already be far from the nearest eligible postcode building.",
+    }
+    (output / "manifest.json").write_text(json.dumps(metadata, indent=2) + "\n")
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     for field in ("data-root", "households", "agents", "qbuildings", "postal", "legacy-matcher", "output"):
         p.add_argument("--" + field, required=True)
+    p.add_argument("--diagnostics-output",
+                   help="Write separate distance diagnostics for an existing --output bundle")
     run(p.parse_args())
 
 

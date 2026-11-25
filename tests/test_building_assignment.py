@@ -135,6 +135,16 @@ class BuildingAssignmentTests(unittest.TestCase):
             consumed, unresolved, _ = load_verified_bundle(p / "first", p)
             self.assertEqual(unresolved, {"1"})
             self.assertEqual(consumed["0"]["qb_egid"], "good")
+            args.output = p / "first"
+            args.diagnostics_output = p / "diagnostics"
+            run(args)
+            del args.diagnostics_output
+            with (p / "diagnostics/distance_diagnostics.csv").open() as f:
+                diagnostic = next(csv.DictReader(f))
+            self.assertEqual(diagnostic["clicked_anchor_inside_survey_postal"], "")
+            self.assertEqual(diagnostic["nearest_eligible_egid"], "good")
+            self.assertEqual(diagnostic["nearest_eligible_distance_m"], "0.0")
+            self.assertEqual(diagnostic["additional_distance_for_compatibility_m"], "0.0")
             # A clicked anchor does not authorize an out-of-postcode proxy.
             old_agents, old_postal = agents.read_text(), postal.read_text()
             clicked_agents = json.loads(old_agents)
