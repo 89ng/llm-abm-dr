@@ -17,6 +17,8 @@ import sys
 from types import SimpleNamespace
 from collections import Counter
 
+from .study.thermal_recipes import building_components, canonical_building_id, components_signature
+
 
 def digest(path):
     h = hashlib.sha256()
@@ -156,16 +158,92 @@ def select_replacement(household, candidates, score, used, *, clicked_anchor=Non
     return min(eligible, key=lambda b: (-score(household, b) + 0.35 * used[b["egid"]], b["egid"])) if eligible else None
 
 
+def proxy_components(building):
+    return building_components(
+        {"selected_id_class": building.get("id_class"),
+         "selected_use_ratio": building.get("ratio")},
+        {"qb_period": building.get("period")},
+    )
+
+
+SURVEY_AGE_RANGES = {
+    "Pre-1980": (0, 1979), "1980–2000": (1980, 2000),
+    "2001–2010": (2001, 2010), "After 2010": (2011, 9999),
+}
+SURVEY_TYPES = {"Apartment": "I", "Detached house": "II"}
+DISTANCE_ORIGINS = {"original_clicked_anchor", "previous_proxy_continuity", "unavailable"}
+
+
+def period_range(token):
+    if token.startswith("<"):
+        return 0, int(token[1:]) - 1
+    if token.startswith(">"):
+        return int(token[1:]) + 1, 9999
+    start, end = token.split("-")
+    return int(start), int(end)
+
+
+def compatibility_rank(survey_age, survey_type, components):
+    """Rank evidence from all components that can be drawn by GEAK."""
+    positive = [c for c in components if c["ratio"] > 0]
+    age_grade, age_strength, overlap, gap = "survey_age_unknown", 0, None, None
+    if survey_age is not None:
+        lo, hi = survey_age
+        periods = [(*period_range(c["period_raw"]), c["ratio"]) for c in positive]
+        overlaps = [max(0, min(hi, end) - max(lo, start) + 1) for start, end, _ in periods]
+        overlap = math.fsum(
+            share * years / (end - start + 1)
+            for (start, end, share), years in zip(periods, overlaps))
+        gap = math.fsum(
+            share * max(0, lo - end, start - hi) for start, end, share in periods)
+        if all(lo <= start <= end <= hi for start, end, _ in periods):
+            age_grade = "contained"
+        elif any(overlaps):
+            age_grade, age_strength = "partial_overlap", -overlap
+        else:
+            age_grade, age_strength = "disjoint", gap
+    use_share = None
+    type_grade = "survey_type_unmapped"
+    if survey_type is not None:
+        matches = [c["use_class"] == survey_type for c in positive]
+        use_share = math.fsum(c["ratio"] for c, matches_type in zip(positive, matches) if matches_type)
+        type_grade = "all" if all(matches) else "mixed" if any(matches) else "none"
+    age_order = {"survey_age_unknown": 0, "contained": 0, "partial_overlap": 1, "disjoint": 2}
+    type_order = {"survey_type_unmapped": 0, "all": 0, "mixed": 1, "none": 2}
+    rank = age_order[age_grade], round(age_strength, 12), type_order[type_grade], -round(use_share or 0, 12)
+    evidence = {
+        "age": age_grade, "type": type_grade, "survey_age_range": survey_age,
+        "survey_target_use_class": survey_type,
+        "proxy_component_share_matching_type": use_share,
+        "component_weighted_overlap_fraction": overlap,
+        "component_weighted_age_gap_years": gap,
+    }
+    return rank, evidence
+
+
+def survey_compatibility(household, components):
+    age = SURVEY_AGE_RANGES.get(household.get("building_age_band", "").strip())
+    use = SURVEY_TYPES.get(household.get("house_type", "").strip())
+    return compatibility_rank(age, use, components)
+
+
+def coordinates(row, x="x", y="y"):
+    first, second = number(row.get(x)), number(row.get(y))
+    return None if first is None or second is None else (first, second)
+
+
+def postal_code(value):
+    return str(value).strip().removesuffix(".0").zfill(4)
+
+
 def run(args):
     # Optional geospatial dependencies are restricted to this offline command.
     from pyproj import Transformer
     import pyproj
     import shapely
     from shapely.geometry import shape, Point
+    from shapely.strtree import STRtree
     csv.field_size_limit(sys.maxsize)
-    max_clicked_distance_m = getattr(args, "max_clicked_distance_m", 1500)
-    if number(max_clicked_distance_m) is None or max_clicked_distance_m <= 0:
-        raise ValueError("max clicked distance must be finite and positive")
     output = Path(args.output)
     if output.exists():
         raise ValueError("Output already exists; choose a fresh directory")
@@ -193,92 +271,159 @@ def run(args):
         if str(a.get("id")) != bound.get("persona_id") or str(a.get("qbuilding", {}).get("egid")) != bound.get("building_id") or h["qb_egid"] != bound.get("building_id"):
             raise ValueError("Frozen row-order entity crosswalk does not match source")
     features = json.loads(Path(args.postal).read_text())["features"]
-    wanted = {str(h["postal_code"]).replace(".0", "").zfill(4) for h in households}
+    wanted = {postal_code(h["postal_code"]) for h in households}
     postal = {}
-    for f in features:
-        key = str(f.get("id", "")).zfill(4)
+    for feature in features:
+        key = postal_code(feature.get("id", ""))
         if key in wanted:
-            geom = shape(f["geometry"])
+            geom = shape(feature["geometry"])
             postal[key] = postal[key].union(geom) if key in postal else geom
     transform = Transformer.from_crs(2056, 4326, always_xy=True)
     to_lv95 = Transformer.from_crs(4326, 2056, always_xy=True)
-    pools = {p: [] for p in postal}
-    global_candidates = []
-    # Build same-postal pools from exactly the same source points as legacy code.
-    for b in buildings.values():
-        if eligibility(b, 1):
+    postal_keys = list(postal)
+    polygons = [postal[key] for key in postal_keys]
+    tree = STRtree(polygons)
+    pools = {key: [] for key in postal_keys}
+    source_counts = Counter()
+    missing_coordinates = 0
+    source_exclusions = Counter()
+    canonical_profiles, conflicting_buildings = {}, set()
+    for building in buildings.values():
+        location = coordinates(building)
+        if location is None:
+            missing_coordinates += 1
             continue
-        x, y = number(b.get("x")), number(b.get("y"))
-        if x is None or y is None:
+        point = Point(*transform.transform(*location))
+        codes = [
+            postal_keys[i] for i in tree.query(point, predicate="covered_by")
+        ]
+        source_counts.update(codes)
+        if not codes:
             continue
-        global_candidates.append(b)
-        point = Point(*transform.transform(x, y))
-        for pc, poly in postal.items():
-            if poly.contains(point):
-                pools[pc].append(b)
+        issues = eligibility(building, 1e-300)
+        if issues:
+            source_exclusions.update(issues)
+            continue
+        try:
+            components = proxy_components(building)
+        except ValueError:
+            source_exclusions["invalid_geak_component_metadata"] += 1
+            continue
+        canonical = canonical_building_id(building["egid"])
+        signature = components_signature(components)
+        if canonical_profiles.setdefault(canonical, signature) != signature:
+            conflicting_buildings.add(canonical)
+        for code in codes:
+            pools[code].append((building, location, components))
+    if conflicting_buildings:
+        for code, pool in pools.items():
+            unique = [candidate for candidate in pool
+                      if canonical_building_id(candidate[0]["egid"]) not in conflicting_buildings]
+            source_exclusions["conflicting_canonical_building_metadata"] += len(pool) - len(unique)
+            pools[code] = unique
     score = legacy_scorer(args.legacy_matcher)
-    used = Counter(h["qb_egid"] for h in households if h["qb_egid"] in buildings and not eligibility(buildings[h["qb_egid"]], h["floor_area_m2"]))
     records, derived, comparisons = [], [], []
     for h, a in zip(households, agents):
-        anchor = a.get("assigned_location", {})
-        ax, ay = to_lv95.transform(anchor["lon"], anchor["lat"]) if number(anchor.get("lon")) is not None and number(anchor.get("lat")) is not None else (None, None)
         clicked = a.get("assigned_method") == "clicked"
+        clicked_lonlat = coordinates(a.get("assigned_location") or {}, "lon", "lat") if clicked else None
+        reference = to_lv95.transform(*clicked_lonlat, errcheck=True) if clicked_lonlat else None
         old = buildings.get(h["qb_egid"])
+        old_location = coordinates(old) if old else coordinates(h, "qb_x", "qb_y")
+        if reference is not None:
+            distance_origin = "original_clicked_anchor"
+        elif not clicked and old_location is not None:
+            reference = old_location
+            distance_origin = "previous_proxy_continuity"
+        else:
+            distance_origin = "unavailable"
+
+        def distance(location):
+            if reference is None or location is None:
+                return None
+            return math.dist(reference, location)
+
+        code = postal_code(h["postal_code"])
+        polygon = postal.get(code)
         reasons = eligibility(old, h["floor_area_m2"]) if old else ["source_egid_missing"]
-        chosen, status = old, "retained_compatible_proxy"
-        if reasons:
-            pc = str(h["postal_code"]).replace(".0", "").zfill(4)
-            if clicked and ax is not None:
-                chosen = select_replacement(h, global_candidates, score, used,
-                    clicked_anchor=(ax, ay), max_distance_m=max_clicked_distance_m)
-            elif clicked:
-                chosen = None
-            else:
-                chosen = select_replacement(h, pools.get(pc, []), score, used)
-            if chosen:
-                used[chosen["egid"]] += 1
-                status = "reassigned_clicked_nearest_residential_proxy" if clicked else "reassigned_same_postal_residential_proxy"
-            else:
-                chosen, status = None, "unresolved_no_eligible_proxy"
+        old_inside = polygon.covers(Point(*transform.transform(*old_location))) if polygon is not None and old_location else None
+        if old_inside is not True:
+            reasons.append("original_postcode_membership_unverified_or_outside")
+        if old:
+            try:
+                proxy_components(old)
+            except ValueError:
+                reasons.append("invalid_geak_component_metadata")
+
+        pool = pools.get(code, [])
+        area = number(h["floor_area_m2"])
+        chosen, grade, selected_distance, best_rank = None, None, None, None
+        eligible_count = 0
+        # Many candidates share identical component profiles. Reuse each
+        # compatibility calculation for identical profiles in this household.
+        rank_cache = {}
+        if area is not None and area > 0:
+            for building, location, components in pool:
+                if float(building["area_era_m2"]) < area:
+                    continue
+                eligible_count += 1
+                profile = building["id_class"], building["ratio"], building["period"]
+                if profile not in rank_cache:
+                    rank_cache[profile] = survey_compatibility(h, components)
+                compatibility, evidence = rank_cache[profile]
+                separation = distance(location)
+                rank = (*compatibility, separation if separation is not None else 0, building["egid"])
+                if best_rank is None or rank < best_rank:
+                    chosen, grade, selected_distance, best_rank = building, evidence, separation, rank
+
+        if chosen:
+            retained = chosen["egid"] == h["qb_egid"]
+            status = "retained_compatible_proxy" if retained else "reassigned_same_postal_residential_proxy"
+            reason = "best ranked eligible source point in the survey postcode"
+        elif polygon is None:
+            status, reason = "unresolved_missing_survey_postal_polygon", "survey postcode polygon unavailable"
+        elif area is None or area <= 0:
+            status, reason = "unresolved_invalid_dwelling_area", "survey dwelling area is missing or nonpositive"
+        elif not source_counts[code]:
+            status, reason = "unresolved_no_source_candidates", "no source building points covered by the survey postcode"
+        elif not pool:
+            status, reason = "unresolved_no_eligible_proxy", "no physically and thermally eligible GEAK proxy in survey postcode"
+        else:
+            status, reason = "unresolved_no_eligible_proxy", "no eligible proxy accommodates the dwelling area"
+
         row = dict(h)
-        if chosen is not None and chosen["egid"] != h["qb_egid"]:
+        if chosen:
             for field in fields:
                 if field.startswith("qb_"):
                     row[field] = chosen.get(field[3:], "")
-        # Unresolved rows retain their original data for audit, explicitly barred
-        # from promotion by the manifest; no invented defaults or deleted people.
-        record = {"household_id": h["household_id"], "agent_id": a["id"],
-                  "original_egid": h["qb_egid"], "selected_egid": chosen["egid"] if chosen else None,
-                  "assigned_method_original": a.get("assigned_method"), "status": status,
-                  "original_issues": reasons, "interpretation": "building_proxy_identity_unverified",
-                  "selected_id_class": chosen.get("id_class") if chosen else None,
-                  "selected_use_ratio": chosen.get("ratio") if chosen else None,
-                  "residential_era_share": residential_share(chosen) if chosen else None,
-                  "source_entity_is_aggregate": "/" in chosen["egid"] if chosen else None,
-                  "thermal": thermal_values(chosen, h["floor_area_m2"]) if chosen else {}}
-        def distance(b):
-            if b is None or ax is None or number(b.get("x")) is None or number(b.get("y")) is None:
-                return None
-            return math.hypot(float(b["x"]) - ax, float(b["y"]) - ay)
-        pc_poly = postal.get(str(h["postal_code"]).replace(".0", "").zfill(4))
-        def inside_postal(b):
-            if pc_poly is None or b is None or number(b.get("x")) is None or number(b.get("y")) is None:
-                return None
-            return pc_poly.contains(Point(*transform.transform(float(b["x"]), float(b["y"]))))
-        record.update(anchor_to_original_proxy_m=distance(old), anchor_to_selected_proxy_m=distance(chosen),
-                      selection_branch="clicked_nearest_within_bound" if clicked and reasons else "postal_attribute_score" if reasons else "retain_compatible_original",
-                      selected_anchor_distance_band="<=250m" if distance(chosen) is not None and distance(chosen)<=250 else "250-500m" if distance(chosen) is not None and distance(chosen)<=500 else ">500m" if distance(chosen) is not None else None,
-                      original_proxy_inside_survey_postal=inside_postal(old),
-                      selected_proxy_inside_survey_postal=inside_postal(chosen),
-                      original_to_selected_proxy_m=math.hypot(float(old["x"])-float(chosen["x"]), float(old["y"])-float(chosen["y"])) if old and chosen and all(number(b.get(k)) is not None for b in (old,chosen) for k in ("x","y")) else None,
-                      same_postal_polygon_available=str(h["postal_code"]).replace(".0", "").zfill(4) in postal,
-                      selected_match_score=score(h, chosen) if chosen else None,
-                      selected_heating_source=chosen.get("source_heating") if chosen else None,
-                      selected_heating_system=chosen.get("system_heating") if chosen else None,
-                      selected_heating_labels_aggregate=any("/" in str(chosen.get(k,"")) for k in ("source_heating","system_heating")) if chosen else None,
-                      original_attribute_compatibility=score.compatibility(h, old) if old else None,
-                      selected_attribute_compatibility=score.compatibility(h, chosen) if chosen else None,
-                      selection_reason="retained compatible original proxy" if not reasons else "nearest eligible source point to original clicked anchor within engineering search bound; lexical EGID tie" if chosen and clicked else "highest eligible same-postal legacy score minus reuse penalty" if chosen else "no eligible proxy within branch constraints; original fields retained; exclude from study")
+        old_distance = distance(old_location)
+        record = {
+            "household_id": h["household_id"], "agent_id": a["id"],
+            "original_egid": h["qb_egid"], "selected_egid": chosen["egid"] if chosen else None,
+            "assigned_method_original": a.get("assigned_method"), "status": status,
+            "original_issues": reasons, "interpretation": "building_proxy_identity_unverified",
+            "selected_id_class": chosen.get("id_class") if chosen else None,
+            "selected_use_ratio": chosen.get("ratio") if chosen else None,
+            "residential_era_share": residential_share(chosen) if chosen else None,
+            "source_entity_is_aggregate": "/" in chosen["egid"] if chosen else None,
+            "thermal": thermal_values(chosen, h["floor_area_m2"]) if chosen else {},
+            "survey_postal_code": code, "same_postal_polygon_available": polygon is not None,
+            "original_proxy_inside_survey_postal": old_inside,
+            "selected_proxy_inside_survey_postal": True if chosen else None,
+            "same_postal_source_candidate_count": source_counts[code],
+            "same_postal_thermal_candidate_count": len(pool),
+            "eligible_candidate_count": eligible_count,
+            "match_grade": grade, "selection_branch": "same_postcode_age_type_distance",
+            "selection_reason": reason, "distance_origin": distance_origin,
+            "selection_distance_m": selected_distance,
+            "anchor_to_original_proxy_m": old_distance if clicked else None,
+            "anchor_to_selected_proxy_m": selected_distance if clicked else None,
+            "original_to_selected_proxy_m": math.dist(old_location, coordinates(chosen)) if old_location and chosen else None,
+            "selected_heating_source": chosen.get("source_heating") if chosen else None,
+            "selected_heating_system": chosen.get("system_heating") if chosen else None,
+            "selected_heating_labels_aggregate": any("/" in str(chosen.get(k, "")) for k in ("source_heating", "system_heating")) if chosen else None,
+            "original_attribute_compatibility": score.compatibility(h, old) if old else None,
+            "selected_attribute_compatibility": score.compatibility(h, chosen) if chosen else None,
+        }
         records.append(record)
         derived.append(row)
         area = number(h["floor_area_m2"])
@@ -306,7 +451,7 @@ def run(args):
     (output / "assignments.json").write_text(json.dumps(records, indent=2) + "\n")
     with (output / "comparison_all_households.csv").open("w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, comparisons[0].keys()); w.writeheader(); w.writerows(comparisons)
-    summary = {"schema_version": 1, "households": len(households),
+    summary = {"schema_version": 2, "households": len(households),
                "status_counts": dict(Counter(r["status"] for r in records)),
                "changed_egid_count": sum(r["selected_egid"] is not None and r["original_egid"] != r["selected_egid"] for r in records),
                "nonbuilding_fields_identical": True,
@@ -314,10 +459,28 @@ def run(args):
                "derived_csv_sha256": digest(csv_path),
                "assignments_sha256": digest(output / "assignments.json"),
                "crosswalk_verification": crosswalk_report,
-               "max_clicked_distance_m": max_clicked_distance_m,
+               "method": "same_postcode_age_type_distance",
+               "source_coverage": {
+                   "building_rows": source_count, "rows_missing_coordinates": missing_coordinates,
+                   "survey_postcodes": len(wanted), "postcodes_with_geometry": len(postal),
+                   "postcodes_with_source_points": len(source_counts.keys() & postal.keys()),
+                   "missing_postcode_geometries": sorted(wanted - postal.keys()),
+                   "per_postcode_source_counts": {k: source_counts[k] for k in sorted(postal)},
+                   "in_postcode_source_exclusion_reasons": dict(source_exclusions),
+               },
+               "match_age_grade_counts": dict(Counter(r["match_grade"]["age"] for r in records if r["match_grade"])),
+               "match_type_grade_counts": dict(Counter(r["match_grade"]["type"] for r in records if r["match_grade"])),
+               "distance_origin_counts": dict(Counter(r["distance_origin"] for r in records)),
+               "comparison_csv_sha256": digest(output / "comparison_all_households.csv"),
                "matcher_implementation": {"path": __file__, "sha256": digest(__file__)},
                "runtime": {"python": sys.version, "pyproj": pyproj.__version__, "shapely": shapely.__version__},
-               "rules": "pure residential I/II ERA share=1; positive finite C/H/signature; dwelling<=ERA; retain eligible proxies; clicked repairs nearest eligible source point to unchanged assigned anchor within explicit engineering search bound, independent of postal polygon; unlocated repairs in same postal polygon; legacy score with apartment area/rooms equality bonuses removed, >YYYY age fixed, aggregate periods receive no age bonus; aggregate fuel/system canonicalization retains legacy priority and is explicitly flagged; deterministic full-pool score minus 0.35 reuse for postal branch, lexical EGID tie; unresolved retained and flagged; design signature allocation area/ERA"}
+               "rules": {
+                   "coverage": "All available source points covered by the survey postcode geometry, including polygon boundaries. No out-of-postcode fallback.",
+                   "eligibility": "Pure residential I/II, positive finite thermal quantities, dwelling area at most building ERA, and valid GEAK component alignment, ratios and periods.",
+                   "rank": "Fully contained age first. Partial age uses ERA-weighted share of each component period overlapping the survey band. Disjoint age uses ERA-weighted year gap. Then matching residential class share, distance, and lexical EGID. Only positive-share components contribute. Unknown survey attributes are neutral. No reuse penalty or automatic retention.",
+                   "distance": "LV95 distance from original clicked anchor when available, or distance from previous building proxy for postcode-only continuity. For missing references, use EGID after compatibility.",
+                   "thermal": "Design signature power allocated by dwelling/ERA. Compatibility diagnostics for fuel and heating system do not affect selection.",
+               }}
     (output / "manifest.json").write_text(json.dumps(summary, indent=2) + "\n")
     print(json.dumps({k: summary[k] for k in ("households", "status_counts", "changed_egid_count")}, indent=2))
 
@@ -326,8 +489,6 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     for field in ("data-root", "households", "agents", "qbuildings", "postal", "legacy-matcher", "output"):
         p.add_argument("--" + field, required=True)
-    p.add_argument("--max-clicked-distance-m", type=float, default=1500,
-                   help="Engineering search bound from unchanged observed anchor; not verified address accuracy")
     run(p.parse_args())
 
 
@@ -340,7 +501,10 @@ def load_verified_bundle(bundle, data_root):
     from .study.normalization import verify_bound_crosswalk
     bundle = Path(bundle)
     manifest = json.loads((bundle / "manifest.json").read_text())
-    _, verified = verify_bound_crosswalk(data_root)
+    schema = manifest.get("schema_version")
+    if schema not in {1, 2} or (schema == 2 and manifest.get("method") != "same_postcode_age_type_distance"):
+        raise ValueError("Unsupported building assignment schema or method")
+    crosswalk, verified = verify_bound_crosswalk(data_root)
     if verified != manifest.get("crosswalk_verification"):
         raise ValueError("Building assignments are bound to another verified crosswalk")
     original, fields = read_csv(Path(data_root) / "raw/households/hvac_flexibility_household_dataset_with_qbuilding_attributes.csv")
@@ -355,11 +519,15 @@ def load_verified_bundle(bundle, data_root):
     if fields != derived_fields or len(original) != len(rows) or len(records) != len(rows):
         raise ValueError("Building assignment schema/cardinality mismatch")
     unresolved = set()
+    canonical_profiles = {}
+    identities = {row["household_id"]: row for row in crosswalk}
     for old, new, record in zip(original, rows, records):
         if any(old[k] != new[k] for k in fields if not k.startswith("qb_")):
             raise ValueError("Building assignment modified nonbuilding household fields")
         if record["household_id"] != old["household_id"] or record["original_egid"] != old["qb_egid"]:
             raise ValueError("Building assignment identity mismatch")
+        if schema == 2 and str(record.get("agent_id")) != identities[old["household_id"]]["persona_id"]:
+            raise ValueError("Building assignment persona identity mismatch")
         if record["selected_egid"] is None:
             if not record["status"].startswith("unresolved_") or old != new:
                 raise ValueError("Invalid unresolved assignment")
@@ -369,6 +537,52 @@ def load_verified_bundle(bundle, data_root):
             source.update(id_class=record["selected_id_class"], ratio=record["selected_use_ratio"])
             if record["selected_egid"] != new["qb_egid"] or eligibility(source, new["floor_area_m2"]):
                 raise ValueError("Selected assignment fails thermal/use/area eligibility")
+        if schema == 2:
+            selected = record["selected_egid"] is not None
+            code = postal_code(old["postal_code"])
+            counts = [record[key] for key in ("eligible_candidate_count",
+                      "same_postal_thermal_candidate_count", "same_postal_source_candidate_count")]
+            if (record.get("survey_postal_code") != code
+                    or record.get("selection_branch") != manifest["method"]
+                    or any(type(value) is not int or value < 0 for value in counts)
+                    or counts != sorted(counts) or selected != bool(counts[0])):
+                raise ValueError("Invalid postcode candidate evidence")
+            origin, separation = record["distance_origin"], record["selection_distance_m"]
+            clicked = record["assigned_method_original"] == "clicked"
+            if (origin not in DISTANCE_ORIGINS
+                    or (clicked and origin == "previous_proxy_continuity")
+                    or (not clicked and (origin == "original_clicked_anchor"
+                          or record["anchor_to_original_proxy_m"] is not None
+                          or record["anchor_to_selected_proxy_m"] is not None))
+                    or (origin == "original_clicked_anchor"
+                        and record["anchor_to_selected_proxy_m"] != separation)
+                    or (selected and origin != "unavailable"
+                        and (number(separation) is None or separation < 0))
+                    or ((origin == "unavailable" or not selected) and separation is not None)):
+                raise ValueError("Invalid postcode distance provenance")
+            if selected:
+                components = proxy_components(source)
+                _, grade = survey_compatibility(old, components)
+                if grade["survey_age_range"] is not None:
+                    grade["survey_age_range"] = list(grade["survey_age_range"])
+                expected_status = ("retained_compatible_proxy" if record["selected_egid"] == old["qb_egid"]
+                                   else "reassigned_same_postal_residential_proxy")
+                if (record["same_postal_polygon_available"] is not True
+                        or record["selected_proxy_inside_survey_postal"] is not True
+                        or coordinates(source) is None or record["status"] != expected_status
+                        or record["match_grade"] != grade
+                        or record["thermal"] != thermal_values(source, new["floor_area_m2"])):
+                    raise ValueError("Selected assignment fails postcode, compatibility or thermal semantics")
+                canonical = canonical_building_id(record["selected_egid"])
+                signature = components_signature(components)
+                if canonical_profiles.setdefault(canonical, signature) != signature:
+                    raise ValueError("Inconsistent GEAK metadata for selected canonical building")
+            elif (record["match_grade"] is not None or record["thermal"]
+                  or record["selected_proxy_inside_survey_postal"] is not None):
+                raise ValueError("Unresolved assignment has selected proxy evidence")
+    if schema == 2 and (manifest.get("households") != len(rows)
+            or manifest.get("status_counts") != dict(Counter(r["status"] for r in records))):
+        raise ValueError("Building assignment counts differ from manifest")
     return {r["household_id"]: r for r in rows}, unresolved, manifest
 
 

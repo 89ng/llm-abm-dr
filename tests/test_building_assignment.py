@@ -8,14 +8,14 @@ from argparse import Namespace
 from unittest.mock import patch
 from collections import Counter
 from pathlib import Path
-from urban_energy.building_assignment import eligibility, residential_share, thermal_values, digest, legacy_scorer, run, load_verified_bundle, select_replacement
+from urban_energy.building_assignment import eligibility, residential_share, thermal_values, digest, legacy_scorer, run, load_verified_bundle, select_replacement, proxy_components, survey_compatibility
 
 
 def building(**updates):
     row = dict(id_class="I/II", ratio="0.7/0.3", area_era_m2="1000",
                thermal_specific_capacity_Wh_m2_K="100",
                thermal_transmittance_signature_kW_m2_K="0.002",
-               power_heating_signature_kW="50")
+               power_heating_signature_kW="50", period="1981-1990")
     return row | updates
 
 
@@ -69,6 +69,32 @@ class BuildingAssignmentTests(unittest.TestCase):
         self.assertGreater(score(recent, building(period=">2010")), score(recent, building(period="1981-1990")))
         self.assertEqual(score(recent, building(period="1981-1990/>2010")), score(recent, building()))
 
+    def test_age_and_type_tiers_use_every_positive_component(self):
+        household = dict(house_type="Apartment", building_age_band="1980–2000")
+        exact = building(id_class="I", ratio="1", period="1991-2000")
+        mixed_use = building(period="1991-2000")
+        barely_overlapping = building(id_class="I", ratio="1", period="1971-1980")
+        mostly_overlapping = building(id_class="I/I", ratio="0.8/0.2", period="1981-1990/1971-1980")
+        disjoint = building(id_class="I", ratio="1", period="2001-2005")
+
+        def evaluate(candidate):
+            return survey_compatibility(household, proxy_components(candidate))
+
+        ranks = [evaluate(candidate)[0] for candidate in
+                 (exact, mixed_use, mostly_overlapping, barely_overlapping, disjoint)]
+        self.assertEqual(ranks, sorted(set(ranks)))
+        self.assertEqual(evaluate(mixed_use)[1]["type"], "mixed")
+        self.assertEqual(evaluate(mostly_overlapping)[1]["age"], "partial_overlap")
+        zero_nonmatching = building(ratio="1/0", period="1991-2000/2001-2005")
+        self.assertEqual(evaluate(zero_nonmatching), evaluate(exact))
+        with self.assertRaisesRegex(ValueError, "ambiguous construction periods"):
+            proxy_components(building(id_class="I", ratio="1", period="1981-1990/2001-2005"))
+        with self.assertRaisesRegex(ValueError, "unmapped construction period"):
+            proxy_components(building(period="1900-2000"))
+        _, unknown = survey_compatibility({"house_type": "Terraced house"}, proxy_components(exact))
+        self.assertEqual(unknown["type"], "survey_type_unmapped")
+        self.assertEqual(unknown["age"], "survey_age_unknown")
+
     @patch("urban_energy.study.normalization.verify_bound_crosswalk")
     def test_offline_determinism_preservation_and_identity_rejection(self, bound):
         with tempfile.TemporaryDirectory() as d:
@@ -79,16 +105,25 @@ class BuildingAssignmentTests(unittest.TestCase):
                     w = csv.DictWriter(f, rows[0].keys()); w.writeheader(); w.writerows(rows)
                 return path
             households = write_csv("households.csv", [
-                dict(household_id="0", postal_code="1000", floor_area_m2="100", house_type="Apartment", qb_egid="bad", qb_class="Education", activity_anchor="unchanged0", **{"qb_" + k: v for k, v in building().items()}),
-                dict(household_id="1", postal_code="1000", floor_area_m2="", house_type="Apartment", qb_egid="bad", qb_class="Education", activity_anchor="unchanged1", **{"qb_" + k: v for k, v in building().items()})])
+                dict(household_id="0", postal_code="1000", floor_area_m2="100", house_type="Apartment", qb_egid="bad", qb_class="Education", qb_x="2530000", qb_y="1150000", activity_anchor="unchanged0", **{"qb_" + k: v for k, v in building().items()}),
+                dict(household_id="1", postal_code="1000", floor_area_m2="", house_type="Apartment", qb_egid="bad", qb_class="Education", qb_x="2530000", qb_y="1150000", activity_anchor="unchanged1", **{"qb_" + k: v for k, v in building().items()})])
             bound.return_value = ([dict(household_id="0", persona_id="42", building_id="bad"), dict(household_id="1", persona_id="50", building_id="bad")], {"source_hashes": {"qb": digest(households)}})
             qbuildings = write_csv("qb.csv", [
                 building(egid="bad", id_class="IV", ratio="1", x="2530000", y="1150000", **{"class": "Education"}),
-                building(egid="good", x="2530000", y="1150000", **{"class": "Residential"})])
+                building(egid="good", x="2530000", y="1150000", **{"class": "Residential"}),
+                building(egid="farther", x="2530020", y="1150000", **{"class": "Residential"}),
+                building(egid="ambiguous", x="2530000", y="1150000",
+                         period="1981-1990/2001-2005/2006-2010", **{"class": "Residential"}),
+                building(egid="outside", x="2600000", y="1150000", id_class="I", ratio="1",
+                         **{"class": "Residential"})])
             agents = p / "agents.json"
             agents.write_text(json.dumps([dict(id=42, qbuilding={"egid": "bad"}), dict(id=50, qbuilding={"egid": "bad"})]))
             postal = p / "postal.json"
-            postal.write_text(json.dumps({"features": [{"id": 1000, "geometry": {"type": "Polygon", "coordinates": [[[6, 46], [8, 46], [8, 48], [6, 48], [6, 46]]]}}]}))
+            from pyproj import Transformer
+            lon, lat = Transformer.from_crs(2056, 4326, always_xy=True).transform(2530000, 1150000)
+            ring = [[lon, 46], [lon + .1, 46], [lon + .1, 48], [lon, 48], [lon, 46]]
+            postal.write_text(json.dumps({"features": [{"id": 1000, "geometry": {
+                "type": "Polygon", "coordinates": [ring]}}]}))
             args = Namespace(data_root=p, households=households, agents=agents, qbuildings=qbuildings,
                              postal=postal, legacy_matcher=Path(__file__).resolve().parents[1] / "references/legacy/scripts/generate_agents.py", output=p / "first")
             run(args)
@@ -100,9 +135,7 @@ class BuildingAssignmentTests(unittest.TestCase):
             consumed, unresolved, _ = load_verified_bundle(p / "first", p)
             self.assertEqual(unresolved, {"1"})
             self.assertEqual(consumed["0"]["qb_egid"], "good")
-            # An observed anchor can be repaired when no postal polygon exists.
-            from pyproj import Transformer
-            lon, lat = Transformer.from_crs(2056, 4326, always_xy=True).transform(2530000, 1150000)
+            # A clicked anchor does not authorize an out-of-postcode proxy.
             old_agents, old_postal = agents.read_text(), postal.read_text()
             clicked_agents = json.loads(old_agents)
             clicked_agents[0].update(assigned_method="clicked", assigned_location=dict(lon=lon, lat=lat))
@@ -110,8 +143,9 @@ class BuildingAssignmentTests(unittest.TestCase):
             args.output = p / "clicked_missing_postal"
             run(args)
             clicked_result = json.loads((args.output / "assignments.json").read_text())[0]
-            self.assertEqual(clicked_result["selected_egid"], "good")
-            self.assertEqual(clicked_result["selection_branch"], "clicked_nearest_within_bound")
+            self.assertIsNone(clicked_result["selected_egid"])
+            self.assertEqual(clicked_result["status"], "unresolved_missing_survey_postal_polygon")
+            self.assertEqual(clicked_result["distance_origin"], "original_clicked_anchor")
             agents.write_text(old_agents); postal.write_text(old_postal)
             args.output = p / "second"
             assignment_file = p / "first/assignments.json"
@@ -133,6 +167,11 @@ class BuildingAssignmentTests(unittest.TestCase):
             self.assertEqual(digest(p / "first/assignments.json"), digest(p / "second/assignments.json"))
             results = json.loads((p / "first/assignments.json").read_text())
             self.assertEqual(results[0]["selected_egid"], "good")
+            self.assertEqual(results[0]["distance_origin"], "previous_proxy_continuity")
+            self.assertEqual(results[0]["selection_distance_m"], 0)
+            self.assertIsNone(results[0]["anchor_to_selected_proxy_m"])
+            self.assertEqual(results[0]["same_postal_source_candidate_count"], 4)
+            self.assertEqual(results[0]["eligible_candidate_count"], 2)
             self.assertIsNone(results[1]["selected_egid"])
             with (p / "first/households_with_reassigned_qbuildings.csv").open() as f:
                 result_rows = list(csv.DictReader(f))
