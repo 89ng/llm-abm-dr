@@ -118,8 +118,11 @@ def _runtime_profile_values(profiles, config, assignment,
                     raise ValueError(f"corrected building config differs from verified assignment: {hid}:{key}")
             for field in ("policy_profile", "scenario_person"):
                 if "building_id" in profile[field]:
-                    if profile[field]["building_id"] != assignment["by_id"][hid]["original_egid"]:
-                        raise ValueError(f"frozen profile building reference differs from canonical assignment: {hid}:{field}")
+                    frozen_building_id = (physical["building_id"]
+                                          if assignment["manifest"].get("schema_version", 1) == 2
+                                          else assignment["by_id"][hid]["original_egid"])
+                    if profile[field]["building_id"] != frozen_building_id:
+                        raise ValueError(f"frozen profile building reference differs from verified assignment: {hid}:{field}")
                     profile[field]["building_id"] = physical["building_id"]
     if assignment is None:
         # building_id is the single runtime-rebound field: inside a
@@ -143,6 +146,10 @@ def _assignment_audit(assignment, selected_ids):
     """Selected proxy IDs and hash chain only; no geographic or survey detail."""
     manifest, root = assignment["manifest"], assignment["root"]
     by_id = {r["household_id"]: r for r in assignment["records"]}
+    corrected = manifest.get("schema_version", 1) == 2
+    keys = ("household_id", "original_egid", "selected_egid", "status", "thermal")
+    if corrected:
+        keys += ("match_grade", "distance_origin")
     return dict(schema="portable_building_assignment_audit_v1", selected_ids=selected_ids,
                 rules=manifest["rules"],
                 source_hashes={name: item["sha256"] for name, item in manifest["sources"].items()},
@@ -150,10 +157,12 @@ def _assignment_audit(assignment, selected_ids):
                     ("manifest.json", "assignments.json", "households_with_reassigned_qbuildings.csv")},
                 crosswalk_sha256=manifest["crosswalk_verification"]["crosswalk_sha256"],
                 matcher_sha256=manifest["matcher_implementation"]["sha256"],
-                runtime_reference_policy="Only runtime building_id follows the verified proxy; frozen behavior profiles stay unchanged",
-                assignments=[{key: by_id[hid][key] for key in
-                    ("household_id", "original_egid", "selected_egid", "status", "thermal")}
-                    for hid in selected_ids])
+                runtime_reference_policy=(
+                    "Frozen behavior profile and runtime building_id follow the verified proxy"
+                    if corrected else
+                    "Only runtime building_id follows the verified proxy; frozen behavior profiles stay unchanged"),
+                assignments=[{key: by_id[hid][key] for key in keys}
+                             for hid in selected_ids])
 
 
 def _verify_frozen(matrix, source_dir, data_root, assignment=None):

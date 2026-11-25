@@ -205,11 +205,13 @@ def prepare(*, data_root, output_dir, repo_root, count=20, households=None,
     # --- matched rows + frozen physical/equipment/schedule profiles --------
     from .cohort import load_household_rows, thermal_record
     unresolved_match_ids: set | None = None
+    assignment_schema = None
     if building_assignments is not None:
         from ..building_assignment import load_verified_bundle
-        matched_rows, _unresolved, _manifest = load_verified_bundle(
+        matched_rows, _unresolved, assignment_manifest = load_verified_bundle(
             building_assignments, data_root)
         unresolved_match_ids = {str(x) for x in _unresolved}
+        assignment_schema = assignment_manifest.get("schema_version", 1)
     else:
         matched_rows = load_household_rows(data_root)
     thermal_by_hid = {hid: thermal_record(matched_rows[hid], base_priors)
@@ -291,6 +293,14 @@ def prepare(*, data_root, output_dir, repo_root, count=20, households=None,
     save_json(output_dir / "category_audit.json", inputs.audit)
     save_json(output_dir / "policy_parameters.json", params)
     normalized = getattr(inputs, profile_version)
+    if assignment_schema == 2:
+        # Bind only the prototype reference while preserving canonical survey
+        # evidence, person/household identifiers and the existing RNG streams.
+        normalized = {hid: normalized[hid] for hid in ids}
+        for hid, entry in normalized.items():
+            normalized[hid] = dataclasses.replace(
+                entry, profile=entry.profile.model_copy(
+                    update={"building_id": thermal_by_hid[hid]["building_id"]}))
     config_dir = output_dir / "configs"
     config_dir.mkdir(parents=True)
     ventilation_binding = {}
@@ -441,7 +451,7 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--data-root", type=Path, required=True)
     p.add_argument("--building-assignments", type=Path, default=None,
-                   help="Verified optional QBuildings assignment bundle; canonical identity/profile sources remain --data-root")
+                   help="Verified QBuildings assignment bundle for the physical prototype; survey and person identifiers come from --data-root")
     p.add_argument("--output-dir", type=Path, required=True)
     p.add_argument("--count", type=int, default=20)
     p.add_argument("--households", nargs="+")

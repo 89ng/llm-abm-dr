@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run from local WSL Bash. Raw survey, activity and weather inputs are read-only.
 set -euo pipefail
-stage="${1:?Usage: bash scripts/run_occupied_peak_study.sh prepare|run|report /absolute/output [--smoke]}"
+stage="${1:?Usage: bash scripts/run_occupied_peak_study.sh prepare|run|report /absolute/output [prepare options]}"
 output="${2:?Provide an absolute study output directory}"
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 python="${STUDY_PYTHON:-/home/zhang/llm_abm/.venv/bin/python}"
