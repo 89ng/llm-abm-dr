@@ -96,8 +96,8 @@ def _f(p: list[str], i: int) -> float | None:
     return v
 
 
-def parse_epw(path: str | Path) -> EpwFile:
-    """Parse an EPW file (full year or partial fixture)."""
+def parse_epw(path: str | Path, *, allow_hour_end_minute: bool = False) -> EpwFile:
+    """Parse EPW cells, optionally accepting minute 60 for hour-end labels."""
     path = Path(path)
     epw = EpwFile(path=str(path), location={}, data_periods={})
     with open(path, encoding="utf-8", errors="replace") as fh:
@@ -134,7 +134,7 @@ def parse_epw(path: str | Path) -> EpwFile:
                 continue
             if not 1 <= hour <= 24:
                 raise ValueError(f"{path.name}: EPW hour {hour} outside 1..24")
-            if minute != 0:
+            if minute != 0 and not (allow_hour_end_minute and minute == 60):
                 raise ValueError(
                     f"{path.name}: EPW minute {minute} != 0 "
                     "(sub-hourly source not supported by this adapter)")

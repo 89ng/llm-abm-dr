@@ -29,8 +29,11 @@ from __future__ import annotations
 import math
 from typing import Any, Mapping, NamedTuple
 
+import numpy as np
+from pydantic import Field
+
 from ..contracts.base import CONTRACT_VERSION, J_PER_KWH, ContractModel
-from ..contracts.behavior_frame import BehaviorFrame
+from ..contracts.behavior_frame import BehaviorFrame, HouseholdBehavior
 from ..contracts.decisions import ValidatedControls
 from ..contracts.enums import CarrierKind, EquipmentMode, ThermalModel
 from ..contracts.step_result import (
@@ -45,6 +48,7 @@ from ..controls.equipment.wcc_terminals import wcc_terminal_evaluation
 from ..parameters.thermal.models import (
     HouseholdThermalParams,
     ThermalParameterSet,
+    TwoR2CParams,
 )
 from . import carriers as carrier_mod
 from .gains import HouseholdGains, household_gains
@@ -60,6 +64,7 @@ class WeatherSlice(ContractModel):
     # solar power per unit aperture when households declare an aperture
     # factor, else the household solar gain directly (fixture semantics)
     solar_gain_W: float = 0.0
+    facade_irradiance_W_m2: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
     provenance: str | None = None
 
     @classmethod
@@ -96,6 +101,23 @@ class _IntervalAccum(NamedTuple):
     last_supply_C: float | None
     last_return_C: float | None
     last_supply_req_C: float | None
+
+
+def _split_gains(gains: HouseholdGains, r2: TwoR2CParams) -> tuple[float, float]:
+    conv = r2.gains_conv_fraction
+    if r2.h_out_mass_W_K != 0.0:
+        total = np.longdouble(gains.total_gain_W)
+        solar = np.longdouble(gains.solar_gain_W)
+        if r2.solar_conv_fraction is None:
+            q_conv = total * conv
+        else:
+            q_conv = (total - solar) * conv + solar * r2.solar_conv_fraction
+        return q_conv, total - q_conv
+    if r2.solar_conv_fraction is None:
+        return gains.total_gain_W * conv, gains.total_gain_W * (1.0 - conv)
+    internal_W = gains.people_gain_W + gains.appliance_heat_W
+    q_conv = internal_W * conv + gains.solar_gain_W * r2.solar_conv_fraction
+    return q_conv, gains.total_gain_W - q_conv
 
 
 class ThermalBackend(_protocols.ThermalBackend):
@@ -161,10 +183,7 @@ class ThermalBackend(_protocols.ThermalBackend):
             frame_rows = {hb.household_id: hb for hb in behavior.households}
         gains: dict[str, HouseholdGains] = {}
         for hid, hp in params.households.items():
-            g = household_gains(
-                frame_rows.get(hid), hp, params.gains, w.solar_gain_W,
-                missing_policy=params.missing_behavior_policy,
-            )
+            g = self._household_gains(frame_rows.get(hid), hp, st.households[hid], params, w)
             gains[hid] = g
             flags[hid].extend(g.quality_flags)
 
@@ -218,6 +237,24 @@ class ThermalBackend(_protocols.ThermalBackend):
         return self._state
 
     # -- internals ---------------------------------------------------------
+
+    @staticmethod
+    def _household_gains(
+        hb: HouseholdBehavior | None, hp: HouseholdThermalParams, hs: HouseholdState,
+        params: ThermalParameterSet, weather: WeatherSlice,
+    ) -> HouseholdGains:
+        cfg = params.gains
+        solar_W = weather.solar_gain_W
+        if (
+            cfg.external_blinds_enabled
+            and hs.t_air_C > cfg.blind_trigger_C
+            and weather.facade_irradiance_W_m2 is not None
+            and weather.facade_irradiance_W_m2 > cfg.blind_irradiance_W_m2
+        ):
+            solar_W *= cfg.blind_transmission
+        return household_gains(
+            hb, hp, cfg, solar_W, missing_policy=params.missing_behavior_policy,
+        )
 
     @property
     def ventilation_boundaries(self) -> set[int]:
@@ -430,11 +467,13 @@ class ThermalBackend(_protocols.ThermalBackend):
         params: ThermalParameterSet,
         hp: HouseholdThermalParams,
         hs: HouseholdState,
-        gains_W: float,
+        gains: HouseholdGains,
         t_out_C: float,
         dt_s: float,
         flags: list[str] | None = None,
-    ):
+        *,
+        heating_enabled: bool = True,
+    ) -> IdealDemand:
         """Required heating/cooling for ideal tracking, model-order aware.
 
         D12: heating uses ``room_target_C``; cooling uses the separate
@@ -457,17 +496,27 @@ class ThermalBackend(_protocols.ThermalBackend):
         if params.thermal_model == ThermalModel.RC_2R2C:
             r2 = hp.r2c2
             assert r2 is not None
+            q_conv, q_rad = _split_gains(gains, r2)
+            # ISO and reversible WCC use the response at both emitter nodes.
+            # Existing ideal equipment retains its convection-only inversion.
+            use_emitter_split = (
+                r2.h_out_mass_W_K != 0.0 or r2.solar_conv_fraction is not None or not heating_enabled
+            )
+            conv = r2.heat_conv_fraction if use_emitter_split else 1.0
+            legacy_scale = 1.0 if use_emitter_split else max(r2.heat_conv_fraction, 1e-9)
 
             def _req_2r2c(target: float) -> float:
                 return required_heat_2r2c_W(
-                    hs.t_air_C, hs.t_mass_C or hs.t_air_C, t_out_C,
-                    gains_W * r2.gains_conv_fraction,
-                    gains_W * (1.0 - r2.gains_conv_fraction),
+                    hs.t_air_C,
+                    hs.t_mass_C if hs.t_mass_C is not None else hs.t_air_C,
+                    t_out_C, q_conv, q_rad,
                     r2.h_out_W_K, r2.h_mass_W_K,
                     r2.c_air_J_K, r2.c_mass_J_K, dt_s, target,
-                ) / max(r2.heat_conv_fraction, 1e-9)
+                    r2.h_out_mass_W_K,
+                    heat_conv_fraction=conv,
+                ) / legacy_scale
 
-            req = _req_2r2c(heat_target) if heat_target is not None else 0.0
+            req = _req_2r2c(heat_target) if heating_enabled and heat_target is not None else 0.0
             heat = max(0.0, req)
             limited = False
             if hp.heating_capacity_W is not None and heat > hp.heating_capacity_W:
@@ -481,8 +530,8 @@ class ThermalBackend(_protocols.ThermalBackend):
                     limited = True
             return _flag_inverted(IdealDemand(req, heat, cool, limited))
         return _flag_inverted(ideal_heating_demand_W(
-            hp, hs.t_air_C, t_out_C, gains_W, dt_s, heat_target,
-            cooling_target_C=hs.cooling_target_C,
+            hp, hs.t_air_C, t_out_C, gains.total_gain_W, dt_s,
+            heat_target if heating_enabled else None, cooling_target_C=cool_target,
         ))
 
     @staticmethod
@@ -491,7 +540,7 @@ class ThermalBackend(_protocols.ThermalBackend):
         hp: HouseholdThermalParams,
         t_air_C: float,
         t_mass_C: float | None,
-        gains_W: float,
+        gains: HouseholdGains,
         q_heat_W: float,
         q_cool_W: float,
         t_out_C: float,
@@ -502,22 +551,24 @@ class ThermalBackend(_protocols.ThermalBackend):
             r2 = hp.r2c2
             assert r2 is not None
             qnet = q_heat_W - q_cool_W
-            q_conv = (
-                gains_W * r2.gains_conv_fraction
-                + qnet * r2.heat_conv_fraction
-            )
-            q_rad = (
-                gains_W * (1.0 - r2.gains_conv_fraction)
-                + qnet * (1.0 - r2.heat_conv_fraction)
-            )
+            gains_conv, gains_rad = _split_gains(gains, r2)
+            if r2.h_out_mass_W_K != 0.0:
+                qnet = np.longdouble(q_heat_W) - np.longdouble(q_cool_W)
+                emitter_conv = qnet * r2.heat_conv_fraction
+                q_conv = gains_conv + emitter_conv
+                q_rad = gains_rad + (qnet - emitter_conv)
+            else:
+                q_conv = gains_conv + qnet * r2.heat_conv_fraction
+                q_rad = gains_rad + qnet * (1.0 - r2.heat_conv_fraction)
             r = step_2r2c(
                 t_air_C, t_mass_C if t_mass_C is not None else t_air_C,
                 t_out_C, q_conv, q_rad,
                 r2.h_out_W_K, r2.h_mass_W_K, r2.c_air_J_K, r2.c_mass_J_K, ds,
+                r2.h_out_mass_W_K,
             )
             return r.t_air_end_C, r.t_mass_end_C, r.envelope_int_J
         r = step_1r1c(
-            t_air_C, t_out_C, gains_W + q_heat_W - q_cool_W,
+            t_air_C, t_out_C, gains.total_gain_W + q_heat_W - q_cool_W,
             hp.ua_W_K, hp.c_J_K, ds,
         )
         return r.t_end_C, t_mass_C, r.envelope_int_J
@@ -534,18 +585,19 @@ class ThermalBackend(_protocols.ThermalBackend):
     ) -> tuple[_IntervalAccum, float, float | None]:
         """Standalone ideal tracking: one exact interval step."""
         d = self._ideal_demand(
-            params, hp, hs, g.total_gain_W, w.outdoor_temperature_C, dt_s,
+            params, hp, hs, g, w.outdoor_temperature_C, dt_s,
             flags=flags,
         )
         if hp.heating_capacity_W is None:
             flags.append("no_household_capacity_declared")
         t_air, t_mass, env_int = self._rc_advance(
-            params, hp, hs.t_air_C, hs.t_mass_C, g.total_gain_W,
+            params, hp, hs.t_air_C, hs.t_mass_C, g,
             d.heat_W, d.cool_W, w.outdoor_temperature_C, dt_s,
         )
+        duration = np.longdouble(dt_s) if isinstance(env_int, np.longdouble) else dt_s
         return _IntervalAccum(
-            heat_J=d.heat_W * dt_s,
-            cool_J=d.cool_W * dt_s,
+            heat_J=d.heat_W * duration,
+            cool_J=d.cool_W * duration,
             env_int_J=env_int,
             emitter_req_J=0.0,
             capacity_limited=d.capacity_limited,
@@ -569,6 +621,14 @@ class ThermalBackend(_protocols.ThermalBackend):
     ) -> None:
         n_sub = max(1, math.ceil(dt_s / params.physics_substep_s))
         ds = dt_s / n_sub
+        split_ds = np.longdouble(dt_s) / n_sub
+        durations = {
+            hid: split_ds if (
+                params.thermal_model == ThermalModel.RC_2R2C
+                and params.households[hid].r2c2.h_out_mass_W_K != 0.0
+            ) else ds
+            for hid in dynamic
+        }
         t_out = w.outdoor_temperature_C
 
         # households in capped shared buildings, in deterministic order
@@ -587,7 +647,7 @@ class ThermalBackend(_protocols.ThermalBackend):
             hp = params.households[hid]
             if hp.equipment_mode == EquipmentMode.IDEAL_ROOM_TRACKING:
                 d = self._ideal_demand(
-                    params, hp, st.households[hid], gains[hid].total_gain_W,
+                    params, hp, st.households[hid], gains[hid],
                     t_out, dt_s, flags=flags[hid],
                 )
                 ideal_const[hid] = d.heat_W
@@ -657,14 +717,25 @@ class ThermalBackend(_protocols.ThermalBackend):
                     flags[hid].append("no_household_capacity_declared")
 
                 q_cool = ideal_cool.get(hid, 0.0)
+                if (
+                    hp.equipment_mode != EquipmentMode.IDEAL_ROOM_TRACKING
+                    and hp.cooling_enabled and req[hid] == 0.0
+                    and (hs.cooling_target_C is not None
+                         or not params.wcc_for(hid).heating_active(t_out))
+                ):
+                    d = self._ideal_demand(
+                        params, hp, hs, gains[hid], t_out, ds, heating_enabled=False,
+                    )
+                    q_cool = d.cool_W
+                    capped[hid] |= d.capacity_limited
                 t_air, t_mass, env_int = self._rc_advance(
                     params, hp, hs.t_air_C, hs.t_mass_C,
-                    gains[hid].total_gain_W, q, q_cool, t_out, ds,
+                    gains[hid], q, q_cool, t_out, durations[hid],
                 )
                 hs.t_air_C = t_air
                 hs.t_mass_C = t_mass
-                heat_J[hid] += q * ds
-                cool_J[hid] += q_cool * ds
+                heat_J[hid] += q * durations[hid]
+                cool_J[hid] += q_cool * durations[hid]
                 env_J[hid] += env_int
                 if hp.equipment_mode != EquipmentMode.IDEAL_ROOM_TRACKING:
                     wcc = params.wcc_for(hid)
@@ -714,8 +785,8 @@ class ThermalBackend(_protocols.ThermalBackend):
             t_start, m_start = start_temps[hid]
             t_end = hs.t_air_C
 
-            heat_kWh = acc.heat_J / J_PER_KWH
-            cool_kWh = acc.cool_J / J_PER_KWH
+            heat_kWh = float(acc.heat_J / J_PER_KWH)
+            cool_kWh = float(acc.cool_J / J_PER_KWH)
             if params.thermal_model == ThermalModel.RC_2R2C:
                 r2 = hp.r2c2
                 assert r2 is not None
@@ -725,14 +796,26 @@ class ThermalBackend(_protocols.ThermalBackend):
                 )
             else:
                 dU_J = hp.c_J_K * (t_end - t_start)
-            inflow_J = (
-                acc.env_int_J + g.total_gain_W * dt_s + acc.heat_J - acc.cool_J
-            )
+            duration = np.longdouble(dt_s) if isinstance(acc.env_int_J, np.longdouble) else dt_s
+            inflow_J = acc.env_int_J + g.total_gain_W * duration + acc.heat_J - acc.cool_J
             residual = dU_J - inflow_J
 
+            t_supply_C = acc.last_supply_C
+            if heat_kWh > 0.0 and t_supply_C is None and any(
+                comp.cop_model == "carnot_supply" for comp in hp.carriers
+            ):
+                wcc = params.wcc_for(hid)
+                if wcc is not None:
+                    off = st.buildings.get(hp.building_id or "", BuildingState()).wcc_offset_K
+                    t_supply_C = wcc.supply_temperature_C(w.outdoor_temperature_C, off)
             final_e = carrier_mod.final_energy_kWh(
-                hp, heat_kWh, cool_kWh, w.outdoor_temperature_C
+                hp, heat_kWh, cool_kWh, w.outdoor_temperature_C, t_supply_C
             )
+            # Keep the persisted state on the same float64 representation
+            # as NextState and snapshots after the extended-precision check.
+            hs.t_air_C = float(t_end)
+            if hs.t_mass_C is not None:
+                hs.t_mass_C = float(hs.t_mass_C)
             # accumulate
             hs.cumulative_thermal_delivered_kWh += heat_kWh
             for c in CarrierKind:
@@ -749,9 +832,6 @@ class ThermalBackend(_protocols.ThermalBackend):
             hh_flags = list(flags[hid])
             if any(c.carrier == CarrierKind.UNKNOWN for c in hp.carriers):
                 hh_flags.append("carrier_unknown_separate_accounting")
-            if hp.cooling_enabled and hp.equipment_mode != EquipmentMode.IDEAL_ROOM_TRACKING:
-                hh_flags.append("cooling_not_modeled_in_wcc_mode")
-
             target = hs.room_target_C
             unmet = None
             if target is not None and acc.heat_J > 0:
@@ -784,7 +864,7 @@ class ThermalBackend(_protocols.ThermalBackend):
                 # mode diagnostics (extra fields allowed by contract)
                 terminal_opening_end=acc.last_opening,
                 emitter_requested_kWh=acc.emitter_req_J / J_PER_KWH,
-                supply_temperature_C=acc.last_supply_C,
+                supply_temperature_C=t_supply_C,
                 return_temperature_C=acc.last_return_C,
                 cooling_removed_kWh=cool_kWh,
             ))
@@ -800,6 +880,12 @@ class ThermalBackend(_protocols.ThermalBackend):
                 bid: b.heating_capacity_W for bid, b in params.buildings.items()
             },
         )
+        calculation = "analytic_1r1c_float64"
+        if params.thermal_model == ThermalModel.RC_2R2C and any(
+            hp.r2c2 is not None and hp.r2c2.h_out_mass_W_K != 0.0
+            for hp in params.households.values()
+        ):
+            calculation = "analytic_2r2c_split_loss_extended_precision"
         result = StepResult(
             schema_version=CONTRACT_VERSION,
             run_id=params.run_id,
@@ -812,7 +898,7 @@ class ThermalBackend(_protocols.ThermalBackend):
             next_state=next_state,
             weather_provenance=w.provenance,
             fixture_calculation=(
-                f"analytic_1r1c_float64;substep_s={params.physics_substep_s};"
+                f"{calculation};substep_s={params.physics_substep_s};"
                 "m2_reference_backend"
             ),
         )

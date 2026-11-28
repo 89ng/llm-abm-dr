@@ -129,12 +129,13 @@ class CarrierComponent(ContractModel):
     share: fraction of thermal demand served by this carrier (sums to 1 over a
     household's components). cop/efficiency convert delivered heat to final
     energy; "constant" uses cop, "linear_t_out" uses cop = a + b*T_out clipped
-    to [cop_min, cop_max] with declared validity range.
+    to [cop_min, cop_max] with declared validity range. "carnot_supply"
+    uses outdoor and supply temperatures with a calibrated Carnot efficiency.
     """
 
     carrier: CarrierKind
     share: float = Field(default=1.0, ge=0.0, le=1.0)
-    cop_model: Literal["constant", "linear_t_out"] = "constant"
+    cop_model: Literal["constant", "linear_t_out", "carnot_supply"] = "constant"
     cop: float = Field(default=1.0, gt=0.0)
     cop_a: float | None = None
     cop_b: float | None = None
@@ -143,7 +144,16 @@ class CarrierComponent(ContractModel):
     efficiency: float = Field(default=1.0, gt=0.0)
     provenance: str | None = None
 
-    def cop_at(self, t_out_C: float) -> float:
+    def cop_at(self, t_out_C: float, t_supply_C: float | None = None) -> float:
+        if self.cop_model == "carnot_supply":
+            # Ideal equipment without a declared supply curve uses the
+            # calibration supply of 45°C. WCC passes its actual supply.
+            supply = 45.0 if t_supply_C is None else t_supply_C
+            efficiency = 3.0 * 43.0 / 318.15
+            lift_K = supply - t_out_C
+            if lift_K <= 0.0:
+                return 5.5
+            return min(5.5, max(1.8, efficiency * (supply + 273.15) / lift_K))
         if self.cop_model == "linear_t_out":
             if self.cop_a is None or self.cop_b is None:
                 raise ValueError("linear_t_out cop requires cop_a and cop_b")
@@ -156,11 +166,11 @@ class CarrierComponent(ContractModel):
         return self.cop
 
     def final_energy_for_heat_kWh(
-        self, heat_kWh: float, t_out_C: float
+        self, heat_kWh: float, t_out_C: float, t_supply_C: float | None = None
     ) -> float:
         """Final (purchased) energy for a delivered-heat amount."""
         if self.carrier == CarrierKind.ELECTRICITY:
-            return heat_kWh / self.cop_at(t_out_C)
+            return heat_kWh / self.cop_at(t_out_C, t_supply_C)
         if self.carrier in (CarrierKind.GAS, CarrierKind.OIL, CarrierKind.BIOMASS):
             return heat_kWh / self.efficiency
         # district / other / unknown: declared factor, not an implied electric
@@ -172,7 +182,7 @@ class TwoR2CParams(ContractModel):
     """Explicit 2R2C parameters (optional second model order).
 
         C_air  dT_air/dt  = H_out(T_out-T_air) + H_mass(T_mass-T_air) + Q_conv
-        C_mass dT_mass/dt = H_mass(T_air-T_mass) + Q_rad
+        C_mass dT_mass/dt = H_out_mass(T_out-T_mass) + H_mass(T_air-T_mass) + Q_rad
 
     These are a compact comparison model: the two capacitances and the
     coupling are NOT identifiable from a single lumped capacitance, so all
@@ -184,9 +194,11 @@ class TwoR2CParams(ContractModel):
     c_mass_J_K: float = Field(gt=0.0)
     h_out_W_K: float = Field(ge=0.0)
     h_mass_W_K: float = Field(ge=0.0)
-    # fraction of internal+solar gains released convectively into the air
-    # node; the remainder is assigned to the mass node
+    h_out_mass_W_K: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    # Legacy parameters use the same fraction for both gains. ISO parameters
+    # specify distinct fractions for internal and solar gains.
     gains_conv_fraction: float = Field(default=0.6, ge=0.0, le=1.0)
+    solar_conv_fraction: float | None = Field(default=None, ge=0.0, le=1.0)
     # delivered heating/cooling acts on the air node (convective emitters)
     heat_conv_fraction: float = Field(default=1.0, ge=0.0, le=1.0)
     provenance: str
@@ -280,6 +292,10 @@ class GainsConfig(ContractModel):
     non_hvac_heat_fraction: float = Field(default=0.9, ge=0.0, le=1.0)
     # persons-equivalent used when only household_presence_boolean is known.
     presence_boolean_persons: float = Field(default=1.0, ge=0.0)
+    external_blinds_enabled: bool = False
+    blind_trigger_C: float = Field(default=24.0, allow_inf_nan=False)
+    blind_irradiance_W_m2: float = Field(default=200.0, ge=0.0, allow_inf_nan=False)
+    blind_transmission: float = Field(default=0.30, ge=0.0, le=1.0)
     provenance: str = "engineering_assumption_scenario_level"
 
 

@@ -19,6 +19,8 @@ Structure
   allocated by a deterministic proportional rule inside the scan body;
 * JAX float32 by default; device + versions are recorded in
   ``StepResult.fixture_calculation``.
+* Split-gain/loss 2R2C and reversible WCC step through the reference backend
+  for extended-precision integration and substep cooling dispatch.
 
 No ``associative_scan`` fast path is used: it is only admissible when the
 whole interval's affine coefficients are known in advance (pure replay with
@@ -480,6 +482,15 @@ class JaxThermalBackend(ThermalBackend):
         _require_jax()
         super().reset(parameters, initial_state, extra_ventilation=extra_ventilation)
         assert self.params is not None
+        self._reference_physics = any(
+            (self.params.thermal_model == ThermalModel.RC_2R2C
+             and hp.r2c2 is not None
+             and (hp.r2c2.h_out_mass_W_K != 0.0 or hp.r2c2.solar_conv_fraction is not None))
+            or (hp.cooling_enabled and hp.equipment_mode != EquipmentMode.IDEAL_ROOM_TRACKING)
+            for hp in self.params.households.values()
+        )
+        if self._reference_physics:
+            return
         self._hp = _build_household_arrays(self.params)
         # traced pytree: array fields only (ids stay on host)
         self._p_jax = {
@@ -522,7 +533,7 @@ class JaxThermalBackend(ThermalBackend):
             out["target_changed"][j] = 1.0 if target_changed.get(hid) else 0.0
             if hp.equipment_mode == EquipmentMode.IDEAL_ROOM_TRACKING:
                 d = self._ideal_demand(
-                    params, hp, hs, gains[hid].total_gain_W,
+                    params, hp, hs, gains[hid],
                     w.outdoor_temperature_C, dt_s,
                     flags=(flags or {}).get(hid),
                 )
@@ -598,6 +609,18 @@ class JaxThermalBackend(ThermalBackend):
         dt_s = int(dt_s)
         if dt_s <= 0:
             raise ValueError("dt_s must be positive")
+        if len(weathers) != R:
+            raise ValueError("states/weather length mismatch")
+        if self._reference_physics:
+            original = self._state
+            try:
+                return [
+                    ThermalBackend.step(self, state, dt_s, w, behavior, control)
+                    for state, w, behavior, control in zip(states, weathers, behaviors, controls)
+                ]
+            except Exception:
+                self._state = original
+                raise
         n_sub = max(1, math.ceil(dt_s / params.physics_substep_s))
         ds = dt_s / n_sub
 
@@ -632,10 +655,8 @@ class JaxThermalBackend(ThermalBackend):
             )
             gains = {}
             for hid, hp in params.households.items():
-                g = gains_mod.household_gains(
-                    frame_rows.get(hid), hp, params.gains,
-                    weathers[r].solar_gain_W,
-                    missing_policy=params.missing_behavior_policy,
+                g = self._household_gains(
+                    frame_rows.get(hid), hp, st.households[hid], params, weathers[r],
                 )
                 gains[hid] = g
                 fl[hid].extend(g.quality_flags)
@@ -749,6 +770,8 @@ def benchmark_replicates(
     w = WeatherSlice.coerce(weather)
     be = JaxThermalBackend()
     be.reset(params, base_state)
+    if be._reference_physics:
+        raise ValueError("JAX benchmark requires parameters supported by the vectorized kernel")
     rows = []
     for R in replicate_counts:
         states = [base_state.model_copy(deep=True) for _ in range(R)]
@@ -837,10 +860,7 @@ def _prepare_for_jit(
             if behaviors[r] is not None else {}
         )
         gains = {
-            hid: gains_mod.household_gains(
-                frame_rows.get(hid), hp, params.gains, w.solar_gain_W,
-                missing_policy=params.missing_behavior_policy,
-            )
+            hid: be._household_gains(frame_rows.get(hid), hp, st.households[hid], params, w)
             for hid, hp in params.households.items()
         }
         per_rep.append(

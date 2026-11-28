@@ -1,0 +1,127 @@
+from __future__ import annotations
+
+import csv
+import json
+import math
+from collections import Counter
+from statistics import mean, stdev
+
+import pytest
+
+from urban_energy.study.herus_sampler import (
+    STRATUM_FIELDS, assign_proxy_thermal_parameters, load_herus_population,
+    main, stratified_sample, validate_sample,
+)
+
+
+@pytest.fixture
+def population():
+    rows = []
+    for i in range(1200):
+        dwellings = 1 + i % 13
+        rows.append({
+            "egid": str(i), "is_new_build": i % 5 == 0,
+            "dwelling_class": "SFH" if dwellings == 1 else "MFH_small" if dwellings <= 6 else "MFH_large",
+            "heatingSystem": "HeatPump" if i % 3 == 0 else "DistrictHeating" if i % 5 == 1 else "Other",
+            "pvAdopted": i % 7 < 3, "dwelling_count": dwellings,
+            "matched_household_count": dwellings - (i % 17 == 0),
+            "construction_year": 1950 + i % 100, "grid_x": i // 10, "grid_y": i % 3,
+        })
+    return rows
+
+
+@pytest.mark.parametrize("size", [240, 480])
+def test_stratum_floor_weights_and_heat_pump_oversampling(population, size):
+    sample = stratified_sample(population, size, seed=-42, min_per_stratum=2)
+    proportional = stratified_sample(population, size, seed=-42, hp_oversampling=1)
+    assert sample == stratified_sample(population[::-1], size, seed=-42, min_per_stratum=2)
+    assert len(sample) == len({r["egid"] for r in sample}) == size
+    assert math.fsum(r["w_h"] for r in sample) == len(population)
+    sizes = Counter(tuple(r[k] for k in STRATUM_FIELDS) for r in population)
+    counts = Counter(tuple(r[k] for k in STRATUM_FIELDS) for r in sample)
+    assert counts.keys() == sizes.keys()
+    for row in sample:
+        key = tuple(row[k] for k in STRATUM_FIELDS)
+        assert row["N_h"] == sizes[key]
+        assert row["n_h"] == counts[key] >= min(sizes[key], 2)
+        assert row["pi_h"] == counts[key] / sizes[key]
+        assert row["w_h"] == sizes[key] / counts[key]
+    assert sum(r["heatingSystem"] == "HeatPump" for r in sample) > sum(
+        r["heatingSystem"] == "HeatPump" for r in proportional
+    )
+    report = validate_sample(population, sample)
+    for key in ("buildings", "HeatPump", "DistrictHeating", "Other", "new_buildings", "pv_buildings"):
+        assert report["totals"][key]["error"] == pytest.approx(0.0, abs=1e-12)
+
+
+def test_ht_estimates_a_non_stratifying_total_across_100_seeds(population):
+    true_total = sum(r["dwelling_count"] for r in population)
+    totals = [
+        math.fsum(r["w_h"] * r["dwelling_count"] for r in stratified_sample(population, 240, seed=seed))
+        for seed in range(100)
+    ]
+    assert stdev(totals) > 0
+    assert abs(mean(totals) - true_total) < 3 * stdev(totals) / math.sqrt(len(totals))
+
+
+def test_proxy_thermal_parameters_are_complete_and_repeatable(population):
+    parameters = [assign_proxy_thermal_parameters(row) for row in stratified_sample(population, 480)]
+    numeric_fields = ("area_m2", "c_J_K", "ua_W_K", "c_air_J_K", "c_mass_J_K",
+                      "h_out_W_K", "h_out_mass_W_K", "h_mass_W_K",
+                      "gains_conv_fraction", "solar_conv_fraction", "heat_conv_fraction",
+                      "cooling_capacity_W", "cooling_cop")
+    for row in parameters:
+        assert all(math.isfinite(row[k]) for k in numeric_fields)
+        assert row["c_air_J_K"] + row["c_mass_J_K"] == row["c_J_K"]
+        assert row["h_out_W_K"] + row["h_out_mass_W_K"] == row["ua_W_K"]
+        assert row["cooling_enabled"] == (row["heatingSystem"] == "HeatPump")
+        assert (row["cooling_capacity_W"] > 0) == row["cooling_enabled"]
+        assert assign_proxy_thermal_parameters(row) == row
+
+
+def test_cli_joins_one_snapshot_and_accepts_inventory_or_snapshot_override(tmp_path):
+    root = tmp_path / "herus"
+    source = root / "Urban Twin HERUS ABM output" / "growth_2pct" / "buildings_2050_TE.csv"
+    source.parent.mkdir(parents=True)
+    source.write_text(
+        "seed,egid,x,y,heatingSystem,pvAdopted\n"
+        "20000,42,0,0,Oil,False\n"
+        "20001,42,249.5,-0.1,HeatPump,True\n"
+        "20001,SYNB_a,250,500,DistrictHeating,False\n",
+        encoding="utf-8",
+    )
+    hh = root / "UrbanTwin HERUS ABM input" / "synthetic_households_matched_growth2pct.csv"
+    hh.parent.mkdir()
+    hh.write_text(
+        "BuildingEGID,DwellingID,BuildingConstructionYear,BuildingIsSynthetic\n"
+        "42,A,1967,False\n42,A,1967,False\n42,B,1967,False\n"
+        "SYNB_a,C,2036,True\n",
+        encoding="utf-8",
+    )
+    base = load_herus_population(root, growth="2pct", scenario="TE", herus_seed=20001)
+    assert base[0]["dwelling_count"] == 2
+    assert base[0]["matched_household_count"] == 3
+    assert base[1]["is_new_build"]
+    inventory = tmp_path / "synthetic_buildings_final_growth2pct.csv"
+    inventory.write_text("egid,dwelling_count,area_era_m2,area_roof_solar_m2\n42,7,650.0,110.5\n", encoding="utf-8")
+    out, report = tmp_path / "sample.csv", tmp_path / "sample.json"
+    main(["--herus-root", str(root), "--growth", "2pct", "--scenario", "TE", "--n", "2",
+          "--herus-seed", "20001", "--seed", "123", "--buildings-table", str(inventory),
+          "--output-csv", str(out), "--validation-json", str(report)])
+    with out.open(newline="", encoding="utf-8") as handle:
+        rows = list(csv.DictReader(handle))
+    assert rows[0]["dwelling_class"] == "MFH_medium"
+    assert rows[0]["raw_heating_system"] == "HeatPump"
+    assert float(rows[0]["area_m2"]) == pytest.approx(650.0)
+    assert float(rows[0]["area_roof_solar_m2"]) == pytest.approx(110.5)
+    assert rows[0]["grid_x"] == "0" and rows[0]["grid_y"] == "-1"
+    assert rows[0]["heatingSystem"] == "HeatPump"
+    assert rows[1]["grid_x"] == "1" and rows[1]["grid_y"] == "2"
+    assert json.loads(report.read_text())["totals"]["buildings"] == {
+        "population": 2, "weighted": 2.0, "error": 0.0,
+    }
+    override = tmp_path / "adoption_snapshot.csv"
+    override.write_text("egid,x,y,heatingSystem,pvAdopted\n42,0,0,Oil,False\n", encoding="utf-8")
+    full = load_herus_population(root, households_table=hh, buildings_table=override)
+    assert len(full) == 1
+    assert full[0]["heatingSystem"] == "Other"

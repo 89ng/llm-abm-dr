@@ -1,0 +1,373 @@
+"""Stratified building samples for HERUS 2050 adoption snapshots."""
+from __future__ import annotations
+
+import argparse
+import csv
+import heapq
+import json
+import math
+import random
+from collections import Counter, defaultdict
+from functools import lru_cache
+from pathlib import Path
+from typing import Any, Sequence
+
+from ..parameters.thermal.r2c2_iso import build_iso_2r2c_params
+from .thermal_recipes import (
+    QB_ERA_H_SIGNATURE_KW_M2_K,
+    draw_mass_class,
+    geak_priors,
+    normalize_period,
+    specific_capacity,
+)
+
+STRATUM_FIELDS = ("is_new_build", "dwelling_class", "heatingSystem", "pvAdopted")
+_AREA_PER_DWELLING_M2 = {"SFH": 128.0, "MFH_small": 100.0, "MFH_medium": 88.0, "MFH_large": 80.0}
+_ROOF_SOLAR_PER_DWELLING_M2 = {"SFH": 55.0, "MFH_small": 24.0, "MFH_medium": 14.0, "MFH_large": 9.0}
+_QB_PERIOD_END = (1918, 1945, 1960, 1970, 1980, 1990, 2000, 2005, 2010, math.inf)
+_EGID = ("egid", "EGID", "BuildingEGID")
+_X = ("x", "X", "GKODE", "easting")
+_Y = ("y", "Y", "GKODN", "northing")
+_YEAR = ("construction_year", "constructionYear", "BuildingConstructionYear", "GBAUJ")
+_NEW = ("is_new_build", "BuildingIsSynthetic", "is_synthetic", "isSynthetic")
+_DWELLINGS = ("dwelling_count", "nDwellings", "n_dwellings", "number_of_dwellings", "GANZWHG")
+_AREA_ERA = ("area_era_m2", "ERA", "GAREA")
+_ROOF_SOLAR = ("area_roof_solar_m2", "roof_solar_m2")
+_BUILDING_COLUMNS = set(_X + _Y + _YEAR + _NEW + _DWELLINGS + _AREA_ERA + _ROOF_SOLAR + ("heatingSystem", "pvAdopted"))
+
+
+def _value(row, names):
+    return next((row[name].strip() for name in names if row.get(name, "").strip()), "")
+
+
+def _bool(value: str) -> bool:
+    token = value.lower()
+    if token in {"true", "1", "yes", "1.0"}:
+        return True
+    if token in {"false", "0", "no", "0.0"}:
+        return False
+    raise ValueError(f"invalid HERUS boolean {value!r}")
+
+
+def _household_summary(path: Path) -> dict[str, dict]:
+    summary: dict[str, dict] = {}
+    with path.open(newline="", encoding="utf-8-sig") as handle:
+        for row in csv.DictReader(handle):
+            egid = row["BuildingEGID"].strip()
+            if not egid or (row.get("is_matched_to_dwelling")
+                            and not _bool(row["is_matched_to_dwelling"])):
+                continue
+            item = summary.setdefault(egid, {"households": 0, "dwellings": set(),
+                                            "years": set(), "new": set()})
+            item["households"] += 1
+            if dwelling := row.get("DwellingID", "").strip():
+                item["dwellings"].add(dwelling)
+            if year := _value(row, _YEAR):
+                item["years"].add(int(year))
+            if new := _value(row, _NEW):
+                item["new"].add(_bool(new))
+    return summary
+
+
+def _has_snapshot_fields(fields: list[str]) -> bool:
+    return {"heatingSystem", "pvAdopted"}.issubset(fields) and all(
+        set(aliases).intersection(fields) for aliases in (_EGID, _X, _Y)
+    )
+
+
+def _read_buildings(path: Path, herus_seed: int) -> dict[str, dict[str, str]]:
+    buildings = {}
+    with path.open(newline="", encoding="utf-8-sig") as handle:
+        rows = csv.DictReader(handle)
+        for row in rows:
+            if row.get("seed", "").strip() and int(row["seed"]) != herus_seed:
+                continue
+            egid = _value(row, _EGID)
+            if not egid or egid in buildings:
+                raise ValueError(f"{path}: missing or duplicate EGID {egid!r} for seed {herus_seed}")
+            buildings[egid] = {k: row[k] for k in _BUILDING_COLUMNS.intersection(row)}
+    if not buildings:
+        raise ValueError(f"{path}: no buildings for HERUS seed {herus_seed}")
+    return buildings
+
+
+def load_herus_population(
+    herus_root: str | Path = "HERUS_ABM_data",
+    *,
+    growth: str = "1pct",
+    scenario: str = "M1M2M3",
+    herus_seed: int = 20000,
+    buildings_table: str | Path | None = None,
+    households_table: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """Load one adoption snapshot and join matched households by EGID.
+
+    A complete override supplies the snapshot directly. An inventory without
+    adoption fields enriches the selected snapshot with building metadata.
+    """
+    if growth not in {"1pct", "2pct"} or scenario not in {"TE", "M1M2M3"}:
+        raise ValueError("expected growth 1pct/2pct and scenario TE/M1M2M3")
+    root = Path(herus_root)
+    snapshot = root / "Urban Twin HERUS ABM output" / f"growth_{growth}" / f"buildings_2050_{scenario}.csv"
+    matched = root / "UrbanTwin HERUS ABM input" / f"synthetic_households_matched_growth{growth}.csv"
+    inventory = {}
+    if buildings_table is not None:
+        override = Path(buildings_table)
+        with override.open(newline="", encoding="utf-8-sig") as handle:
+            fields = next(csv.reader(handle), [])
+        if _has_snapshot_fields(fields):
+            snapshot = override
+        else:
+            inventory = _read_buildings(override, herus_seed)
+    buildings = _read_buildings(snapshot, herus_seed)
+    households = _household_summary(Path(households_table) if households_table else matched)
+
+    population = []
+    for egid, row in sorted(buildings.items()):
+        metadata = inventory.get(egid, {})
+        hh = households.get(egid, {})
+        years = hh.get("years", ())
+        new_flags = hh.get("new", ())
+        if len(years) > 1 or len(new_flags) > 1:
+            raise ValueError(f"conflicting household building metadata for EGID {egid}")
+        year = _value(metadata, _YEAR) or _value(row, _YEAR)
+        construction_year = int(year) if year else next(iter(years), None)
+        new = _value(metadata, _NEW) or _value(row, _NEW)
+        inferred_new = egid.startswith("SYNB_") or (
+            construction_year is not None and construction_year >= 2025
+        )
+        is_new = _bool(new) if new else next(iter(new_flags), inferred_new)
+        dwelling_count = _value(metadata, _DWELLINGS) or _value(row, _DWELLINGS)
+        household_count = hh.get("households", 0)
+        if dwelling_count:
+            dwellings = int(dwelling_count)
+            dwelling_source = "building_inventory"
+        elif household_count:
+            dwellings = len(hh["dwellings"]) or household_count
+            dwelling_source = "matched_households"
+        else:
+            dwellings = 1
+            dwelling_source = "unmatched_single_dwelling_proxy"
+        if dwellings < 1:
+            raise ValueError(f"nonpositive dwelling count for EGID {egid}")
+        dwelling_class = (
+            "SFH" if dwellings == 1 else
+            "MFH_small" if dwellings <= 6 else
+            "MFH_medium" if dwellings <= 15 else
+            "MFH_large"
+        )
+        x = float(_value(metadata, _X) or _value(row, _X))
+        y = float(_value(metadata, _Y) or _value(row, _Y))
+        heating = row["heatingSystem"].strip()
+        if not heating:
+            raise ValueError(f"missing heatingSystem for EGID {egid}")
+        area_era_raw = _value(metadata, _AREA_ERA) or _value(row, _AREA_ERA)
+        roof_solar_raw = _value(metadata, _ROOF_SOLAR) or _value(row, _ROOF_SOLAR)
+        population.append({
+            "egid": egid,
+            "x": x, "y": y,
+            "grid_x": math.floor(x / 250), "grid_y": math.floor(y / 250),
+            "is_new_build": is_new,
+            "construction_year": construction_year,
+            "matched_household_count": household_count,
+            "dwelling_count": dwellings,
+            "dwelling_count_source": dwelling_source,
+            "dwelling_class": dwelling_class,
+            "raw_heating_system": heating,
+            "heatingSystem": heating if heating in {"HeatPump", "DistrictHeating"} else "Other",
+            "pvAdopted": _bool(row["pvAdopted"]),
+            "area_era_m2_observed": float(area_era_raw) if area_era_raw else None,
+            "area_roof_solar_m2_observed": float(roof_solar_raw) if roof_solar_raw else None,
+        })
+    return population
+
+
+def _stratum(row: dict) -> tuple:
+    return tuple(row[field] for field in STRATUM_FIELDS)
+
+
+def stratified_sample(
+    population: Sequence[dict],
+    n: int = 480,
+    *,
+    seed: int = 0,
+    hp_oversampling: float = 2.0,
+    min_per_stratum: int = 1,
+) -> list[dict[str, Any]]:
+    """Draw SRS without replacement within each stratum and attach HT weights.
+
+    Grid cells are retained for spatial diagnostics. They are finer than the
+    sample budget allows for strata with positive inclusion probabilities.
+    """
+    if not math.isfinite(hp_oversampling) or hp_oversampling <= 0:
+        raise ValueError("hp_oversampling must be finite and positive")
+    if min_per_stratum < 1 or not 1 <= n <= len(population):
+        raise ValueError("expected a positive stratum floor and sample size within the population")
+    strata = defaultdict(list)
+    if len({row["egid"] for row in population}) != len(population):
+        raise ValueError("population EGIDs must be unique")
+    for row in sorted(population, key=lambda row: row["egid"]):
+        strata[_stratum(row)].append(row)
+    keys = sorted(strata)
+    sizes = {key: len(strata[key]) for key in keys}
+    allocation = {key: min(min_per_stratum, sizes[key]) for key in keys}
+    floor = sum(allocation.values())
+    if floor > n:
+        raise ValueError(f"sample size {n} cannot cover the {floor}-building stratum floor")
+
+    # Capped highest-averages apportionment after the guaranteed floor.
+    # Each extra draw reduces that stratum's priority until it is exhausted.
+    weights = {
+        key: sizes[key] * (hp_oversampling if key[2] == "HeatPump" else 1.0)
+        for key in keys
+    }
+    queue = [(-weights[key] / (allocation[key] + 1), key)
+             for key in keys if allocation[key] < sizes[key]]
+    heapq.heapify(queue)
+    for _ in range(n - floor):
+        _, key = heapq.heappop(queue)
+        allocation[key] += 1
+        if allocation[key] < sizes[key]:
+            heapq.heappush(queue, (-weights[key] / (allocation[key] + 1), key))
+
+    rng = random.Random(seed)
+    sample = []
+    for key in keys:
+        size, draws = sizes[key], allocation[key]
+        for row in rng.sample(strata[key], draws):
+            sample.append(dict(row, N_h=size, n_h=draws, pi_h=draws / size, w_h=size / draws))
+    return sorted(sample, key=lambda row: row["egid"])
+
+
+@lru_cache(maxsize=1)
+def _mass_priors() -> dict:
+    return geak_priors()
+
+
+def assign_proxy_thermal_parameters(building: dict, *, thermal_seed: int = 0) -> dict:
+    """Assign a QBuildings era loss proxy and a GEAK2009 mass draw per building."""
+    kind = building["dwelling_class"]
+    year = building["construction_year"]
+    proxy_year = year if year is not None else (2025 if building["is_new_build"] else 1985)
+    raw_period = next(period for period, end in zip(
+        QB_ERA_H_SIGNATURE_KW_M2_K, _QB_PERIOD_END, strict=True
+    ) if proxy_year <= end)
+    geak_period, _ = normalize_period(raw_period)
+    geak_kind = "SFH" if kind == "SFH" else "MFH"
+    priors = _mass_priors()[geak_kind, geak_period]["probabilities"]
+    _, mass_class = draw_mass_class(
+        priors, thermal_seed=thermal_seed, realization_id="herus2050",
+        canonical_building=building["egid"],
+    )
+    obs_area = building.get("area_era_m2_observed")
+    if obs_area is not None and math.isfinite(float(obs_area)) and float(obs_area) > 0.0:
+        area = float(obs_area)
+        area_source = "building_inventory_era"
+    else:
+        area = _AREA_PER_DWELLING_M2[kind] * building["dwelling_count"]
+        area_source = "dwelling_class_proxy"
+    obs_roof = building.get("area_roof_solar_m2_observed")
+    if obs_roof is not None and math.isfinite(float(obs_roof)) and float(obs_roof) >= 0.0:
+        roof_solar_m2 = float(obs_roof)
+        roof_source = "building_inventory_sonnendach"
+    else:
+        roof_solar_m2 = _ROOF_SOLAR_PER_DWELLING_M2[kind] * building["dwelling_count"]
+        roof_source = "dwelling_class_proxy"
+    ua = 1000.0 * QB_ERA_H_SIGNATURE_KW_M2_K[raw_period] * area
+    capacity = specific_capacity(mass_class, "geak2009") * area
+    emitter = "underfloor" if building["is_new_build"] else "radiator"
+    split = build_iso_2r2c_params(area, ua, capacity, emitter_kind=emitter)
+    reversible = building["heatingSystem"] == "HeatPump"
+    return dict(
+        building,
+        area_m2=area, area_source=area_source,
+        area_roof_solar_m2=roof_solar_m2, roof_solar_source=roof_source,
+        ua_W_K=ua, c_J_K=capacity,
+        construction_era=raw_period, construction_year_proxy=proxy_year,
+        mass_class=mass_class, emitter_kind=emitter,
+        cooling_enabled=reversible,
+        cooling_capacity_W=30.0 * area if reversible else 0.0,
+        cooling_cop=3.0,
+        thermal_parameter_source="herus_proxy_qbuildings_geak2009",
+        **split.model_dump(),
+    )
+
+
+def validate_sample(population: Sequence[dict], sample: Sequence[dict]) -> dict:
+    """Compare known frame totals with their Horvitz–Thompson estimates."""
+    measures = {
+        "buildings": lambda r: 1,
+        "matched_households": lambda r: r["matched_household_count"],
+        "dwellings": lambda r: r["dwelling_count"],
+        "new_buildings": lambda r: r["is_new_build"],
+        "pv_buildings": lambda r: r["pvAdopted"],
+    }
+    for heating in ("HeatPump", "DistrictHeating", "Other"):
+        measures[heating] = lambda r, heating=heating: r["heatingSystem"] == heating
+    for kind in _AREA_PER_DWELLING_M2:
+        measures[kind] = lambda r, kind=kind: r["dwelling_class"] == kind
+    totals = {}
+    for name, measure in measures.items():
+        truth = sum(measure(row) for row in population)
+        estimate = math.fsum(row["w_h"] * measure(row) for row in sample)
+        totals[name] = {"population": truth, "weighted": estimate, "error": estimate - truth}
+    population_sizes = Counter(map(_stratum, population))
+    sample_sizes = Counter(map(_stratum, sample))
+    return {
+        "population_n": len(population),
+        "sample_n": len(sample),
+        "population_grid_cells": len({(r["grid_x"], r["grid_y"]) for r in population}),
+        "sample_grid_cells": len({(r["grid_x"], r["grid_y"]) for r in sample}),
+        "population_unmatched_buildings": sum(not r["matched_household_count"] for r in population),
+        "totals": totals,
+        "strata": [
+            {**dict(zip(STRATUM_FIELDS, key)), "N_h": size, "n_h": sample_sizes[key]}
+            for key, size in sorted(population_sizes.items())
+        ],
+    }
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--herus-root", type=Path, default=Path("HERUS_ABM_data"))
+    parser.add_argument("--growth", choices=("1pct", "2pct"), default="1pct")
+    parser.add_argument("--scenario", choices=("TE", "M1M2M3"), default="M1M2M3")
+    parser.add_argument("--herus-seed", type=int, default=20000, help="seed in the HERUS snapshot")
+    parser.add_argument("--seed", type=int, default=0, help="building sample random seed")
+    parser.add_argument("--thermal-seed", type=int, default=0, help="building mass-class random seed")
+    parser.add_argument("--n", type=int, default=480)
+    parser.add_argument("--hp-oversampling", type=float, default=2.0)
+    parser.add_argument("--min-per-stratum", type=int, default=1)
+    parser.add_argument("--buildings-table", type=Path, help="replacement snapshot or building inventory")
+    parser.add_argument("--households-table", type=Path)
+    parser.add_argument("--output-csv", type=Path, default=Path("herus_sample.csv"))
+    parser.add_argument("--validation-json", type=Path, default=Path("herus_sample_validation.json"))
+    args = parser.parse_args(argv)
+    population = load_herus_population(
+        args.herus_root, growth=args.growth, scenario=args.scenario,
+        herus_seed=args.herus_seed, buildings_table=args.buildings_table,
+        households_table=args.households_table,
+    )
+    draw = stratified_sample(
+        population, args.n, seed=args.seed, hp_oversampling=args.hp_oversampling,
+        min_per_stratum=args.min_per_stratum,
+    )
+    sample = [assign_proxy_thermal_parameters(row, thermal_seed=args.thermal_seed) for row in draw]
+    validation = validate_sample(population, sample)
+    validation["design"] = {
+        "growth": args.growth, "scenario": args.scenario, "herus_seed": args.herus_seed,
+        "sample_seed": args.seed, "thermal_seed": args.thermal_seed,
+        "hp_oversampling": args.hp_oversampling, "min_per_stratum": args.min_per_stratum,
+        "buildings_table_override": str(args.buildings_table) if args.buildings_table else None,
+    }
+    args.output_csv.parent.mkdir(parents=True, exist_ok=True)
+    args.validation_json.parent.mkdir(parents=True, exist_ok=True)
+    with args.output_csv.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(sample[0]))
+        writer.writeheader()
+        writer.writerows(sample)
+    args.validation_json.write_text(json.dumps(validation, indent=2) + "\n", encoding="utf-8")
+
+
+if __name__ == "__main__":
+    main()
