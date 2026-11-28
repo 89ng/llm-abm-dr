@@ -564,13 +564,16 @@ async def run_closed_loop(
     behavior_source: BehaviorSource | None = None,
     trace_names: set[str] | None = None,
     checkpoint_interval_ticks: int = 1,
+    step_observer: Any = None,
 ) -> dict[str, Any]:
     """Execute the closed loop over ``scenario.horizon_s`` and write artifacts.
 
     Returns the ``status.json`` payload. All trace JSONL files, the manifest
     and the checkpoint live under ``run_dir`` (``outputs/<run_id>``).
     An injected behavior source owns input replay. Callers can restrict
-    written traces and checkpoint cadence for paired offline runs. Normal
+    written traces and checkpoint cadence for paired offline runs. An optional
+    synchronous observer receives each committed physics result and DR manager
+    before the next boundary is processed. Normal
     completion and a configured early stop always write a checkpoint.
     """
     if checkpoint_interval_ticks < 1:
@@ -699,7 +702,9 @@ async def run_closed_loop(
         # companion controls live here, not inside any strategy (M6)
         dr_mgr = DRSessionManager(run_id)
         person_hh = {p.person_id: p.household_id for p in scenario.persons}
-        wiring_dr_events = wiring.get("dr_events") or []
+        wiring_dr_events = wiring.get("dr_events")
+        if wiring_dr_events is None:
+            wiring_dr_events = []
 
         # Interval boundaries (spec: DR arrivals, event times and control
         # expiries must split the integration interval — review A D11).
@@ -1028,6 +1033,8 @@ async def run_closed_loop(
             result: StepResult = backend.step(
                 bstate, dt_eff, weather_slice, frame, controls)
             emit("step_results", result)
+            if step_observer is not None:
+                step_observer(result, dr_mgr)
 
             # 7. comfort over completed segments only
             nxt = result.next_state.households
