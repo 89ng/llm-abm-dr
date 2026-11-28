@@ -5,6 +5,7 @@
 
 - 交接与规格：`docs/handoff/`（入口 00_START_HERE.md）
 - 安装与运行：`docs/INSTALL.md`
+- 独立屋顶光伏小时模拟：[模块交接与下游接口](docs/handoff/20_HOURLY_PV_HANDOFF.md) · [英文运行说明](docs/PV.md)
 - 来源固定：`docs/SOURCES.md`
 - 进度与决策：`docs/progress/`
 

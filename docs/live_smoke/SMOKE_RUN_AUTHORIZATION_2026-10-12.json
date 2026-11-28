@@ -1,0 +1,151 @@
+{
+  "record_type": "smoke_handoff_not_executable_config",
+  "date": "2026-10-12",
+  "accepted_baseline": {
+    "main": "c105cf2",
+    "vendor": "e3479ee"
+  },
+  "service": {
+    "provider": "rcp_aiaas",
+    "unit_declared": "ETHOS",
+    "pool_declared": "Basic",
+    "key_usage_declared": "Personal",
+    "base_url": "https://inference.rcp.epfl.ch/v1",
+    "model": "Qwen/Qwen3.6-35B-A3B-fp8",
+    "concurrency": 1,
+    "rpm_limit": null,
+    "tpm_limit": null
+  },
+  "credentials": {
+    "file": "/home/zhang/llm_abm/llm_abm_smoke_apikey.txt",
+    "env_name": "RCP_API_KEY",
+    "authentication_passed": true,
+    "target_model_listed": true,
+    "pool_verified_by_api": false
+  },
+  "user_confirmed_limits": {
+    "max_request_attempts": 200,
+    "max_inference_run_wall_seconds": 1800
+  },
+  "user_confirmed_personas": {
+    "source": "/home/zhang/llm_abm/data/local/raw/personas/agentsV3.json",
+    "source_ids": [
+      "1",
+      "2"
+    ],
+    "variant": "original",
+    "approved_destination": "EPFL RCP",
+    "stage_a": "synthetic_only"
+  },
+  "usage_so_far": {
+    "authentication_http_requests": 1,
+    "inference_http_attempts": 25,
+    "successful_model_requests": 24,
+    "expected_http_error_requests": 1,
+    "total_attempts_including_auth": 26,
+    "input_tokens_provider_reported": 12204,
+    "output_tokens_provider_reported": 4050,
+    "input_tokens_estimated_unknown": 103,
+    "output_tokens_estimated_unknown": 16,
+    "input_tokens_accounted": 12307,
+    "output_tokens_accounted": 4066,
+    "remaining_request_attempts": 174,
+    "ledger_path": "/home/zhang/llm_abm/outputs/live_smoke_round1/budget_state.json",
+    "wall_started_at": 1791829431.1225936,
+    "current_window_record": "/home/zhang/llm_abm/outputs/live_smoke_round1/stage_c_window_20261013.json",
+    "cumulative_consumption_preserved": true
+  },
+  "execution_gate": "C-01/C-02 offline fixes accepted on d3377d3 + vendor2cf86db. No further implementation blocker found in this review. Next step is a fresh same-scale 2-person/12-tick real verification on the repaired version, then a staged duration expansion if it passes. The earlier real C record remains historical; no new live execution has occurred in this review. Preserve cumulative usage and record any newly authorized wall-clock window.",
+  "profile_interface_requested": {
+    "cli_option": "--api-call-profile",
+    "values": [
+      "original",
+      "llm-abm-smoke"
+    ],
+    "default": "original",
+    "implemented": true,
+    "verified_at_main": "0f8bcca"
+  },
+  "note": "Authorized original persona IDs 1 and 2 have now both been sent to EPFL RCP in stage C. This is handoff metadata without credentials, not executable configuration. The user instructed Codex to start stage C directly; a new 1800-second execution window was recorded separately while preserving all prior consumption.",
+  "prior_token_hard_limits_superseded": {
+    "max_input_tokens": 1000000,
+    "max_output_tokens": 100000,
+    "scope": "Earlier smoke hard-limit proposal; superseded by user-approved free-pool monitoring plan on 2026-10-12"
+  },
+  "token_monitoring": {
+    "input_warning_tokens": 1000000,
+    "output_warning_tokens": 100000,
+    "enforcement": "warn",
+    "reference_cost": "informational; not a Basic-pool stop criterion",
+    "formal_experiment": "separate configuration; do not inherit smoke totals"
+  },
+  "shared_dr_repair": {
+    "status": "accepted at 0a654f3 after independent WSL offline review on 2026-10-13",
+    "handoff": "/home/zhang/llm_abm/docs/handoff/12_M6_SHARED_DR_REPAIR_PROMPT.md",
+    "source_report": "/home/zhang/llm_abm/docs/reviews/REVIEW_2026-10-12_PARAMETERIZED_READINESS.md",
+    "runtime_configuration_change_pending": false,
+    "acceptance_report": "/home/zhang/llm_abm/docs/reviews/REVIEW_2026-10-13_SHARED_DR_ROUND3.md",
+    "accepted_main": "0a654f39e01dcfbb0ed2c9cc9bcb8a6596599a92"
+  },
+  "executed_stages": {
+    "A": {
+      "main": "21e9028",
+      "profile": "llm-abm-smoke",
+      "input_scope": "synthetic only",
+      "http_attempts": 5,
+      "verdict": "basic capabilities passed; thinking parameter accepted, effect unknown",
+      "record": "/home/zhang/llm_abm/outputs/live_smoke_round1/stage_a_execution_record.json"
+    },
+    "B": {
+      "main": "21e9028",
+      "profile": "llm-abm-smoke",
+      "persona_source_ids": [
+        "1"
+      ],
+      "ticks": 3,
+      "dr_events": false,
+      "http_attempts": 4,
+      "verdict": "completed; model chose hold",
+      "record": "/home/zhang/llm_abm/outputs/live_smoke_round1/stage_b_execution_record.json"
+    },
+    "C": {
+      "executed": true,
+      "main": "0a654f39e01dcfbb0ed2c9cc9bcb8a6596599a92",
+      "profile": "llm-abm-smoke",
+      "persona_source_ids": [
+        "1",
+        "2"
+      ],
+      "ticks": 12,
+      "dr_events": true,
+      "http_attempts": 16,
+      "runtime_status": "completed",
+      "independent_verdict": "needs_fixes: AS1 decision-cycle request identity and DR phase-valid action menu",
+      "record": "/home/zhang/llm_abm/outputs/live_smoke_round1/stage_c_execution_record.json",
+      "review": "/home/zhang/llm_abm/docs/reviews/REVIEW_2026-10-13_STAGE_C_LIVE_PILOT.md",
+      "repair_prompt": "/home/zhang/llm_abm/docs/handoff/14_STAGE_C_AS1_LIFECYCLE_REPAIR_PROMPT.md",
+      "follow_up_fix_acceptance": "/home/zhang/llm_abm/docs/reviews/REVIEW_2026-10-13_STAGE_C_FIX_ACCEPTANCE.md"
+    }
+  },
+  "execution_windows": [
+    {
+      "stage": "C",
+      "authorization": "User directly instructed Codex to start stage C on 2026-10-13 Asia/Shanghai",
+      "wall_seconds": 1800,
+      "record": "/home/zhang/llm_abm/outputs/live_smoke_round1/stage_c_window_20261013.json",
+      "previous_ledger_backup": "/home/zhang/llm_abm/outputs/live_smoke_round1/budget_state_before_stage_c_20261013.json",
+      "prior_attempts": 10,
+      "attempts_after": 26
+    }
+  ],
+  "stage_c_fix_acceptance": {
+    "status": "accepted_offline",
+    "main": "d3377d3cd949f01164fca8371cca38d7ac3a89a7",
+    "vendor": "2cf86dbbe951e56fee6f30625e26af3d492874a1",
+    "date": "2026-10-13",
+    "report": "/home/zhang/llm_abm/docs/reviews/REVIEW_2026-10-13_STAGE_C_FIX_ACCEPTANCE.md",
+    "full_suite": "641 passed",
+    "preflight": "17 ok / 0 failed",
+    "live_execution_on_this_version": false
+  }
+}

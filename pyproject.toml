@@ -18,6 +18,10 @@ building-matching = ["pyproj>=3.6,<4", "shapely>=2,<3"]
 dev = [
     "pytest==8.3.3",
 ]
+pv = [
+    "pandas>=2.1,<3",
+    "pvlib>=0.13,<1",
+]
 
 [project.scripts]
 urban-energy = "urban_energy.__main__:main"

@@ -37,3 +37,8 @@ outputs
 
 # Local smoke credential supplied by project owner
 /llm_abm_smoke_apikey.txt
+
+# External partner / colleague datasets & subpackages (kept local on disk)
+HERUS_ABM_data/
+PopSynth-main/
+household_energy_simulator/
