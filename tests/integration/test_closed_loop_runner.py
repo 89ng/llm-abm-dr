@@ -459,3 +459,33 @@ def test_policy_failure_surfaces_as_degraded(tmp_path):
     with pytest.raises(RuntimeError, match="as1_offer_exhausted"):
         _run(tmp_path, wiring_halt, name="halt",
              policy=FailingPolicy())
+
+
+def test_paired_appliance_replay_couples_sensible_watts_and_meters_separately(tmp_path):
+    import numpy as np
+
+    from urban_energy.study.joint_thermal import Candidate, ReplaySource
+
+    scenario = ScenarioConfig.model_validate(_scenario_dict()).model_copy(
+        update={"horizon_s": 900})
+    replay = {
+        "ordinary": np.array([[100.0, 10.0, 1.0, 0.0]]),
+        "shifted": np.array([[100.0, 60.0, 1.0, 0.0]]),
+    }
+    result = {}
+    for variant in replay:
+        run_dir = tmp_path / variant
+        status = asyncio.run(run_closed_loop(
+            scenario=scenario, wiring=_wiring(), run_dir=run_dir,
+            config_dir=tmp_path, repo_root=REPO,
+            behavior_source=ReplaySource(replay, {"h001": Candidate(variant, "none")}),
+            trace_names={"step_results"}, checkpoint_interval_ticks=100,
+        ))
+        assert status["status"] == "completed"
+        assert json.loads((run_dir / "checkpoint.json").read_text())["elapsed_s"] == 900
+        assert {p.name for p in (run_dir / "trace").iterdir()} == {"step_results.jsonl"}
+        result[variant] = _trace(run_dir, "step_results")[0]["households"][0]
+    ordinary, shifted = result["ordinary"], result["shifted"]
+    assert ordinary["non_hvac_electricity_kWh"] == shifted["non_hvac_electricity_kWh"]
+    assert shifted["internal_and_solar_gain_W_avg"] - ordinary["internal_and_solar_gain_W_avg"] == 50
+    assert ordinary["thermal_delivered_kWh"] - shifted["thermal_delivered_kWh"] == pytest.approx(50 / 12_000)

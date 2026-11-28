@@ -22,6 +22,7 @@ class HouseholdBehavior(ContractModel):
     occupancy_semantics: OccupancySemantics | None = None
 
     non_hvac_electric_power_W: float | None = None
+    non_hvac_sensible_gain_W: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     appliance_states: dict[str, float] | None = None
     authoritative_power: str | None = None  # "aggregate" | "appliance_states"
 

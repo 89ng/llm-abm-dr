@@ -51,6 +51,7 @@ from ..thermal.backend import ThermalBackend, initial_state_from_scenario
 from ..thermal.ventilation import ExtraVentilationSchedule
 from .action_resolver import ActionResolverSkeleton, batch_matches_snapshot
 from .dr_session import DRSessionManager
+from ..contracts.protocols import BehaviorSource
 from .sources import make_behavior_source
 
 
@@ -560,12 +561,20 @@ async def run_closed_loop(
     max_ticks: int | None = None,
     policy: Any = None,
     live: bool = False,
+    behavior_source: BehaviorSource | None = None,
+    trace_names: set[str] | None = None,
+    checkpoint_interval_ticks: int = 1,
 ) -> dict[str, Any]:
     """Execute the closed loop over ``scenario.horizon_s`` and write artifacts.
 
     Returns the ``status.json`` payload. All trace JSONL files, the manifest
     and the checkpoint live under ``run_dir`` (``outputs/<run_id>``).
+    An injected behavior source owns input replay. Callers can restrict
+    written traces and checkpoint cadence for paired offline runs. Normal
+    completion and a configured early stop always write a checkpoint.
     """
+    if checkpoint_interval_ticks < 1:
+        raise ValueError("checkpoint_interval_ticks must be positive")
     run_dir.mkdir(parents=True, exist_ok=True)
     trace_dir = run_dir / "trace"
     trace_dir.mkdir(exist_ok=True)
@@ -573,6 +582,8 @@ async def run_closed_loop(
     streams: dict[str, Any] = {}
 
     def emit(name: str, obj: Any) -> None:
+        if trace_names is not None and name not in trace_names:
+            return
         fh = streams.get(name)
         if fh is None:
             fh = open(trace_dir / f"{name}.jsonl",
@@ -626,8 +637,10 @@ async def run_closed_loop(
     comfort.reset(comfort_profiles)
 
     resolver = ActionResolverSkeleton()
-    source = make_behavior_source(
-        wiring.get("source"), scenario, config_dir, repo_root)
+    source = behavior_source
+    if source is None:
+        source = make_behavior_source(
+            wiring.get("source"), scenario, config_dir, repo_root)
     source.reset(scenario)
 
     owns_policy = policy is None
@@ -1094,44 +1107,50 @@ async def run_closed_loop(
                                     resid, tick, hh.household_id)
 
             # 9. atomic checkpoint of the completed interval
-            cp = {
-                "schema_version": CONTRACT_VERSION,
-                "run_id": run_id, "tick": tick, "elapsed_s": t + dt_eff,
-                "completed_s": t + dt_eff,
-                "policy_clock_s": t + dt_eff,
-                "snapshot_id": f"{run_id}:{tick + 1}",
-                "thermal_backend": backend.snapshot(),
-                "comfort_evaluator": comfort.snapshot(),
-                "comfort_map": {pid: cs.model_dump(mode="json")
-                                for pid, cs in comfort_map.items()},
-                "resident_policy": policy.snapshot(),
-                "behavior_source": source.snapshot(),
-                "action_resolver": resolver.snapshot(),
-                "dr_sessions": dr_mgr.snapshot(),
-                "control_expiries_s": sorted(control_expiries),
-                "last_completed_delta_s": dt_eff,
-                "weather": weather_provider.describe(),
-                "first_failure": first_failure,
-                "live": ({
-                    "api_call_profile": live_ctx["api_call_profile"],
-                    "effective_request_config": _live_request_config(
-                        policy, live_ctx),
-                    "live_budget": live_ctx["budget"].snapshot(),
-                } if live_ctx is not None else None),
-                "last_outcomes": {
-                    pid: o.model_dump(mode="json")
-                    for pid, o in last_outcomes.items()},
-            }
-            if ventilation_sha256 is not None:
-                cp["extra_ventilation_sha256"] = ventilation_sha256
-            _write_checkpoint(run_dir, cp)
-            emit("checkpoints", {
-                "tick": tick + 1, "elapsed_s": t + dt_eff, "path": "checkpoint.json",
-                "snapshot_id": cp["snapshot_id"],
-                "components": ["thermal_backend", "comfort_evaluator",
-                               "resident_policy", "behavior_source",
-                               "action_resolver", "dr_sessions"],
-            })
+            should_checkpoint = (
+                (tick + 1) % checkpoint_interval_ticks == 0
+                or t + dt_eff >= horizon
+                or (max_ticks is not None and step_count + 1 >= max_ticks)
+            )
+            if should_checkpoint:
+                cp = {
+                    "schema_version": CONTRACT_VERSION,
+                    "run_id": run_id, "tick": tick, "elapsed_s": t + dt_eff,
+                    "completed_s": t + dt_eff,
+                    "policy_clock_s": t + dt_eff,
+                    "snapshot_id": f"{run_id}:{tick + 1}",
+                    "thermal_backend": backend.snapshot(),
+                    "comfort_evaluator": comfort.snapshot(),
+                    "comfort_map": {pid: cs.model_dump(mode="json")
+                                    for pid, cs in comfort_map.items()},
+                    "resident_policy": policy.snapshot(),
+                    "behavior_source": source.snapshot(),
+                    "action_resolver": resolver.snapshot(),
+                    "dr_sessions": dr_mgr.snapshot(),
+                    "control_expiries_s": sorted(control_expiries),
+                    "last_completed_delta_s": dt_eff,
+                    "weather": weather_provider.describe(),
+                    "first_failure": first_failure,
+                    "live": ({
+                        "api_call_profile": live_ctx["api_call_profile"],
+                        "effective_request_config": _live_request_config(
+                            policy, live_ctx),
+                        "live_budget": live_ctx["budget"].snapshot(),
+                    } if live_ctx is not None else None),
+                    "last_outcomes": {
+                        pid: o.model_dump(mode="json")
+                        for pid, o in last_outcomes.items()},
+                }
+                if ventilation_sha256 is not None:
+                    cp["extra_ventilation_sha256"] = ventilation_sha256
+                _write_checkpoint(run_dir, cp)
+                emit("checkpoints", {
+                    "tick": tick + 1, "elapsed_s": t + dt_eff, "path": "checkpoint.json",
+                    "snapshot_id": cp["snapshot_id"],
+                    "components": ["thermal_backend", "comfort_evaluator",
+                                   "resident_policy", "behavior_source",
+                                   "action_resolver", "dr_sessions"],
+                })
 
             last_completed_delta = dt_eff
             prev_snapshot = snapshot_id

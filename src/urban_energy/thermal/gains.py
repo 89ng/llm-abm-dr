@@ -105,6 +105,9 @@ def household_gains(
         flags.append("negative_non_hvac_power_clipped")
         power_W = 0.0
     appliance_heat = power_W * gains_cfg.non_hvac_heat_fraction
+    if hb.non_hvac_sensible_gain_W is not None:
+        appliance_heat = hb.non_hvac_sensible_gain_W
+        flags.append("explicit_non_hvac_sensible_gain")
 
     solar = _solar(params, solar_gain_W)
 

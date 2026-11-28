@@ -680,6 +680,8 @@ class DRSessionManager:
                 "control_state": p.control_state,
                 "restore_state": p.restore_state,
                 "restore_attempts": p.restore_attempts,
+                "owns_room_target": p.apply_rid is not None
+                and self._hh_owner.get(p.household_id) == p.apply_rid,
             }
             for (pid, eid), p in sorted(self.parts.items())
         }
