@@ -5,7 +5,7 @@ not integrated energy. See docs/handoff/03_SHARED_CONTRACT.md.
 """
 from __future__ import annotations
 
-from pydantic import Field, model_validator
+from pydantic import Field, SerializerFunctionWrapHandler, model_serializer, model_validator
 
 from .base import ContractModel, Envelope
 from .enums import OccupancySemantics, SourceKind
@@ -31,6 +31,13 @@ class HouseholdBehavior(ContractModel):
 
     quality_flags: list[str] = Field(default_factory=list)
     mapping_provenance: str | None = None
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, serialize: SerializerFunctionWrapHandler):
+        payload = serialize(self)
+        if self.non_hvac_sensible_gain_W is None:
+            payload.pop("non_hvac_sensible_gain_W", None)
+        return payload
 
     @model_validator(mode="after")
     def _occupancy_consistency(self) -> "HouseholdBehavior":

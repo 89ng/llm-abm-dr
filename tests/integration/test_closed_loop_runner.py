@@ -479,11 +479,14 @@ def test_paired_appliance_replay_couples_sensible_watts_and_meters_separately(tm
             scenario=scenario, wiring=_wiring(), run_dir=run_dir,
             config_dir=tmp_path, repo_root=REPO,
             behavior_source=ReplaySource(replay, {"h001": Candidate(variant, "none")}),
-            trace_names={"step_results"}, checkpoint_interval_ticks=100,
+            trace_names={"step_results", "behavior_frames"}, checkpoint_interval_ticks=100,
         ))
         assert status["status"] == "completed"
         assert json.loads((run_dir / "checkpoint.json").read_text())["elapsed_s"] == 900
-        assert {p.name for p in (run_dir / "trace").iterdir()} == {"step_results.jsonl"}
+        assert {p.name for p in (run_dir / "trace").iterdir()} == {
+            "step_results.jsonl", "behavior_frames.jsonl",
+        }
+        assert _trace(run_dir, "behavior_frames")[0]["households"][0]["non_hvac_sensible_gain_W"] == replay[variant][0, 1]
         result[variant] = _trace(run_dir, "step_results")[0]["households"][0]
     ordinary, shifted = result["ordinary"], result["shifted"]
     assert ordinary["non_hvac_electricity_kWh"] == shifted["non_hvac_electricity_kWh"]
