@@ -437,7 +437,8 @@ def run(appliance_dir, thermal_dir, output_dir):
             row["target_limitation"] = status
         summary_fields = ("achieved_kwh", "achieved_pct_baseline", "deficit_kwh", "overshoot_kwh",
                           "private_wet_reduction_kwh", "hvac_electric_reduction_kwh",
-                          "gross_recovery_increment_kwh", "event_added_occupied_cold_kh",
+                          "gross_recovery_increment_kwh", "gross_event_plus_recovery_reduction_kwh",
+                          "event_added_occupied_cold_kh",
                           "event_added_occupied_hot_kh", "total_chores_completion_delay_min")
         for arm, item in (("voluntary", voluntary), ("target", choice)):
             metrics = outcome_metrics(baseline, item, target) if item is not None else {}
@@ -499,6 +500,7 @@ def report(rows):
                          ("Sum of household deficits, kWh", "deficit_kwh"),
                          ("Sum of household overshoots, kWh", "overshoot_kwh"),
                          ("72-hour recovery increment, kWh", "gross_recovery_increment_kwh"),
+                         ("Event plus recovery net reduction, kWh", "gross_event_plus_recovery_reduction_kwh"),
                          ("Total chores completion delay, min", "total_chores_completion_delay_min")):
         totals = [sum(row[f"{arm}_{field}"] for row in applicable) for arm in ("target", "voluntary")]
         lines.append(f"| {label} | {totals[0]:.2f} | {totals[1]:.2f} |")
@@ -523,9 +525,9 @@ def report(rows):
         f"{len(wet_opportunities)} of {len(rows)} households had a feasible private wet-load option "
         f"that reduced event electricity. {no_qualifier} had no qualifying private cycle group and "
         f"{blocked} had qualifying groups that were blocked by the replayed constraints. "
-        f"Across private cycle groups, {causes['already_running_or_chain_started']} were already underway, "
-        f"{causes['overall_stated_refusal']} were blocked by stated refusal and "
-        f"{causes['no_awake_slot_within_delay_and_horizon']} had no awake slot within the allowed delay and horizon.", "",
+        f"The private group ledger records {causes['already_running_or_chain_started']} already underway, "
+        f"{causes['overall_stated_refusal']} blocked by stated refusal and "
+        f"{causes['no_awake_slot_within_delay_and_horizon']} with no awake slot within the allowed delay and horizon.", "",
         "## Household outcomes", "",
         "Values separated by `/` are coordinated first and voluntary second. Event cold and hot "
         "changes are signed, so a negative value shows lower occupied exposure than baseline.", "",
