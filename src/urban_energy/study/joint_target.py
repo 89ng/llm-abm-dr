@@ -6,7 +6,7 @@ import argparse
 import csv
 import hashlib
 import json
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -518,11 +518,14 @@ def report(rows):
     wet_opportunities = [row for row in rows if row["max_private_wet_opportunity_kwh"] > EPS]
     no_qualifier = sum(row["private_wet_qualifying_groups"] == 0 for row in rows)
     blocked = sum(row["private_wet_menu_status"] == "qualifying_groups_blocked" for row in rows)
+    causes = Counter(status for row in rows for status in json.loads(row["private_wet_group_statuses_json"]).values())
     lines.extend([
         f"{len(wet_opportunities)} of {len(rows)} households had a feasible private wet-load option "
         f"that reduced event electricity. {no_qualifier} had no qualifying private cycle group and "
         f"{blocked} had qualifying groups that were blocked by the replayed constraints. "
-        "A cycle or chain already underway before 17:00 remains in its observed schedule.", "",
+        f"Across private cycle groups, {causes['already_running_or_chain_started']} were already underway, "
+        f"{causes['overall_stated_refusal']} were blocked by stated refusal and "
+        f"{causes['no_awake_slot_within_delay_and_horizon']} had no awake slot within the allowed delay and horizon.", "",
         "## Household outcomes", "",
         "Values separated by `/` are coordinated first and voluntary second. Event cold and hot "
         "changes are signed, so a negative value shows lower occupied exposure than baseline.", "",
