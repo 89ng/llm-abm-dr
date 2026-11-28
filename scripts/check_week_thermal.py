@@ -19,6 +19,15 @@ def check_case(directory):
     profiles = json.loads((directory / "households.json").read_text())
     metadata = next(iter(profiles.values()))
     season, replicate = directory.parent.name, directory.name
+    replay_path, = [path for path in complete["input_sha256"] if Path(path).name == "baseline.npz"]
+    with np.load(replay_path, allow_pickle=False) as replay:
+        raw_values = replay["values"]
+        raw_hids = replay["household_id"].tolist()
+        raw_stamps = replay["timestamps"].tolist()
+        assert replay["channels"].tolist() == [
+            "private_meter_w", "outside_meter_w", "private_gain_w", "outside_gain_w",
+            "occupancy", "sleeping",
+        ]
     report = []
     for arm in ARMS:
         with np.load(directory / f"{arm}.npz", allow_pickle=False) as bundle:
@@ -26,11 +35,18 @@ def check_case(directory):
             stamps = bundle["timestamps"].tolist()
             values = bundle["values"]
             five = bundle["comfort5m_values"]
+            weather = bundle["weather_outdoor_c"]
             assert bundle["channels"].tolist() == list(CHANNELS)
             assert bundle["comfort5m_channels"].tolist() == list(COMFORT_CHANNELS)
         if arm == "baseline":
             base, base_stamps, base_hids = values, stamps, hids
+            base_weather = weather
+            raw = raw_values[[raw_hids.index(hid) for hid in hids]]
+            assert stamps == raw_stamps
+            assert np.array_equal(values[:, :, :4], raw[:, :, :4] / 4000)
+            assert np.array_equal(values[:, :, 9], raw[:, :, 4] / 4)
         assert (hids, stamps) == (base_hids, base_stamps)
+        assert np.array_equal(weather, base_weather)
         assert values.shape == (16, HORIZON, len(CHANNELS))
         assert five.shape == (16, (HORIZON - PRE) * 3, len(COMFORT_CHANNELS))
         assert np.array_equal(values[:, :PRE], base[:, :PRE], equal_nan=True)
@@ -56,13 +72,27 @@ def check_case(directory):
             part = dispatch["parts"][f"{person}|{eid}"]
             assert part["status"] in {"expired", "declined", "withdrawn"}
             assert not str(part.get("restore_state")).startswith("failed")
+        index_by_time = {stamp: slot for slot, stamp in enumerate(stamps)}
+        service_indices = {stamps[k][:10]: k for k in range(PRE, END, DAY)}
         for i, hid in enumerate(hids):
             known = metadata[hid]["hvac_electric_known"]
+            activity = [offer["start_s"] // 900 for offer in dispatch["scheduled"]
+                        if offer["person_id"] == metadata[hid]["person_id"]]
+            moves = dispatch["decisions"].get(hid, {}).get("wet_moves", ())
+            for move in moves:
+                if move["window"] == "solar":
+                    planned = move.get("planning_day", move["day"])
+                    service = move.get("service_day", move["day"])
+                    assert service_indices[service] - service_indices[planned] in {0, DAY}
+                for cycle in move["cycles"]:
+                    activity.extend(index_by_time[cycle[field]]
+                                    for field in ("baseline_start", "shifted_start"))
+            first_action = min(activity, default=HORIZON)
+            assert np.array_equal(values[i, :first_action], base[i, :first_action], equal_nan=True)
             assert bool(np.isfinite(values[i, :, 5]).all()) == known
             if not known:
                 assert np.isnan(values[i, :, 5]).all()
-                assert not any(m["window"] == "solar" for m in
-                               dispatch["decisions"].get(hid, {}).get("wet_moves", ()))
+                assert not any(m["window"] == "solar" for m in moves)
             for first in range(PRE, END, DAY):
                 day = stamps[first][:10]
                 event = slice(first + 68, first + 88)

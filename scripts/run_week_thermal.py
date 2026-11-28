@@ -21,6 +21,7 @@ from urban_energy.comfort.evaluator import _band_times
 from urban_energy.contracts.scenario import ScenarioConfig
 from urban_energy.parameters.thermal.mapping import params_from_scenario
 from urban_energy.parameters.thermal.models import BuildingThermalParams
+from urban_energy.simulation import runner as shared_runner
 from urban_energy.simulation.runner import run_closed_loop
 from urban_energy.controls.equipment.ideal import ideal_heating_demand_W
 from urban_energy.simulation.weather import make_weather_provider
@@ -201,11 +202,13 @@ class PlannedSource(ReplaySource):
         self.offers = []
         self.consented = {}
         self.records = defaultdict(dict)
+        service_days = [stamps[first][:10] for first in events]
         for hid in hids:
             raw = wet_meta[hid]
             self.schedules[hid] = WetSchedule(
                 stamps, values[hid], wet_w[hid], cycles[hid], raw["fixed_laundry"],
                 raw["probabilities"], raw["deadlines"], pv, (season, replicate, hid),
+                solar_service_days=service_days,
             )
 
     async def frame(self, elapsed_s, dt_s):
@@ -340,7 +343,13 @@ async def run_case(args, season, replicate):
         data = {hid: values.copy() for hid, values in original.items()}
     files = [config, destination / "solar" / f"{season}.csv"]
     if not args.benchmark:
-        files += [directory / name for name in ("baseline.npz", "cycles.csv", "household_metadata.json")]
+        files += [directory / name for name in (
+            "baseline.npz", "cycles.csv", "household_metadata.json", "manifest.json",
+        )]
+        files += [
+            Path(__file__).resolve(), Path(__file__).with_name("weeks_wet.py").resolve(),
+            Path(shared_runner.__file__).resolve(),
+        ]
     input_hashes = {str(path): sha256(path.read_bytes()).hexdigest() for path in files}
     with (destination / "solar" / f"{season}.csv").open(newline="") as handle:
         rows = list(csv.DictReader(handle))
