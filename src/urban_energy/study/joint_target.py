@@ -448,21 +448,23 @@ def run(appliance_dir, thermal_dir, output_dir):
             row.update({f"{arm}_{field}": metrics.get(field) for field in summary_fields})
         household_rows.append(row)
 
+    files = [appliance_dir / "appliance_options.csv", appliance_dir / "appliance_profiles.npz",
+             thermal_dir / "thermal_options.csv", thermal_dir / "thermal_hourly.csv",
+             thermal_dir / "thermal_households.csv", thermal_dir / "thermal_manifest.json"]
+    fingerprints = {path.name: sha256(path) for path in files}
+    report_text = report(household_rows)
     output_dir.mkdir(parents=True, exist_ok=True)
     write_csv(output_dir / "households.csv", household_rows)
     write_csv(output_dir / "arm_details.csv", arm_rows)
     write_csv(output_dir / "candidate_menu.csv", menu_rows)
     write_csv(output_dir / "hourly_pairs.csv", trace_rows)
-    (output_dir / "report.md").write_text(report(household_rows), encoding="utf-8")
-    files = [appliance_dir / "appliance_options.csv", appliance_dir / "appliance_profiles.npz",
-             thermal_dir / "thermal_options.csv", thermal_dir / "thermal_hourly.csv",
-             thermal_dir / "thermal_households.csv", thermal_dir / "thermal_manifest.json"]
+    (output_dir / "report.md").write_text(report_text, encoding="utf-8")
     outputs = ["households.csv", "arm_details.csv", "candidate_menu.csv", "hourly_pairs.csv", "report.md"]
     manifest = {
         "event_start_local": f"{EVENT_START}+01:00", "event_end_local_exclusive": f"{EVENT_END}+01:00",
         "recovery_end_local_exclusive": f"{RECOVERY_END}+01:00", "quota_fraction": QUOTA_FRACTION,
         "household_ids": [row["household_id"] for row in household_rows],
-        "inputs": {path.name: sha256(path) for path in files},
+        "inputs": fingerprints,
         "outputs": {name: sha256(output_dir / name) for name in outputs},
     }
     (output_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
