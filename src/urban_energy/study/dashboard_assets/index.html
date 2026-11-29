@@ -1,0 +1,333 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>洛桑 2050 住宅能源与需求响应多尺度研究仪表板</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-kicker">HERUS 2050 · ISO 13790 2R2C · WCC α=0.25 · 480-Building Stratified Expansion</div>
+        <h1>洛桑 2050 住宅能源与需求响应多尺度研究</h1>
+      </div>
+      <div class="meta-badges" id="header-badges">
+        <span class="badge">载入数据中…</span>
+      </div>
+    </div>
+    <div class="nav-strip">
+      <nav class="layer-tabs" role="tablist" aria-label="研究层级视图">
+        <button class="tab-btn active" data-layer="overview" role="tab" aria-selected="true">
+          <span class="tab-num">01</span> 全城总览与机制对比
+        </button>
+        <button class="tab-btn" data-layer="spatial" role="tab" aria-selected="false">
+          <span class="tab-num">02</span> 洛桑 250m 空间热力图
+        </button>
+        <button class="tab-btn" data-layer="temporal" role="tab" aria-selected="false">
+          <span class="tab-num">03</span> 全年与典型周时序 · 公平性
+        </button>
+        <button class="tab-btn" data-layer="inspector" role="tab" aria-selected="false">
+          <span class="tab-num">04</span> 单栋建筑单周深度检验
+        </button>
+      </nav>
+      <div class="global-controls" id="global-controls">
+        <label class="ctrl-group">
+          <span>评估周</span>
+          <select id="ctrl-week">
+            <option value="winter">冬季峰值周 (Jan 15–21)</option>
+            <option value="spring">春季高光周 (Apr 16–22)</option>
+            <option value="summer">夏季热浪周 (Aug 7–13)</option>
+          </select>
+        </label>
+        <label class="ctrl-group">
+          <span>对比机制</span>
+          <select id="ctrl-arm">
+            <option value="voluntary_dual">自愿双窗口 (Voluntary)</option>
+            <option value="direct_2h_sync">直接控制 2h 同步停机</option>
+            <option value="direct_2h_staggered" selected>直接控制 2h 错峰停机</option>
+            <option value="direct_5h">直接控制 5h 全晚停机</option>
+            <option value="baseline">无干预基准 (Baseline)</option>
+          </select>
+        </label>
+        <label class="ctrl-group">
+          <span>光伏覆盖率</span>
+          <select id="ctrl-pv">
+            <option value="pv_50" selected>50% 现实基准</option>
+            <option value="pv_70">70% 屋顶上限</option>
+          </select>
+        </label>
+      </div>
+    </div>
+  </header>
+
+  <main class="shell">
+    <div id="loading-banner" class="loading-banner">正在载入洛桑 2050 模拟数据包…</div>
+
+    <!-- LAYER 1: CITY OVERVIEW & MECHANISM COMPARISON -->
+    <section id="layer-overview" class="layer active" aria-label="全城总览与机制对比">
+      <div class="kpi-grid" id="overview-kpis"></div>
+
+      <div class="grid-2">
+        <article class="card">
+          <div class="card-head">
+            <div>
+              <h2>机制多维权衡：削峰、反弹、光伏消纳与居民代价</h2>
+              <p class="sub">点击任意机制柱组可切换全局聚焦情景；热泵电力 (MWₑ) 与热网热力 (MWₜₕ) 严格分列。</p>
+            </div>
+            <div class="seg-ctrl" id="tradeoff-metric-tabs">
+              <button class="seg-btn active" data-mode="grid">电网冲击与反弹</button>
+              <button class="seg-btn" data-mode="pv">区域 vs 单体光伏</button>
+              <button class="seg-btn" data-mode="social">舒适与意愿违背</button>
+            </div>
+          </div>
+          <div class="chart-box" id="chart-overview-tradeoff"></div>
+        </article>
+
+        <article class="card">
+          <div class="card-head">
+            <div>
+              <h2>关键物理与行为敏感性检验</h2>
+              <p class="sub">验证温控反馈 α、周末白日在家情景与屋顶光伏覆盖率对核心结论的稳健性。</p>
+            </div>
+            <div class="seg-ctrl" id="sens-tabs">
+              <button class="seg-btn active" data-sens="alpha">温控反馈 α</button>
+              <button class="seg-btn" data-sens="weekend">周末在家情景</button>
+              <button class="seg-btn" data-sens="pv">PV 50% vs 70%</button>
+            </div>
+          </div>
+          <div class="chart-box" id="chart-overview-sensitivity"></div>
+          <div class="callout-strip" id="sens-summary"></div>
+        </article>
+      </div>
+
+      <article class="card">
+        <div class="card-head">
+          <div>
+            <h2>全城五类 DR 机制完整计分板（Horvitz–Thompson 扩样至 32,145 栋）</h2>
+            <p class="sub">电（热泵供暖/制冷与非暖通，MWₑ/MWhₑ）与热（区域热网 CAD 与化石/生物质基准，MWₜₕ/MWhₜₕ）独立核算。</p>
+          </div>
+        </div>
+        <div class="table-wrap" id="table-overview-scorecard"></div>
+      </article>
+    </section>
+
+    <!-- LAYER 2: LAUSANNE 250M SPATIAL HEATMAP -->
+    <section id="layer-spatial" class="layer" aria-label="洛桑 250m 空间热力图">
+      <div class="spatial-layout">
+        <article class="card spatial-map-card">
+          <div class="card-head">
+            <div>
+              <h2>洛桑大区 250m × 250m 空间分布（全部 1,464 个有居住网格）</h2>
+              <p class="sub">渗透率取自 HERUS 32,145 栋精确底账，动态削峰与舒适指标基于 480 栋分层模拟结果回填；悬停查看、点击锁定网格。</p>
+            </div>
+            <div class="spatial-controls">
+              <label class="ctrl-group">
+                <span>空间图层</span>
+                <select id="ctrl-spatial-layer">
+                  <option value="hp_share">热泵渗透率 (%)</option>
+                  <option value="pv_share">屋顶光伏渗透率 (%)</option>
+                  <option value="dh_share">区域热网渗透率 (%)</option>
+                  <option value="winter_peak_shed_kw">冬季错峰热泵削峰潜力 (kWₑ/网格)</option>
+                  <option value="winter_cold_kh_per_dw_day">冬季 5h 断供在室冷暴露 (K·h/户·日)</option>
+                  <option value="summer_overheat_kh_per_dw_day">夏季基准在室过热暴露 (K·h/户·日)</option>
+                  <option value="pv_50_annual_mwh">屋顶光伏年发电量 PV50 (MWh/网格)</option>
+                </select>
+              </label>
+              <label class="check-pill">
+                <input type="checkbox" id="ctrl-spatial-sampled-only">
+                <span>高亮含深度检验建筑网格</span>
+              </label>
+            </div>
+          </div>
+          <div class="map-stage" id="spatial-map-stage">
+            <canvas id="spatial-canvas"></canvas>
+            <div class="map-tooltip" id="spatial-tooltip" hidden></div>
+          </div>
+          <div class="map-footer">
+            <div class="color-legend" id="spatial-legend"></div>
+            <div class="map-stats" id="spatial-stats"></div>
+          </div>
+        </article>
+
+        <aside class="card spatial-side" id="spatial-side">
+          <div class="card-head">
+            <div>
+              <h2>网格详情与建筑钻取</h2>
+              <p class="sub">点击左侧地图任意 250m 网格查看构成与抽样建筑</p>
+            </div>
+          </div>
+          <div id="spatial-detail-body" class="side-body"></div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- LAYER 3: TEMPORAL CURVES & EQUITY -->
+    <section id="layer-temporal" class="layer" aria-label="全年与典型周时序与公平性">
+      <div class="grid-2-wide">
+        <article class="card">
+          <div class="card-head">
+            <div>
+              <h2>全年 12 个月能源负荷与光伏消纳格局（8,760 h 无干预基线）</h2>
+              <p class="sub">直观对比“单体建筑自用 (Private SC)”与“城市区域协同消纳 (Regional SC)”在各月的巨大差距。</p>
+            </div>
+            <div class="seg-ctrl" id="annual-mode-tabs">
+              <button class="seg-btn active" data-mode="electric">电力与光伏平衡 (GWhₑ)</button>
+              <button class="seg-btn" data-mode="thermal">三类热源供暖 (GWhₜₕ / GWhₑ)</button>
+            </div>
+          </div>
+          <div class="chart-box tall" id="chart-annual-monthly"></div>
+          <div class="callout-strip" id="annual-summary"></div>
+        </article>
+
+        <article class="card">
+          <div class="card-head">
+            <div>
+              <h2>典型周 15 分钟负荷、错峰反弹与室内温度曲线</h2>
+              <p class="sub">支持完整 7 天 (672 步) 与 24 小时日均剖面 (96 步) 切换；阴影标示 10–15 时光伏窗与 17–22 时晚峰窗。</p>
+            </div>
+            <div class="temporal-controls">
+              <div class="seg-ctrl" id="ts-view-tabs">
+                <button class="seg-btn active" data-view="diurnal">24h 日均剖面</button>
+                <button class="seg-btn" data-view="full7d">完整 7 天序列</button>
+              </div>
+              <select id="ctrl-ts-channel" class="compact-select">
+                <option value="hp_total">热泵电负荷（含错峰反弹）(MWₑ)</option>
+                <option value="total_pv">全城总用电 vs 屋顶光伏 (MWₑ)</option>
+                <option value="wet">湿家电聚合负荷转移 (MWₑ)</option>
+                <option value="dh">区域热网热负荷 (MWₜₕ)</option>
+                <option value="temp">三类热源加权室内均温 (°C)</option>
+              </select>
+            </div>
+          </div>
+          <div class="chart-box tall" id="chart-weekly-ts"></div>
+          <div class="legend-row" id="weekly-ts-legend"></div>
+        </article>
+      </div>
+
+      <article class="card">
+        <div class="card-head">
+          <div>
+            <h2>群体公平性拆解：谁承担冷热不适，谁享有光伏与调温红利？</h2>
+            <p class="sub">按 48 个分层自动聚合为目标维度，对比自愿机制与直接控制下的在室暴露、意愿违背与家务推迟。</p>
+          </div>
+          <div class="seg-ctrl" id="equity-dim-tabs">
+            <button class="seg-btn active" data-dim="heatingSystem">按热源系统</button>
+            <button class="seg-btn" data-dim="is_new_build">按存量 vs 新建</button>
+            <button class="seg-btn" data-dim="dwelling_class">按住宅规模</button>
+            <button class="seg-btn" data-dim="pvAdopted">按光伏持有</button>
+          </div>
+        </div>
+        <div class="grid-2-equity">
+          <div class="chart-box" id="chart-equity-bars"></div>
+          <div class="table-wrap" id="table-equity"></div>
+        </div>
+      </article>
+    </section>
+
+    <!-- LAYER 4: SINGLE-BUILDING DEEP INSPECTOR -->
+    <section id="layer-inspector" class="layer" aria-label="单栋建筑单周深度检验">
+      <article class="card inspector-hero">
+        <div class="card-head">
+          <div>
+            <h2>单栋建筑 · 单周 15 分钟物理深度检验器</h2>
+            <p class="sub">同步审视 ISO 2R2C 空气/蓄热体双节点温度、瑞士外遮阳触发、在室状态、热泵/热网功率、湿家电周期转移与屋顶光伏。</p>
+          </div>
+          <div class="inspector-controls">
+            <label class="ctrl-group">
+              <span>选择检验建筑 (54 栋代表)</span>
+              <select id="ctrl-insp-egid"></select>
+            </label>
+            <label class="ctrl-group">
+              <span>时间缩放</span>
+              <select id="ctrl-insp-day">
+                <option value="all">完整 7 天 (672 步)</option>
+                <option value="0">Day 1</option>
+                <option value="1">Day 2</option>
+                <option value="2">Day 3</option>
+                <option value="3">Day 4</option>
+                <option value="4">Day 5</option>
+                <option value="5">Day 6</option>
+                <option value="6">Day 7</option>
+              </select>
+            </label>
+          </div>
+        </div>
+
+        <div class="quick-picks" id="inspector-quick-picks"></div>
+
+        <div class="inspector-meta-strip" id="inspector-meta-strip"></div>
+
+        <div class="inspector-charts">
+          <div class="subchart-head">
+            <h3>A. ISO 2R2C 双节点室内温度（空气 T<sub>air</sub> · 蓄热体 T<sub>mass</sub>）与外遮阳/在室条</h3>
+            <div class="legend-inline">
+              <span><i class="sw sw-dr"></i>DR 空气温度 T<sub>air</sub></span>
+              <span><i class="sw sw-mass"></i>DR 蓄热体 T<sub>mass</sub></span>
+              <span><i class="sw sw-base"></i>基准 T<sub>air</sub></span>
+              <span><i class="sw sw-occ"></i>在室</span>
+              <span><i class="sw sw-blind"></i>外遮阳闭合</span>
+            </div>
+          </div>
+          <div class="chart-box insp-chart" id="chart-insp-temp"></div>
+
+          <div class="subchart-head">
+            <h3 id="insp-power-title">B. 单栋功率分解（暖通 · 湿家电转移 · 基础电 · 屋顶光伏）</h3>
+            <div class="legend-inline" id="insp-power-legend"></div>
+          </div>
+          <div class="chart-box insp-chart" id="chart-insp-power"></div>
+        </div>
+
+        <div class="callout-strip" id="inspector-scorecard"></div>
+      </article>
+
+      <article class="card">
+        <div class="card-head">
+          <div>
+            <h2>全部 480 栋抽样建筑检索表</h2>
+            <p class="sub">支持按 EGID、热源、住宅类型、光伏状态筛选排序；带“深度检验”标记的 54 栋建筑可直接点击载入上方双节点时序图。</p>
+          </div>
+          <div class="table-filters">
+            <input type="search" id="flt-search" placeholder="搜索 EGID / 年代…" class="search-input">
+            <select id="flt-heat" class="compact-select">
+              <option value="all">全部热源</option>
+              <option value="HeatPump">热泵 (HeatPump)</option>
+              <option value="DistrictHeating">区域热网 (DH)</option>
+              <option value="Other">其他燃料 (Gas/Oil/Wood)</option>
+            </select>
+            <select id="flt-class" class="compact-select">
+              <option value="all">全部规模</option>
+              <option value="SFH">独栋 SFH</option>
+              <option value="MFH_small">小型多户 (2–6)</option>
+              <option value="MFH_medium">中型多户 (7–15)</option>
+              <option value="MFH_large">大型多户 (16+)</option>
+            </select>
+            <select id="flt-sort" class="compact-select">
+              <option value="winter_cold">按冬季 5h 冷暴露降序</option>
+              <option value="summer_hot">按夏季过热降序</option>
+              <option value="pv_annual">按年光伏发电降序</option>
+              <option value="dwellings">按户数降序</option>
+              <option value="egid">按 EGID 排序</option>
+            </select>
+            <label class="check-pill">
+              <input type="checkbox" id="flt-insp-only">
+              <span>仅看 54 栋可深度检验</span>
+            </label>
+          </div>
+        </div>
+        <div class="table-meta" id="buildings-table-count"></div>
+        <div class="table-wrap max-h" id="table-buildings-480"></div>
+      </article>
+    </section>
+  </main>
+
+  <footer class="foot">
+    <div class="foot-inner" id="footer-provenance">
+      Lausanne 2050 Multi-Scale Residential Energy &amp; DR Research Dashboard · ISO 13790 2R2C · WCC Proportional Control
+    </div>
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>
