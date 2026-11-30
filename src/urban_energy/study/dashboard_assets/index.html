@@ -383,25 +383,6 @@
       </article>
 
       <article class="card">
-        <div class="card-head"><h2 data-i18n="Weather compensation and room feedback α">气候补偿控制与室温反馈 α</h2></div>
-        <div class="method-formulas" id="method-wcc-formulas"></div>
-        <div class="method-columns">
-          <div class="method-figure">
-            <div class="seg-ctrl" id="method-wcc-tabs" role="group" aria-label="阀门设定温度" data-i18n-aria="Valve setpoint">
-              <button class="seg-btn active" data-value="20" aria-pressed="true" data-i18n="Normal 20°C">正常 20°C</button>
-              <button class="seg-btn" data-value="18" aria-pressed="false" data-i18n="Evening setback 18°C">晚间调低 18°C</button>
-              <button class="seg-btn" data-value="22" aria-pressed="false" data-i18n="Afternoon preheat 22°C">午后预热 22°C</button>
-            </div>
-            <div class="chart-box" id="method-wcc-chart"></div>
-            <div class="legend-row" id="method-wcc-legend"></div>
-          </div>
-          <div class="method-figure">
-            <h3 data-i18n="Winter sensitivity to room feedback">冬季反馈敏感性</h3>
-            <div id="method-wcc-results"></div>
-          </div>
-        </div>
-      </article>
-      <article class="card">
         <div class="card-head"><h2 data-i18n="Spatial Distribution of H/A, C/A &amp; Time Constant τ">建筑热物理参数空间分布与时间常数 τ 对比</h2></div>
         <div class="method-columns">
           <div class="method-figure">
@@ -436,6 +417,26 @@
             <div class="legend-row" id="method-tau-legend"></div>
             <div class="callout-strip tau-summary" id="method-tau-summary"></div>
             <p class="sub" data-i18n="Both estimates of τ = C/H use the same heat loss for each building. The regional comparison uses QBuildings capacities as exported. The study sample uses the QBuildings default of 119.4 Wh/m²·K.">两种 τ = C/H 估计使用同一栋建筑的热损。全区比较使用 QBuildings 导出的原始热容，480 栋样本比较使用 QBuildings 默认值 119.4 Wh/m²·K。</p>
+          </div>
+        </div>
+      </article>
+
+      <article class="card">
+        <div class="card-head"><h2 data-i18n="Mechanical thermostatic valve room feedback α">机械恒温阀的室温反馈参数 α</h2></div>
+        <div class="method-formulas" id="method-wcc-formulas"></div>
+        <div class="method-columns">
+          <div class="method-figure">
+            <div class="seg-ctrl" id="method-wcc-tabs" role="group" aria-label="阀门设定温度" data-i18n-aria="Valve setpoint">
+              <button class="seg-btn active" data-value="20" aria-pressed="true" data-i18n="Normal 20°C">正常 20°C</button>
+              <button class="seg-btn" data-value="18" aria-pressed="false" data-i18n="Evening setback 18°C">晚间调低 18°C</button>
+              <button class="seg-btn" data-value="22" aria-pressed="false" data-i18n="Afternoon preheat 22°C">午后预热 22°C</button>
+            </div>
+            <div class="chart-box" id="method-wcc-chart"></div>
+            <div class="legend-row" id="method-wcc-legend"></div>
+          </div>
+          <div class="method-figure">
+            <h3 data-i18n="Winter sensitivity to room feedback">冬季反馈敏感性</h3>
+            <div id="method-wcc-results"></div>
           </div>
         </div>
       </article>
