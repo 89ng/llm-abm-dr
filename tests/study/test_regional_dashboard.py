@@ -5,6 +5,7 @@ import hashlib
 import json
 import shutil
 import subprocess
+from html.parser import HTMLParser
 from xml.etree import ElementTree as ET
 
 import pytest
@@ -53,7 +54,11 @@ def method_sources(tmp_path):
             (2, "Apartment", "1-2 C / 2-4 F", "Mostly"),
             (3, "Other", "", ""),
         ]]),
-        "sample_csv": write_csv(tmp_path / "sample.csv", [{"egid": "EG1", "ua_W_K": 166, "area_m2": 200}]),
+        "sample_csv": write_csv(tmp_path / "sample.csv", [{
+            "egid": "EG1", "ua_W_K": 166, "area_m2": 200, "c_J_K": 21_600_000,
+            "c_air_J_K": 3_600_000, "c_mass_J_K": 18_000_000, "h_out_W_K": 70,
+            "h_out_mass_W_K": 96, "h_mass_W_K": 1800,
+        }]),
     }
 
 
@@ -128,7 +133,17 @@ def test_build_dashboard_splits_core_and_inspectors(tmp_path, method_sources):
     src.write_text(json.dumps(sample_bundle), encoding="utf-8")
     out = tmp_path / "dashboard"
 
-    stats = dash.build_dashboard(src, out, tmp_path / "missing.geojson")
+    thermal = tmp_path / "thermal.json"
+    first = {"lat": 46.525, "lon": 6.625, "h_over_a_w_m2k": 2, "c_original_wh_m2k": 120, "c_geak_wh_m2k": 30}
+    thermal.write_text(json.dumps({"buildings": [
+        first,
+        {**first, "h_over_a_w_m2k": 1, "c_geak_wh_m2k": 250},
+        {**first, "lon": 6.2, "c_geak_wh_m2k": 90},
+        {**first, "h_over_a_w_m2k": 0},
+        {**first, "lat": None},
+        {**first, "c_geak_wh_m2k": None},
+    ]}), encoding="utf-8")
+    stats = dash.build_dashboard(src, out, tmp_path / "missing.geojson", thermal_map_json=thermal)
     assert stats["building_count"] == 1
     assert stats["grid_count"] == 1
     assert stats["inspector_count"] == 1
@@ -159,6 +174,37 @@ def test_build_dashboard_splits_core_and_inspectors(tmp_path, method_sources):
     assert reference["thermal_sample"]["area_m2"]["median"] == 200
     assert reference["thermal_sample"]["mass_class_counts"] == {"heavy": 1}
     assert reference["wcc"]["wcc_supply_min_C"] == PRIORS.wcc_supply_min_C
+
+    thermal_map = reference["thermal_map"]
+    [grid] = thermal_map["grids"]
+    assert (grid["grid_x"], grid["grid_y"]) == (10150, 4611)
+    assert grid["lat"] == pytest.approx(46.525, abs=0.002)
+    assert grid["lon"] == pytest.approx(6.625, abs=0.002)
+    assert grid["n"] == 2
+    assert grid["h_mean"] == 1.5
+    assert grid["c_orig_mean"] == 120
+    assert grid["c_geak_mean"] == 140
+    assert grid["tau_orig_mean"] == 90
+    assert grid["tau_geak_mean"] == 132.5
+    region = thermal_map["tau_comparison"]["region_42k"]
+    assert region["n"] == 3
+    assert region["edges"] == [0, 20, 40, 60, 80, 100, 140, 200]
+    assert region["tau_orig_counts"] == [0, 0, 0, 2, 0, 1, 0]
+    assert region["tau_geak_counts"] == [1, 0, 1, 0, 0, 0, 1]
+    assert region["tau_orig"] == {"p10": 60, "p25": 60, "p50": 60, "p75": 90, "p90": 108}
+    assert region["tau_geak"]["p50"] == 45
+    assert region["c_orig"]["p50"] == 120
+    assert region["c_geak"]["p50"] == 90
+    assert region["h_over_a"]["p50"] == 2
+    sample = thermal_map["tau_comparison"]["sample_480"]
+    assert sample["n"] == 1
+    assert sample["c_orig"]["p50"] == 119.4
+    assert sample["c_geak"]["p50"] == 30
+    assert sample["tau_orig_counts"] == [0, 0, 0, 0, 0, 0, 1]
+    assert sample["tau_geak_counts"] == [0, 1, 0, 0, 0, 0, 0]
+    assert sample["tau_orig"]["p50"] == pytest.approx(119.4 / 0.83, abs=0.001)
+    assert sample["tau_geak"]["p50"] == pytest.approx(30 / 0.83, abs=0.001)
+    assert sample["tau_fast"] == {"p10": 0.450, "p50": 0.450, "p90": 0.450}
 
     survey = reference["survey_stats"]
     assert survey["total_respondents"] == 3
@@ -202,13 +248,19 @@ def test_build_dashboard_splits_core_and_inspectors(tmp_path, method_sources):
         xml = ET.parse(download).getroot()
         assert xml.tag == "mxfile"
         graph = reference["flowcharts"][key]
-        nodes = xml.findall("./diagram/mxGraphModel/root/mxCell[@vertex='1']")
-        edges = xml.findall("./diagram/mxGraphModel/root/mxCell[@edge='1']")
-        assert {node.get("id") for node in nodes} == {node["id"] for node in graph["nodes"]}
-        assert all(node.find("mxGeometry") is not None for node in nodes)
-        assert {(edge.get("source"), edge.get("target")) for edge in edges} == {
-            (edge["source"], edge["target"]) for edge in graph["edges"]
-        }
+        pages = xml.findall("diagram")
+        assert [page.get("id") for page in pages] == [f"{key}-zh", f"{key}-en"]
+        for i, page in enumerate(pages):
+            assert page.get("name") == graph["title"][i]
+            nodes = page.findall("./mxGraphModel/root/mxCell[@vertex='1']")
+            edges = page.findall("./mxGraphModel/root/mxCell[@edge='1']")
+            assert [node.get("id") for node in nodes] == [node["id"] for node in graph["nodes"]]
+            assert all(node.find("mxGeometry") is not None for node in nodes)
+            for node, data in zip(nodes, graph["nodes"]):
+                assert data["title"][i] in node.get("value")
+            assert {(edge.get("source"), edge.get("target")) for edge in edges} == {
+                (edge["source"], edge["target"]) for edge in graph["edges"]
+            }
 
     insp = json.loads((out / "data" / "inspectors" / "EG1.json").read_text(encoding="utf-8"))
     assert insp["egid"] == "EG1"
@@ -275,3 +327,30 @@ def test_dashboard_js_syntax_valid_if_node_available():
         pytest.skip("Node.js is unavailable")
     proc = subprocess.run([node, "--check", str(js_path)], capture_output=True, text=True)
     assert proc.returncode == 0, proc.stderr
+
+
+def test_bilingual_dashboard_assets():
+    class Assets(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.tags = []
+
+        def handle_starttag(self, tag, attrs):
+            self.tags.append((tag, dict(attrs)))
+
+    assets = Assets()
+    assets.feed((dash.ASSETS_DIR / "index.html").read_text(encoding="utf-8"))
+    tabs = [attrs for _, attrs in assets.tags if attrs.get("role") == "tab"]
+    assert [(attrs["data-layer"], attrs["data-i18n"]) for attrs in tabs] == [
+        ("overview", "01 Overview"), ("spatial", "02 Spatial Map"),
+        ("temporal", "03 Profiles & Equity"), ("inspector", "04 Building Inspector"),
+        ("method-thermal", "M1 Thermal Physics"), ("method-nonhvac", "M2 Non-HVAC Simulator"),
+        ("method-dr", "M3 Framework & DR"),
+    ]
+    assert [attrs["data-lang"] for _, attrs in assets.tags if "data-lang" in attrs] == ["zh", "en"]
+    by_id = {attrs["id"]: attrs for _, attrs in assets.tags if "id" in attrs}
+    assert by_id["flt-search"]["data-i18n-placeholder"] == "Search EGID / era…"
+    assert by_id["thermal-canvas"]["data-i18n-aria"] == "Thermal parameter map"
+    assert any(attrs.get("data-i18n-html") for _, attrs in assets.tags)
+    assert all(not attrs.get(attr, "").startswith(("https:", "http:", "//"))
+               for _, attrs in assets.tags for attr in ("src", "href"))

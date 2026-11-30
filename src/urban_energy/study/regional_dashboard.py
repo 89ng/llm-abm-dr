@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import argparse
 from bisect import bisect_right
-from collections import Counter
+from collections import Counter, defaultdict
 import csv
 import functools
 from html import escape
 import http.server
 import json
+from math import hypot, isfinite
 import shutil
 import socketserver
 from pathlib import Path
@@ -19,12 +20,15 @@ ASSETS_DIR = Path(__file__).resolve().parent / "dashboard_assets"
 DEFAULT_INPUT = Path("outputs/lausanne_480_study_2026-11-29/dashboard_data.json")
 DEFAULT_OUTPUT = Path("outputs/lausanne_480_study_2026-11-29/dashboard")
 DEFAULT_BOUNDARY = Path("outputs/thermal_parameter_map_2026-10-22/boundary.geojson")
+DEFAULT_THERMAL_MAP = Path("outputs/thermal_parameter_map_2026-10-22/data.json")
 DEFAULT_COMMUNES = Path("PopSynth-main/PopSynth-main/validation/results/A_D_counts_by_municipality.csv")
 STUDY_BBOX = (6.49, 46.48, 6.81, 46.64)
 # The source has no canton field. These are the Fribourg communes in the study bbox.
 FRIBOURG_CONTEXT = {"Auboranges", "Ecublens (FR)", "Montet (Glâne)", "Rue"}
 REPO_ROOT = Path(__file__).resolve().parents[3]
 GEAK_CSV = Path("data/reference/thermal/Pongelli_2023_construction_priors.csv")
+TAU_EDGES = [0, 20, 40, 60, 80, 100, 140, 200]  # Final bin includes every value at or above 140 h.
+QB_DEFAULT_CAPACITY = 119.4  # Wh/(m²·K)
 DIAGRAM_FILES = {
     "dr": "01_coupled_dr_workflow.drawio",
     "nonhvac": "02_non_hvac_simulator_architecture.drawio",
@@ -49,6 +53,102 @@ def _histogram(values, edges):
     for value in values:
         bins[min(bisect_right(edges, value) - 1, len(bins) - 1)] += 1
     return {"edges": edges, "counts": bins}
+
+
+def _thermal_quantiles(values, percentiles=(10, 25, 50, 75, 90)):
+    if not values:
+        return {}
+    cuts = quantiles(values, n=100, method="inclusive") if len(values) > 1 else values * 99
+    return {f"p{p}": round(cuts[p - 1], 3) for p in percentiles}
+
+
+def _paired_thermal_row(h, c_orig, c_geak):
+    return h, c_orig, c_geak, c_orig / h, c_geak / h
+
+
+def _tau_summary(rows):
+    metrics = ("h_over_a", "c_orig", "c_geak", "tau_orig", "tau_geak")
+    values = dict(zip(metrics, zip(*rows))) if rows else dict.fromkeys(metrics, ())
+    return {
+        "n": len(rows),
+        "edges": TAU_EDGES,
+        **{f"{key}_counts": _histogram(values[key], TAU_EDGES)["counts"] for key in ("tau_orig", "tau_geak")},
+        **{key: _thermal_quantiles(value) for key, value in values.items()},
+    }
+
+
+def _fast_time_constant(row):
+    """Return the fast decay time of the unforced 2R2C model, in hours."""
+    fields = ("c_air_J_K", "c_mass_J_K", "h_out_W_K", "h_out_mass_W_K", "h_mass_W_K")
+    if any(row.get(field) in (None, "") for field in fields):
+        return None
+    values = [float(row[key]) for key in fields]
+    c_air, c_mass, h_air, h_envelope_mass, h_couple = values
+    if not all(isfinite(value) and value >= 0 for value in values) or min(c_air, c_mass) == 0:
+        return None
+    # The matrix is similar to a symmetric one after scaling by sqrt(C).
+    a = -(h_air + h_couple) / c_air
+    d = -(h_envelope_mass + h_couple) / c_mass
+    fast_eigenvalue = (a + d - hypot(a - d, 2 * h_couple / (c_air * c_mass)**0.5)) / 2
+    return -1 / fast_eigenvalue / 3600 if fast_eigenvalue < 0 else None
+
+
+def _lv95_grid(lat, lon):
+    # Swisstopo's WGS84-to-LV95 approximation, also used for the Canvas basemap.
+    lp = (lat * 3600 - 169028.66) / 10000
+    bp = (lon * 3600 - 26782.5) / 10000
+    east = 2600072.37 + 211455.93 * bp - 10938.51 * bp * lp - 0.36 * bp * lp**2 - 44.54 * bp**3
+    north = 1200147.07 + 308807.95 * lp + 3745.25 * bp**2 + 76.63 * lp**2 - 194.56 * bp**2 * lp + 119.79 * lp**3
+    return int(east // 250), int(north // 250)
+
+
+def load_thermal_map(path: Path, sample) -> dict:
+    """Summarize paired stock data and the study's own sampled thermal parameters."""
+    from .regional_480 import lv95_to_wgs84
+
+    regional, sampled, fast = [], [], []
+    cells = defaultdict(list)
+    west, south, east, north = STUDY_BBOX
+    fields = ("lat", "lon", "h_over_a_w_m2k", "c_original_wh_m2k", "c_geak_wh_m2k")
+    buildings = json.loads(path.read_text(encoding="utf-8"))["buildings"] if path.is_file() else []
+    for building in buildings:
+        values = [building.get(field) for field in fields]
+        if not all(isinstance(v, (int, float)) and isfinite(v) for v in values):
+            continue
+        lat, lon, h, c_orig, c_geak = values
+        if min(h, c_orig, c_geak) <= 0:
+            continue
+        pair = _paired_thermal_row(h, c_orig, c_geak)
+        regional.append(pair)
+        if west <= lon <= east and south <= lat <= north:
+            cells[_lv95_grid(lat, lon)].append(pair)
+
+    means = ("h_mean", "c_orig_mean", "c_geak_mean", "tau_orig_mean", "tau_geak_mean")
+    grids = []
+    for (gx, gy), rows in sorted(cells.items()):
+        lat, lon = lv95_to_wgs84((gx + 0.5) * 250, (gy + 0.5) * 250)
+        grids.append({
+            "grid_x": gx, "grid_y": gy, "lat": round(lat, 4), "lon": round(lon, 4), "n": len(rows),
+            **{key: round(mean(values), 2) for key, values in zip(means, zip(*rows))},
+        })
+
+    for row in sample:
+        if not all(row.get(field) for field in ("ua_W_K", "area_m2", "c_J_K")):
+            continue
+        ua, area, capacity = (float(row[field]) for field in ("ua_W_K", "area_m2", "c_J_K"))
+        if not all(isfinite(value) and value > 0 for value in (ua, area, capacity)):
+            continue
+        sampled.append(_paired_thermal_row(ua / area, QB_DEFAULT_CAPACITY, capacity / area / 3600))
+        tau = _fast_time_constant(row)
+        if tau is not None:
+            fast.append(tau)
+    return {
+        "grids": grids,
+        "tau_comparison": {
+            "region_42k": _tau_summary(regional),
+            "sample_480": {**_tau_summary(sampled), "tau_fast": _thermal_quantiles(fast, (10, 50, 90))},
+        },
+    }
 
 
 def _survey_stats(paths):
@@ -129,7 +229,7 @@ def _single_day_demos(weeks):
     return demo
 
 
-def load_method_reference(bundle: dict) -> dict:
+def load_method_reference(bundle: dict, thermal_map_json: Path = DEFAULT_THERMAL_MAP) -> dict:
     """Read the same source inputs and quarter-hour results as the regional study."""
     from .regional_480 import ALPHA, CROSSWALK, PRIORS, RAW_SURVEY, SURVEY, csv_rows
     from .thermal_recipes import CAPACITY_TABLES, MASS_CLASSES, QB_ERA_H_SIGNATURE_KW_M2_K
@@ -164,6 +264,7 @@ def load_method_reference(bundle: dict) -> dict:
             "era_counts": dict(Counter(row["era"] for row in buildings if row.get("era"))),
             "area_m2": _distribution(areas),
         },
+        "thermal_map": load_thermal_map(thermal_map_json, sample.values()),
         "wcc": {
             "alpha": ALPHA,
             **{key: getattr(PRIORS, key) for key in (
@@ -200,41 +301,52 @@ def _method_flowcharts():
         }
 
     return {
-        "thermal": layout("建筑热参数采样与双节点模型", [
-            ("stock", 0, 0, "HERUS 建筑底表", "area_era_m2 · 年代 · 户数", "缺失面积按住宅类型估算"),
-            ("loss", 1, 0, "QBuildings 比热损 H/A", "按建造年代赋值"),
-            ("mass", 1, 1, "GEAK / CECB 2009 热容 C/A", "按住宅类型与建造年代抽样"),
-            ("rc", 2, 0, "ISO 13790 · 2R2C", "空气与蓄热体双节点", "拆分热容、围护损失与得热"),
-            ("loads", 3, 0, "运行与得热", "供暖 · 热泵可逆制冷", "立面太阳得热 · 外遮阳"),
+        "thermal": layout(("建筑热参数采样与双节点模型", "Thermal parameters and the two-node model"), [
+            ("stock", 0, 0, ("HERUS 建筑底表", "HERUS building stock"),
+             ("area_era_m2 · 年代 · 户数", "ERA, era, dwellings"), ("缺失面积按住宅类型估算", "Estimate missing ERA by type")),
+            ("loss", 1, 0, ("QBuildings 比热损 H/A", "QBuildings heat loss H/A"),
+             ("按建造年代赋值", "Assign by construction period")),
+            ("mass", 1, 1, ("GEAK / CECB 2009 热容 C/A", "GEAK / CECB 2009 C/A"),
+             ("按住宅类型与建造年代抽样", "Sample by housing type and era")),
+            ("rc", 2, 0, ("ISO 13790 · 2R2C", "ISO 13790 · 2R2C"),
+             ("空气与蓄热体双节点", "Air and thermal mass nodes"), ("拆分热容、围护损失与得热", "Split capacity, loss and gains")),
+            ("loads", 3, 0, ("运行与得热", "Operation and heat gains"),
+             ("供暖 · 热泵可逆制冷", "Heating · reversible heat pumps"), ("立面太阳得热 · 外遮阳", "Façade solar gains · blinds")),
         ], [
             ("stock", "loss", "right", "left"), ("stock", "mass", "bottom", "left"),
             ("loss", "rc", "right", "left"), ("mass", "rc", "right", "bottom"),
             ("rc", "loads", "right", "left"),
         ]),
-        "dr": layout("Lausanne 2050 · Coupled DR workflow", [
-            ("weather", 1, 0, "气象与屋顶光伏", "EPW · pvlib · PV50"),
-            ("survey", 2, 0, "985 户问卷", "采样意愿、容忍度与家电托管"),
-            ("replay", 3, 0, "非暖通回放池", "在室 · 私表电力 · 湿家电周期"),
-            ("stock", 0, 1, "HERUS PopSynth + REAL", "洛桑 2050 住宅存量"),
-            ("sample", 1, 1, "480 栋分层抽样", "纳入概率 πₕ · HT 权重 wₕ"),
-            ("engine", 2, 1, "热物理与家电耦合", "ISO 2R2C · WCC · Carnot 热泵", "湿家电调度 · 移峰显热反馈"),
-            ("arms", 3, 1, "五类 DR 机制", "基准 · 自愿 · 同步 · 错峰 · 5h", "逐 15 分钟重放"),
-            ("report", 3, 2, "Horvitz–Thompson 扩样", "全城 / 250 m 网格", "总览 · 空间 · 时序公平性 · 单栋"),
+        "dr": layout(("洛桑 2050 耦合模拟流程", "Lausanne 2050 coupled DR workflow"), [
+            ("weather", 1, 0, ("气象与屋顶光伏", "Weather and rooftop PV"), ("EPW · pvlib · PV50", "EPW · pvlib · PV50")),
+            ("survey", 2, 0, ("985 位问卷受访者", "985 survey respondents"),
+             ("采样意愿、容忍度与家电托管", "Willingness, tolerance, consent")),
+            ("replay", 3, 0, ("非暖通回放池", "Non-HVAC replay pool"), ("在室 · 户内表 · 湿家电周期", "Occupancy, meter load, wet cycles")),
+            ("stock", 0, 1, ("HERUS PopSynth + REAL", "HERUS PopSynth + REAL"), ("洛桑 2050 住宅存量", "Lausanne 2050 housing stock")),
+            ("sample", 1, 1, ("480 栋分层抽样", "Stratified sample (480)"),
+             ("纳入概率 πₕ · HT 权重 wₕ", "Inclusion πₕ · HT weight wₕ")),
+            ("engine", 2, 1, ("热物理与家电耦合", "Thermal and appliance model"),
+             ("ISO 2R2C · WCC · Carnot 热泵", "ISO 2R2C · WCC · Carnot COP"),
+             ("湿家电调度 · 移峰显热反馈", "Wet-cycle shifting feeds heat gains")),
+            ("arms", 3, 1, ("五类 DR 机制", "Five DR cases"),
+             ("基准 · 自愿 · 同步 · 错峰 · 5h", "Baseline, voluntary, three direct"), ("逐 15 分钟重放", "Replay at 15-minute intervals")),
+            ("report", 3, 2, ("Horvitz–Thompson 扩样", "Horvitz–Thompson weighting"),
+             ("全城 / 250 m 网格", "City-wide and 250 m totals"), ("总览 · 空间 · 时序公平性 · 单栋", "Overview, map, equity, inspector")),
         ], [
             ("stock", "sample", "right", "left"), ("sample", "engine", "right", "left"),
             ("weather", "engine", "bottom", "top"), ("survey", "engine", "bottom", "top"),
             ("replay", "engine", "bottom", "top"), ("engine", "arms", "right", "left"),
             ("arms", "report", "bottom", "top"),
         ]),
-        "nonhvac": layout("Lausanne 2050 · Non-HVAC simulator architecture", [
-            ("features", 0, 0, "社会人口学特征", "13 项输入 + 下游聚类标签"),
-            ("gmm", 1, 0, "GMM 家庭聚类", "聚类标签传给在室与家电模型"),
-            ("home", 2, 0, "小时级马尔可夫在室", "本研究在回放时校正周末白日在室"),
-            ("stock", 3, 0, "家电存量与使用频率", "共享洗衣房 / 固定时间分类器"),
-            ("activity", 3, 1, "CTVMM 活动序列", "按在室状态裁剪"),
-            ("power", 2, 1, "15 分钟功率合成", "照明 · 常载 · 分设备负荷"),
-            ("boundary", 1, 1, "公私表分离", "私表湿家电周期目录"),
-            ("coupling", 0, 1, "湿家电完整周期移峰", "0.5 × ΔP_wet 显热反馈至 2R2C"),
+        "nonhvac": layout(("洛桑 2050 非暖通模拟器架构", "Lausanne 2050 non-HVAC simulator"), [
+            ("features", 0, 0, ("社会人口学特征", "Demographic features"), ("13 项输入 + 下游聚类标签", "13 inputs + derived cluster label")),
+            ("gmm", 1, 0, ("GMM 家庭聚类", "GMM household clusters"), ("聚类标签传给在室与家电模型", "Inputs to occupancy and appliances")),
+            ("home", 2, 0, ("小时级马尔可夫在室", "Hourly Markov occupancy"), ("本研究在回放时校正周末白日在室", "Weekend daytime correction")),
+            ("stock", 3, 0, ("家电存量与使用频率", "Appliance stock and use"), ("共享洗衣房 / 固定时间分类器", "Shared or fixed-time laundry")),
+            ("activity", 3, 1, ("CTVMM 活动序列", "CTVMM activity sequences"), ("按在室状态裁剪", "Clip activity by occupancy")),
+            ("power", 2, 1, ("15 分钟功率合成", "15-minute power profiles"), ("照明 · 常载 · 分设备负荷", "Lighting, base and device loads")),
+            ("boundary", 1, 1, ("户内表与公用洗衣房边界", "Household meter boundary"), ("户内电表湿家电周期目录", "Private-meter wet cycles")),
+            ("coupling", 0, 1, ("供需求响应模拟使用", "Inputs to the DR simulation"), ("按周期移峰并反馈室内得热", "Wet cycles and sensible gains")),
         ], [
             ("features", "gmm", "right", "left"), ("gmm", "home", "right", "left"),
             ("home", "stock", "right", "left"), ("stock", "activity", "bottom", "top"),
@@ -249,15 +361,22 @@ PORTS = {"left": (0, 0.5), "right": (1, 0.5), "top": (0.5, 0), "bottom": (0.5, 1
 
 def _drawio_xml(name, graph):
     mxfile = ET.Element("mxfile", host="app.diagrams.net")
-    diagram = ET.SubElement(mxfile, "diagram", id=name, name=graph["title"])
+    for index, lang in enumerate(("zh", "en")):
+        diagram = ET.SubElement(mxfile, "diagram", id=f"{name}-{lang}", name=graph["title"][index])
+        _drawio_page(diagram, graph, index)
+    ET.indent(mxfile)
+    return ET.tostring(mxfile, encoding="utf-8", xml_declaration=True)
+
+
+def _drawio_page(diagram, graph, index):
     model = ET.SubElement(diagram, "mxGraphModel", grid="1", gridSize="10", page="1",
                           pageWidth=str(graph["width"]), pageHeight=str(graph["height"]))
     root = ET.SubElement(model, "root")
     ET.SubElement(root, "mxCell", id="0")
     ET.SubElement(root, "mxCell", id="1", parent="0")
     for node in graph["nodes"]:
-        title = escape(node["title"])
-        detail = "<br>".join(escape(line) for line in node["detail"])
+        title = escape(node["title"][index])
+        detail = "<br>".join(escape(line[index]) for line in node["detail"])
         cell = ET.SubElement(
             root, "mxCell", id=node["id"], parent="1", vertex="1",
             value=f"<b>{title}</b><br>{detail}",
@@ -276,8 +395,6 @@ def _drawio_xml(name, graph):
                   f"exitX={exit_x};exitY={exit_y};entryX={entry_x};entryY={entry_y};",
         )
         ET.SubElement(cell, "mxGeometry", relative="1", attrib={"as": "geometry"})
-    ET.indent(mxfile)
-    return ET.tostring(mxfile, encoding="utf-8", xml_declaration=True)
 
 
 def load_map_boundaries(boundary_path: Path, communes_path: Path) -> dict:
@@ -332,13 +449,14 @@ def build_dashboard(
     output_dir: Path,
     boundary_geojson: Path = DEFAULT_BOUNDARY,
     communes_csv: Path = DEFAULT_COMMUNES,
+    thermal_map_json: Path = DEFAULT_THERMAL_MAP,
 ) -> dict[str, int]:
     """Split dashboard_data.json for fast lazy loading and copy static UI assets."""
     if not data_path.exists():
         raise FileNotFoundError(f"dashboard data not found: {data_path}")
     bundle = json.loads(data_path.read_text(encoding="utf-8"))
     map_boundaries = load_map_boundaries(boundary_geojson, communes_csv)
-    method_reference = load_method_reference(bundle)
+    method_reference = load_method_reference(bundle, thermal_map_json)
 
     output_dir.mkdir(parents=True, exist_ok=True)
     data_dir = output_dir / "data"
@@ -441,12 +559,14 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT)
     parser.add_argument("--boundary-geojson", type=Path, default=DEFAULT_BOUNDARY)
     parser.add_argument("--communes-csv", type=Path, default=DEFAULT_COMMUNES)
+    parser.add_argument("--thermal-map-json", type=Path, default=DEFAULT_THERMAL_MAP)
     parser.add_argument("--serve", action="store_true", help="start a local HTTP server after building")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8890)
     args = parser.parse_args(argv)
 
-    stats = build_dashboard(args.input_json, args.output_dir, args.boundary_geojson, args.communes_csv)
+    stats = build_dashboard(args.input_json, args.output_dir, args.boundary_geojson, args.communes_csv,
+                            args.thermal_map_json)
     print(
         f"Built dashboard in {args.output_dir}: core.json={stats['core_bytes'] / 1e6:.2f} MB, "
         f"{stats['building_count']} buildings, {stats['grid_count']} spatial grids, "
