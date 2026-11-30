@@ -12,19 +12,24 @@
       <h1>洛桑 2050 住宅能源与需求响应研究</h1>
     </div>
     <div class="nav-strip">
-      <nav class="layer-tabs" role="tablist" aria-label="研究层级视图">
-        <button class="tab-btn active" data-layer="overview" role="tab" aria-selected="true">
-          01 全城总览
-        </button>
-        <button class="tab-btn" data-layer="spatial" role="tab" aria-selected="false">
-          02 空间热力图
-        </button>
-        <button class="tab-btn" data-layer="temporal" role="tab" aria-selected="false">
-          03 时序与公平性
-        </button>
-        <button class="tab-btn" data-layer="inspector" role="tab" aria-selected="false">
-          04 单栋建筑检验
-        </button>
+      <nav class="study-tabs" aria-label="研究页面">
+        <div class="tab-group">
+          <span class="tab-group-label">研究结果</span>
+          <div class="layer-tabs" role="tablist" aria-label="研究结果">
+            <button class="tab-btn active" data-layer="overview" role="tab" aria-selected="true" aria-controls="layer-overview">01 全城总览</button>
+            <button class="tab-btn" data-layer="spatial" role="tab" aria-selected="false" aria-controls="layer-spatial">02 空间热力图</button>
+            <button class="tab-btn" data-layer="temporal" role="tab" aria-selected="false" aria-controls="layer-temporal">03 时序与公平性</button>
+            <button class="tab-btn" data-layer="inspector" role="tab" aria-selected="false" aria-controls="layer-inspector">04 单栋建筑检验</button>
+          </div>
+        </div>
+        <div class="tab-group">
+          <span class="tab-group-label">方法与架构</span>
+          <div class="layer-tabs" role="tablist" aria-label="方法与架构">
+            <button class="tab-btn" data-layer="method-thermal" role="tab" aria-selected="false" aria-controls="layer-method-thermal">M1 热物理与控温</button>
+            <button class="tab-btn" data-layer="method-dr" role="tab" aria-selected="false" aria-controls="layer-method-dr">M2 DR 与行为采样</button>
+            <button class="tab-btn" data-layer="method-nonhvac" role="tab" aria-selected="false" aria-controls="layer-method-nonhvac">M3 非暖通模拟器</button>
+          </div>
+        </div>
       </nav>
       <div class="global-controls" id="global-controls">
         <label class="ctrl-group">
@@ -45,13 +50,6 @@
             <option value="baseline">无干预基准 (Baseline)</option>
           </select>
         </label>
-        <label class="ctrl-group">
-          <span>光伏覆盖率</span>
-          <select id="ctrl-pv">
-            <option value="pv_50" selected>50% 现实基准</option>
-            <option value="pv_70">70% 屋顶上限</option>
-          </select>
-        </label>
       </div>
     </div>
     <details class="setup-drawer">
@@ -64,7 +62,7 @@
     <div id="loading-banner" class="loading-banner">正在载入洛桑 2050 模拟数据包…</div>
 
     <!-- LAYER 1: CITY OVERVIEW & MECHANISM COMPARISON -->
-    <section id="layer-overview" class="layer active" aria-label="全城总览与机制对比">
+    <section id="layer-overview" class="layer active" role="tabpanel" aria-label="全城总览与机制对比">
       <div class="kpi-grid" id="overview-kpis"></div>
 
       <div class="grid-2">
@@ -91,7 +89,6 @@
             <div class="seg-ctrl" id="sens-tabs">
               <button class="seg-btn active" data-sens="alpha">温控反馈 α</button>
               <button class="seg-btn" data-sens="weekend">周末在家情景</button>
-              <button class="seg-btn" data-sens="pv">PV 50% vs 70%</button>
             </div>
           </div>
           <div class="chart-box" id="chart-overview-sensitivity"></div>
@@ -111,7 +108,7 @@
     </section>
 
     <!-- LAYER 2: LAUSANNE 250M SPATIAL HEATMAP -->
-    <section id="layer-spatial" class="layer" aria-label="洛桑 250m 空间热力图">
+    <section id="layer-spatial" class="layer" role="tabpanel" aria-label="洛桑 250m 空间热力图">
       <div class="spatial-layout">
         <article class="card spatial-map-card">
           <div class="card-head">
@@ -131,8 +128,7 @@
                   <option value="wet_evening_shed_kw">湿家电晚峰削减潜力 · 17–22h 直控均值 (kWₑ/网格)</option>
                   <option value="wet_shifted_kwh_week">湿家电周移峰电量 · 直控 (kWh/网格·周)</option>
                   <option value="winter_cold_kh_per_dw_day">冬季 5h 断供在室冷暴露 &lt;19°C (K·h/户·日)</option>
-                  <option value="summer_overheat_28_kh_per_dw_day">夏季基准在室显著过热 &gt;28°C (K·h/户·日)</option>
-                  <option value="summer_overheat_kh_per_dw_day">夏季基准在室轻度过热 &gt;26°C (K·h/户·日)</option>
+                  <option value="summer_overheat_28_kh_per_dw_day">夏季基准在室过热 &gt;28°C (K·h/户·日)</option>
                   <option value="pv_50_annual_mwh">屋顶光伏年发电量 PV50 (MWh/网格)</option>
                 </select>
               </label>
@@ -170,7 +166,7 @@
     </section>
 
     <!-- LAYER 3: TEMPORAL CURVES & EQUITY -->
-    <section id="layer-temporal" class="layer" aria-label="全年与典型周时序与公平性">
+    <section id="layer-temporal" class="layer" role="tabpanel" aria-label="全年与典型周时序与公平性">
       <div class="grid-2-wide">
         <article class="card">
           <div class="card-head">
@@ -232,7 +228,7 @@
     </section>
 
     <!-- LAYER 4: SINGLE-BUILDING DEEP INSPECTOR -->
-    <section id="layer-inspector" class="layer" aria-label="单栋建筑单周深度检验">
+    <section id="layer-inspector" class="layer" role="tabpanel" aria-label="单栋建筑单周深度检验">
       <article class="card inspector-hero">
         <div class="card-head">
           <div>
@@ -290,7 +286,7 @@
           <div class="chart-box insp-chart" id="chart-insp-thermal"></div>
 
           <div class="subchart-head">
-            <h3>建筑电负荷与负向屋顶光伏（kWₑ）</h3>
+            <h3>建筑电负荷与屋顶光伏 (kWₑ)</h3>
             <div class="legend-inline" id="insp-electric-legend"></div>
           </div>
           <div class="chart-box insp-chart" id="chart-insp-electric"></div>
@@ -324,7 +320,6 @@
             <select id="flt-sort" class="compact-select">
               <option value="winter_cold">按冬季 5h 冷暴露降序</option>
               <option value="summer_hot">按夏季显著过热 (&gt;28°C) 降序</option>
-              <option value="summer_hot_26">按夏季轻度过热 (&gt;26°C) 降序</option>
               <option value="pv_annual">按年光伏发电降序</option>
               <option value="dwellings">按户数降序</option>
               <option value="egid">按 EGID 排序</option>
@@ -337,6 +332,170 @@
         </div>
         <div class="table-meta" id="buildings-table-count"></div>
         <div class="table-wrap max-h" id="table-buildings-480"></div>
+      </article>
+    </section>
+
+    <section id="layer-method-thermal" class="layer method-layer" role="tabpanel" aria-label="热物理与控温参数">
+      <article class="card">
+        <div class="card-head"><h2>建筑热物理参数采样与样本分布</h2></div>
+        <div class="method-flow" id="method-thermal-flow"></div>
+        <div class="method-columns">
+          <div class="table-wrap method-table">
+            <table>
+              <thead><tr><th scope="col">ISO 13790 双节点参数</th><th scope="col">模拟设定</th></tr></thead>
+              <tbody>
+                <tr><th scope="row">空气热容 C<sub>air</sub></th><td>20 kJ/(m²·K)，上限为总热容的 25%，其余分配给蓄热体</td></tr>
+                <tr><th scope="row">节点耦合 H<sub>mass</sub></th><td>9.2 W/(m²·K)</td></tr>
+                <tr><th scope="row">围护结构热损</th><td>空气 45% / 蓄热体 55%</td></tr>
+                <tr><th scope="row">末端供暖分配</th><td>空气 / 蓄热体：散热器 50 / 50%，地暖 30 / 70%</td></tr>
+                <tr><th scope="row">晚峰额外通风</th><td>17:00–22:00 随在室比例增加，满在室时 +0.25 h⁻¹，仅计入空气节点</td></tr>
+                <tr><th scope="row">外遮阳</th><td>T<sub>air</sub> &gt;24°C 且立面辐照 &gt;200 W/m² 时，立面太阳得热乘以 0.30</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="method-figure">
+            <h3 id="method-sample-title">建筑样本比热损 H/A</h3>
+            <div class="chart-box" id="method-histogram"></div>
+            <p class="sub" id="method-area-summary"></p>
+          </div>
+        </div>
+      </article>
+
+      <article class="card">
+        <div class="card-head">
+          <div><h2>GEAK 2009 建筑热容类别概率</h2><p class="sub">Pongelli 等（2023），按住宅类型和建造时期分组。</p></div>
+          <div class="seg-ctrl" id="method-geak-tabs" role="group" aria-label="住宅类型">
+            <button class="seg-btn active" data-value="MFH" aria-pressed="true">多户住宅 MFH</button>
+            <button class="seg-btn" data-value="SFH" aria-pressed="false">独栋住宅 SFH</button>
+          </div>
+        </div>
+        <div class="method-columns">
+          <div class="method-figure">
+            <div class="chart-box" id="method-geak-chart"></div>
+            <div class="legend-row" id="method-geak-legend"></div>
+          </div>
+          <div class="method-lookups" id="method-thermal-lookups"></div>
+        </div>
+      </article>
+
+      <article class="card">
+        <div class="card-head"><h2>气候补偿控制与室温反馈 α</h2></div>
+        <div class="method-formulas" id="method-wcc-formulas"></div>
+        <div class="method-columns">
+          <div class="method-figure">
+            <div class="seg-ctrl" id="method-wcc-tabs" role="group" aria-label="阀门设定温度">
+              <button class="seg-btn active" data-value="20" aria-pressed="true">正常 20°C</button>
+              <button class="seg-btn" data-value="18" aria-pressed="false">晚间调低 18°C</button>
+              <button class="seg-btn" data-value="22" aria-pressed="false">日间预热 22°C</button>
+            </div>
+            <div class="chart-box" id="method-wcc-chart"></div>
+            <div class="legend-row" id="method-wcc-legend"></div>
+          </div>
+          <div class="method-figure">
+            <h3>冬季反馈敏感性</h3>
+            <div id="method-wcc-results"></div>
+          </div>
+        </div>
+      </article>
+    </section>
+
+    <section id="layer-method-dr" class="layer method-layer" role="tabpanel" aria-label="DR 机制与住户行为采样">
+      <article class="card">
+        <div class="card-head">
+          <h2>洛桑 2050 模拟流程与 DR 闭环耦合</h2>
+          <a class="download-link" href="diagrams/01_coupled_dr_workflow.drawio" download>下载可编辑 .drawio 源文件</a>
+        </div>
+        <div class="method-flow" id="method-dr-flow"></div>
+      </article>
+
+      <article class="card">
+        <div class="card-head"><h2>五类 DR 机制与典型单日</h2></div>
+        <div class="table-wrap method-table">
+          <table>
+            <thead><tr><th scope="col">机制</th><th scope="col">10:00–15:00 光伏消纳</th><th scope="col">13:00–15:00 预调温</th><th scope="col">晚峰温控</th><th scope="col">执行条件</th></tr></thead>
+            <tbody>
+              <tr><th scope="row">基准 <code>baseline</code></th><td>自然用电</td><td>常规温控</td><td>常规温控</td><td>原始家电与热负荷时序</td></tr>
+              <tr><th scope="row">自愿 <code>voluntary_dual</code></th><td>符合参与及设备托管条件的周期移峰</td><td>按申报容忍度提高供暖或降低制冷设定值</td><td>17:00–22:00 反向调整设定值</td><td>按参与概率抽样，尊重晚间拒参。室温（°C）在 [19, 26] 内时才调温，相对配对基准的温差受申报容忍度约束。</td></tr>
+              <tr><th scope="row">同步 <code>direct_2h_sync</code></th><td rowspan="3">可行的私表湿家电周期移峰</td><td rowspan="3">供暖 WCC 供水偏移 +5 K；夏季热泵预冷设定 23°C</td><td>17:00–19:00 停机</td><td rowspan="3">暖通按控制时段停机，舒适暴露与意愿违背在事后评估。湿家电仍受逐设备的延迟与在室约束。</td></tr>
+              <tr><th scope="row">错峰 <code>direct_2h_staggered</code></th><td>三组依次停机：17:00–19:00 / 17:30–19:30 / 18:00–20:00</td></tr>
+              <tr><th scope="row">全晚 <code>direct_5h</code></th><td>17:00–22:00 停机</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="method-chart-head">
+          <p class="sub" id="method-day-caption" aria-live="polite"></p>
+          <div class="seg-ctrl" id="method-day-tabs" role="group" aria-label="演示季节">
+            <button class="seg-btn active" data-value="winter" aria-pressed="true">冬季冷峰单日</button>
+            <button class="seg-btn" data-value="summer" aria-pressed="false">夏季热浪单日</button>
+          </div>
+        </div>
+        <div class="chart-box" id="method-day-chart"></div>
+        <div class="legend-row" id="method-day-legend"></div>
+      </article>
+
+      <article class="card">
+        <div class="card-head">
+          <div><h2>洛桑住户问卷与行为采样</h2><p class="sub" id="method-survey-summary"></p></div>
+        </div>
+        <div class="table-wrap method-table">
+          <table>
+            <thead><tr><th scope="col">问卷字段</th><th scope="col">模型映射</th></tr></thead>
+            <tbody>
+              <tr><th scope="row"><code>heating_dr_willingness_prob_*</code><br><code>set_point_willingness_evening_prob_*</code></th><td>供暖 Always + Sometimes 的概率和，乘以晚间 Mostly + Sometime 的概率和，再限制在 [0, 1]。按该概率抽样是否参与。</td></tr>
+              <tr><th scope="row"><code>temperature_set_point_change_predicted_class</code></th><td>0、1–2、3+ 的类别映射为 0、1.5、3.0 K。</td></tr>
+              <tr><th scope="row"><code>set_point_willingness_evening_predicted_class</code></th><td>Rarely/Never 的住户退出晚间自愿调温。</td></tr>
+              <tr><th scope="row"><code>dishwasher_control</code>, <code>washer_delay_control</code>, <code>dryer_delay_control</code></th><td>逐设备识别 HEMS 托管同意。至少一台同意计入住户同意率，自愿移峰的每台设备都须同意。</td></tr>
+              <tr><th scope="row"><code>*_delay_time</code></th><td>逐设备分为 1、4、24 h；未知取 1 h，超过一天归入 24 h。</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="method-columns method-survey">
+          <div class="method-figure">
+            <h3>温控容忍度与晚间拒参率</h3>
+            <div class="chart-box" id="method-survey-thermal"></div>
+          </div>
+          <div class="method-figure">
+            <div class="method-chart-head">
+              <h3>湿家电托管与推迟上限</h3>
+              <div class="seg-ctrl" id="method-wet-tabs" role="group" aria-label="湿家电分布的住宅类型">
+                <button class="seg-btn active" data-value="MFH" aria-pressed="true">多户 MFH</button>
+                <button class="seg-btn" data-value="SFH" aria-pressed="false">独栋 SFH</button>
+              </div>
+            </div>
+            <div class="chart-box" id="method-survey-wet"></div>
+          </div>
+        </div>
+        <div id="method-survey-probabilities"></div>
+      </article>
+    </section>
+
+    <section id="layer-method-nonhvac" class="layer method-layer" role="tabpanel" aria-label="非暖通家电与在室模拟器">
+      <article class="card">
+        <div class="card-head">
+          <div><h2>非暖通模拟器推理架构</h2><p class="sub">household_energy_simulator</p></div>
+          <a class="download-link" href="diagrams/02_non_hvac_simulator_architecture.drawio" download>下载可编辑 .drawio 源文件</a>
+        </div>
+        <div class="method-flow" id="method-nonhvac-flow"></div>
+      </article>
+
+      <article class="card">
+        <div class="card-head"><h2>模拟输入、公私表边界与移峰条件</h2></div>
+        <dl class="method-notes">
+          <div><dt>输入与回放样本</dt><dd id="method-replay-summary"></dd></div>
+          <div><dt>电表边界</dt><dd><code>private_meter_w</code> 计入住户用电。公用洗衣房 <code>outside_meter_w</code> 单列，公用或固定时段洗衣 <code>fixed_laundry</code> 锁定。</dd></div>
+          <div><dt>周期移峰</dt><dd>整段平移，保留功率形状、能量与洗衣→烘干的顺序和间隔。逐设备检查启动时清醒在家、同设备无重叠以及推迟上限。洛桑三周与恢复段的回放复核中，逐设备和逐建筑的最大能量误差均低于 10⁻¹² kWh。</dd></div>
+          <div><dt>室内显热</dt><dd>私表湿家电功率变化的 0.5 × ΔP<sub>wet</sub> 作为额外显热，按空气 / 蓄热体 50 / 50% 进入 2R2C。</dd></div>
+          <div><dt>周末在室</dt><dd><code>apply_weekend_daytime_presence</code> 补充原工作日在室模型，校正回放中的周末白日在室，影响可行启动时段与室内得热。</dd></div>
+          <div><dt>模型边界</dt><dd>烤箱用电保留在基准厨电中，移峰范围限于洗碗、洗衣与烘干机。原清洁活动拟合模型缺失时回退为零活动。</dd></div>
+        </dl>
+      </article>
+
+      <article class="card">
+        <div class="card-head">
+          <div><h2>非暖通单日负荷与湿家电移峰</h2><p class="sub" id="method-nonhvac-caption"></p></div>
+        </div>
+        <div class="chart-box" id="method-nonhvac-chart"></div>
+        <div class="legend-row" id="method-nonhvac-legend"></div>
       </article>
     </section>
   </main>

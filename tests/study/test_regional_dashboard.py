@@ -1,19 +1,90 @@
 from __future__ import annotations
 
+import csv
+import hashlib
 import json
 import shutil
 import subprocess
+from xml.etree import ElementTree as ET
 
 import pytest
 
 from urban_energy.study import regional_dashboard as dash
+from urban_energy.study.regional_480 import ARMS, PRIORS, STEPS_DAY
 
 
-def test_build_dashboard_splits_core_and_inspectors(tmp_path):
+def write_csv(path, rows):
+    with path.open("w", encoding="utf-8", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+    return str(path)
+
+
+@pytest.fixture
+def method_sources(tmp_path):
+    raw = tmp_path / "raw.csv"
+    consent = "Allow HEMS to control the operation"
+    write_csv(raw, [{
+        "id": str(i),
+        "dishwasher_control": consent if i == 1 else "",
+        "washer_delay_control": consent if i == 2 else "",
+        "dryer_delay_control": "",
+        "dishwasher_delay_time": "few hours (eg 3-4 hours)",
+        "washer_delay_time": "more than one day",
+        "dryer_delay_time": "unknown",
+    } for i in (1, 2, 3)])
+    source_hash = hashlib.sha256(raw.read_bytes()).hexdigest()
+    return {
+        "raw_survey_csv": str(raw),
+        "crosswalk_csv": write_csv(tmp_path / "crosswalk.csv", [{
+            "household_id": f"H{i}", "survey_id": str(i),
+            "source_hash": source_hash, "verification_status": "verified",
+        } for i in (1, 2, 3)]),
+        "survey_csv": write_csv(tmp_path / "matched.csv", [{
+            "household_id": f"H{i}", "housing_type": kind,
+            "heating_dr_willingness_prob_always": "0.5", "heating_dr_willingness_prob_sometimes": "0.3",
+            "set_point_willingness_evening_prob_mostly": "0.2", "set_point_willingness_evening_prob_sometime": "0.3",
+            "temperature_set_point_change_predicted_class": tolerance,
+            "set_point_willingness_evening_predicted_class": evening,
+            "qb_solar_gain_factor_signature_m2": "0.07",
+        } for i, kind, tolerance, evening in [
+            (1, "House", "0 C / 0 F", "Rarely/Never"),
+            (2, "Apartment", "1-2 C / 2-4 F", "Mostly"),
+            (3, "Other", "", ""),
+        ]]),
+        "sample_csv": write_csv(tmp_path / "sample.csv", [{"egid": "EG1", "ua_W_K": 166, "area_m2": 200}]),
+    }
+
+
+def _demo_weeks():
+    fields = (
+        "hp_elec_mw", "cool_elec_mw", "total_elec_mw", "pv_50_mw",
+        "mean_t_air_hp", "mean_t_air_other",
+    )
+    return {
+        season: {"arms": {
+            arm: {"timeseries_15min": {
+                **{field: [offset + 1] * STEPS_DAY + [offset + 2] * STEPS_DAY for field in fields},
+                "wet_mw": [offset + 1] * STEPS_DAY + [2 * offset + 2] * STEPS_DAY,
+                "non_hvac_mw": [offset + 5] * STEPS_DAY + [2 * offset + 8] * STEPS_DAY,
+                "t_out_C": [10] * STEPS_DAY + [15] * STEPS_DAY,
+                "timestamps": [
+                    f"2025-{month}-{day:02}T{i // 4:02}:{i % 4 * 15:02}+01:00"
+                    for day in (1, 2) for i in range(STEPS_DAY)
+                ],
+            }}
+            for offset, arm in enumerate(ARMS)
+        }}
+        for season, month in (("winter", "01"), ("spring", "04"), ("summer", "08"))
+    }
+
+
+def test_build_dashboard_splits_core_and_inspectors(tmp_path, method_sources):
     sample_bundle = {
-        "meta": {"schema_version": 1, "scenario": "test", "population_buildings": 100},
+        "meta": {"schema_version": 1, "scenario": "test", "population_buildings": 100, "provenance": method_sources},
         "annual_baseline": {"monthly": {}, "seasonal": {}, "total": {}},
-        "weeks": {"winter": {"arms": {}}},
+        "weeks": _demo_weeks(),
         "sensitivities": {},
         "equity": [],
         "spatial_grids": [{"grid_x": 10160, "grid_y": 4610, "n_buildings": 5}],
@@ -29,6 +100,7 @@ def test_build_dashboard_splits_core_and_inspectors(tmp_path):
                 "grid_y": 4610,
                 "era": ">2010",
                 "mass_class": "heavy",
+                "area_m2": 200,
                 "emitter_kind": "underfloor",
                 "dwellings": 1,
             }
@@ -71,6 +143,72 @@ def test_build_dashboard_splits_core_and_inspectors(tmp_path):
     assert core["map_boundaries"] == {
         "lake": [], "study_communes": [], "context_communes": [], "missing_study_communes": [],
     }
+    reference = core["method_reference"]
+    assert len(reference["geak_priors"]) == 18
+    for kind in ("MFH", "SFH"):
+        rows = [row for row in reference["geak_priors"] if row["building_type"] == kind]
+        assert len(rows) == 9
+        assert rows[0]["construction_period"] == "Before 1919"
+        assert rows[-1]["construction_period"] == "2011-2019"
+        assert all(sum(value for key, value in row.items() if key.endswith("_p")) == pytest.approx(1)
+                   for row in rows)
+    assert reference["geak_priors"][0]["n"] == 2605
+    assert reference["sia_380_1_2009"]["heavy"] == {"MJ_m2_K": 0.5, "Wh_m2_K": pytest.approx(138.888889)}
+    assert reference["qb_era_h_signature_kW_m2_K"][">2010"] == 0.00083
+    assert reference["thermal_sample"]["h_over_a_W_m2_K"]["counts"] == [1, 0, 0, 0, 0]
+    assert reference["thermal_sample"]["area_m2"]["median"] == 200
+    assert reference["thermal_sample"]["mass_class_counts"] == {"heavy": 1}
+    assert reference["wcc"]["wcc_supply_min_C"] == PRIORS.wcc_supply_min_C
+
+    survey = reference["survey_stats"]
+    assert survey["total_respondents"] == 3
+    assert survey["matched_respondents"] == 2
+    sfh, mfh = survey["by_housing"]["SFH"], survey["by_housing"]["MFH"]
+    assert sfh["n"] == mfh["n"] == 1
+    assert sfh["voluntary_accept_prob"]["mean"] == pytest.approx(0.4)
+    assert sfh["voluntary_accept_prob"]["histogram"]["counts"] == [0, 0, 1, 0, 0]
+    assert sfh["tolerance_K"] == {"0.0": 1, "1.5": 0, "3.0": 0}
+    assert mfh["tolerance_K"] == {"0.0": 0, "1.5": 1, "3.0": 0}
+    assert sfh["never_evening"] == 1 and mfh["never_evening"] == 0
+    assert mfh["hems_consent"] == {"overall": 1, "dishwasher": 0, "washer": 1, "dryer": 0}
+    assert sfh["wet_delay_max_h"]["dishwasher"]["4"] == 1
+    assert sfh["wet_delay_max_h"]["washer"]["24"] == 1
+    assert sfh["wet_delay_max_h"]["dryer"]["1"] == 1
+
+    demos = reference["single_day_demo"]
+    for key, date, field, expected in [
+        ("winter_day", "2025-01-01", "hp_elec_mw", 1), ("summer_day", "2025-08-02", "cool_elec_mw", 2),
+    ]:
+        day = demos[key]
+        assert day["date"] == date
+        assert day["timestamps"][0].startswith(date + "T00:00")
+        assert len(day["timestamps"]) == 96
+        assert set(day["arms"]) == set(ARMS)
+        assert day["arms"]["baseline"][field] == [expected] * 96
+        assert all(len(series) == 96 for arm in day["arms"].values() for series in arm.values())
+    assert demos["non_hvac_day"]["date"] == "2025-04-02"
+    non_hvac = demos["non_hvac_day"]["arms"]
+    assert set(non_hvac) == {"baseline", "voluntary_dual", "direct_2h_staggered"}
+    for arm in non_hvac.values():
+        assert arm["base_dry_mw"] == [6] * 96
+        assert [dry + wet for dry, wet in zip(arm["base_dry_mw"], arm["wet_mw"])] == arm["non_hvac_mw"]
+
+    html = (out / "index.html").read_text(encoding="utf-8")
+    for key, filename in dash.DIAGRAM_FILES.items():
+        source = tmp_path / "diagrams" / filename
+        download = out / "diagrams" / filename
+        assert source.read_bytes() == download.read_bytes()
+        assert f'href="diagrams/{filename}" download' in html
+        xml = ET.parse(download).getroot()
+        assert xml.tag == "mxfile"
+        graph = reference["flowcharts"][key]
+        nodes = xml.findall("./diagram/mxGraphModel/root/mxCell[@vertex='1']")
+        edges = xml.findall("./diagram/mxGraphModel/root/mxCell[@edge='1']")
+        assert {node.get("id") for node in nodes} == {node["id"] for node in graph["nodes"]}
+        assert all(node.find("mxGeometry") is not None for node in nodes)
+        assert {(edge.get("source"), edge.get("target")) for edge in edges} == {
+            (edge["source"], edge["target"]) for edge in graph["edges"]
+        }
 
     insp = json.loads((out / "data" / "inspectors" / "EG1.json").read_text(encoding="utf-8"))
     assert insp["egid"] == "EG1"
