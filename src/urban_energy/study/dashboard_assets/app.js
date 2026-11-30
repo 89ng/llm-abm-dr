@@ -3,11 +3,11 @@
 
   const ARMS = ["baseline", "voluntary_dual", "direct_2h_sync", "direct_2h_staggered", "direct_5h"];
   const ARM_META = {
-    baseline:            { label: "基准无干预",     short: "Baseline",    color: "#0b6e72", dash: "5,4" },
-    voluntary_dual:      { label: "自愿双窗口",     short: "Voluntary",   color: "#2f7d5b", dash: "" },
-    direct_2h_sync:      { label: "直控 2h 同步",   short: "2h Sync",     color: "#b84a27", dash: "" },
-    direct_2h_staggered: { label: "直控 2h 错峰",   short: "2h Stagger",  color: "#c7821b", dash: "" },
-    direct_5h:           { label: "直控 5h 停机",   short: "5h Stop",     color: "#8f2431", dash: "" },
+    baseline:            { label: "基准无干预",    color: "#5a6f72", dash: "5,4" },
+    voluntary_dual:      { label: "自愿双窗口",   color: "#4d785e", dash: "" },
+    direct_2h_sync:      { label: "直控 2h 同步",     color: "#b54826", dash: "" },
+    direct_2h_staggered: { label: "直控 2h 错峰",  color: "#b87a1c", dash: "" },
+    direct_5h:           { label: "直控 5h 停机",     color: "#864a3d", dash: "" },
   };
   const WEEK_LABELS = {
     winter: "冬季峰值周 (Jan 15–21)",
@@ -26,24 +26,18 @@
     MFH_large: "大型多户 (16+)",
   };
 
-  // Stylized Lac Léman northern shoreline (lon, lat) & key Lausanne landmarks for spatial map context.
-  const LAKE_SHORELINE = [
-    [6.500, 46.508], [6.535, 46.507], [6.565, 46.506], [6.588, 46.512],
-    [6.605, 46.512], [6.628, 46.506], [6.648, 46.507], [6.666, 46.506],
-    [6.688, 46.501], [6.715, 46.495], [6.745, 46.489], [6.805, 46.485],
-  ];
-  const LANDMARKS = [
-    { name: "EPFL / Ecublens", lon: 6.566, lat: 46.520 },
-    { name: "Renens / Malley", lon: 6.592, lat: 46.534 },
-    { name: "Ouchy",           lon: 6.628, lat: 46.508 },
-    { name: "Lausanne Centre", lon: 6.633, lat: 46.521 },
-    { name: "Blécherette",     lon: 6.614, lat: 46.544 },
-    { name: "Sallaz / Vennes", lon: 6.655, lat: 46.544 },
-    { name: "Pully",           lon: 6.662, lat: 46.511 },
-    { name: "Épalinges",       lon: 6.671, lat: 46.550 },
-    { name: "Lutry",           lon: 6.687, lat: 46.505 },
-    { name: "Crissier",        lon: 6.578, lat: 46.552 },
-  ];
+  const COMMUNE_LABELS = {
+    Lausanne: "Lausanne", Pully: "Pully", "Renens (VD)": "Renens", "Ecublens (VD)": "Ecublens",
+    Crissier: "Crissier", Prilly: "Prilly", Epalinges: "Epalinges", Lutry: "Lutry", Bussigny: "Bussigny",
+    "Le Mont-sur-Lausanne": "Le Mont", Savigny: "Savigny",
+    "Cheseaux-sur-Lausanne": "Cheseaux", "Saint-Sulpice (VD)": "Saint-Sulpice",
+  };
+  const SECTOR_COLORS = { Lausanne: "#445b60", East: "#866955", West: "#527571", North: "#676e7b" };
+  const COMFORT_UNIT = "K·h/户·日";
+  const WEEK_DAYS = 7;
+  const DAY_STEPS = 96;
+  const HOT28 = "occupied_hot_28_dwelling_K_h_per_dwelling_day";
+  const HOT26 = "occupied_hot_dwelling_K_h_per_dwelling_day";
 
   const state = {
     core: null,
@@ -55,6 +49,7 @@
     sensMode: "alpha",
     spatialLayer: "hp_share",
     spatialHighlightInsp: false,
+    spatialShowBoundaries: true,
     pinnedGrid: null,
     annualMode: "electric",
     tsView: "diurnal",
@@ -64,7 +59,6 @@
     inspDay: "all",
     inspCache: new Map(),
     inspectorSet: new Set(),
-    inspectorIndexByEgid: new Map(),
     buildingsByEgid: new Map(),
     spatialCellsGeom: [],
     hoveredGrid: null,
@@ -143,32 +137,33 @@
       for (const row of state.core.buildings_table) state.buildingsByEgid.set(row.egid, row);
       for (const item of state.core.inspector_index) {
         state.inspectorSet.add(item.egid);
-        state.inspectorIndexByEgid.set(item.egid, item);
       }
 
-      renderHeader();
+      renderStudySetup();
       setupControls();
       setupInspectorPicker();
       renderActiveLayer();
     } catch (err) {
       $("#loading-banner").textContent = `加载数据失败：${err.message}（请通过本地 HTTP 服务打开本页面）`;
       $("#loading-banner").style.background = "#fbece7";
-      $("#loading-banner").style.color = "#b84a27";
+      $("#loading-banner").style.color = "#b54826";
     }
   }
 
-  function renderHeader() {
+  function renderStudySetup() {
     const m = state.core.meta;
-    $("#header-badges").innerHTML = `
-      <span class="badge accent">${fmtInt(m.population_buildings)} 栋总存量 · ${fmtInt(m.population_dwellings)} 户</span>
-      <span class="badge">${fmtInt(m.sample_buildings)} 栋分层抽样 · ${state.core.spatial_grids.length} 网格</span>
-      <span class="badge">2R2C 校验 &lt; 10⁻¹⁴ K</span>
-      <span class="badge">可逆热泵制冷 · 变 COP</span>
-    `;
-    $("#footer-provenance").innerHTML = `
-      <span>情景：${esc(m.scenario)} · 全年 8,760h 仿真 ${fmt(m.annual_runtime_s, 1)}s · 问卷 ${m.survey_rows} 户 · 湿家电池 ${m.appliance_trajectories_per_season.winter} 轨迹/季</span>
-      <span>单位约定：热泵与全城用电以 MWₑ / MWhₑ 计，区域热网与其他热源以 MWₜₕ / MWhₜₕ 独立核算</span>
-    `;
+    const parity = m.propagator_parity || {};
+    const error = (v) => Number.isFinite(v) ? v.toExponential(2) + " K" : "—";
+    const items = [
+      ["建筑存量与分层抽样", `HERUS synthetic_buildings_final_growth1pct.csv · ${fmtInt(m.population_buildings)} 栋 · ${fmtInt(m.population_dwellings)} 户 · ${fmtInt(m.sample_buildings)} 栋分层抽样`],
+      ["热工与设备", `ISO 13790 2R2C · WCC α=${fmt(m.alpha, 2)} · 随室外与供水温度变化的 Carnot COP`],
+      ["PV50 装机口径", "适宜屋顶面积 × 50% × 0.20 kWp/m²，折合 0.10 kWp/m²，与 HERUS REAL 口径一致。"],
+      ["2R2C 数值校验误差", `空气节点 ${error(parity.t_air_K)} · 蓄热体 ${error(parity.t_mass_K)}`],
+      ["在室舒适阈值", "冬季 <19°C 为冷暴露主指标，<20°C 为供暖参考。夏季 >28°C 为欧洲住宅显著过热主指标，>26°C 为轻度过热及瑞士空调参考。"],
+    ];
+    $("#study-setup").innerHTML = items.map(([title, text]) =>
+      `<div><dt>${esc(title)}</dt><dd>${esc(text)}</dd></div>`
+    ).join("");
   }
 
   function setupControls() {
@@ -212,6 +207,11 @@
       drawSpatialCanvas();
     });
 
+    $("#ctrl-spatial-boundaries").addEventListener("change", (e) => {
+      state.spatialShowBoundaries = e.target.checked;
+      drawSpatialCanvas();
+    });
+
     // Layer 3 temporal & equity controls
     $$("#annual-mode-tabs .seg-btn").forEach((b) => b.addEventListener("click", () => {
       $$("#annual-mode-tabs .seg-btn").forEach((x) => x.classList.remove("active"));
@@ -242,9 +242,7 @@
     });
     $("#ctrl-insp-day").addEventListener("change", (e) => {
       state.inspDay = e.target.value;
-      if (state.inspEgid && state.inspCache.has(state.inspEgid)) {
-        renderInspectorDetail(state.inspCache.get(state.inspEgid));
-      }
+      if (state.inspEgid) loadAndRenderInspector(state.inspEgid);
     });
     ["#flt-search", "#flt-heat", "#flt-class", "#flt-sort", "#flt-insp-only"].forEach((sel) => {
       $(sel).addEventListener("input", renderBuildingsTable);
@@ -253,6 +251,7 @@
 
     window.addEventListener("resize", () => {
       if (state.layer === "spatial") renderSpatial();
+      if (state.layer === "inspector" && state.inspEgid) loadAndRenderInspector(state.inspEgid);
     });
   }
 
@@ -289,51 +288,42 @@
     const evRed = cur.HeatPump.evening_peak_reduction_mw_e;
     const ramp = cur.HeatPump.restart_max_15min_ramp_mw_e;
     const syncRamp = wk.arms.direct_2h_sync.kpis.HeatPump.restart_max_15min_ramp_mw_e;
-    const rampPill = state.arm === "direct_2h_staggered"
-      ? `<span class="kpi-pill good">较同步 2h 降爬坡 ${fmt((1 - ramp / Math.max(syncRamp, 1e-6)) * 100, 0)}%</span>`
-      : ramp > 15 ? `<span class="kpi-pill bad">存在集中反弹冲击</span>`
-      : `<span class="kpi-pill good">爬坡平稳</span>`;
+    const rampComparison = state.arm === "direct_2h_staggered" && syncRamp > 0
+      ? ` · 较同步 2h ${fmtSign((ramp / syncRamp - 1) * 100, 0)}%` : "";
 
-    const coldAll = cur.comfort.all.occupied_cold_dwelling_K_h_per_dwelling_day;
-    const hotAll = cur.comfort.all.occupied_hot_dwelling_K_h_per_dwelling_day;
-    const hotHP = cur.comfort.HeatPump.occupied_hot_dwelling_K_h_per_dwelling_day;
-    const hotOther = cur.comfort.Other.occupied_hot_dwelling_K_h_per_dwelling_day;
+    const comfort = cur.comfort.all;
+    const coldAll = comfort.occupied_cold_dwelling_K_h_per_dwelling_day;
     const viol = cur.willingness_violations.share_any_violation;
 
     $("#overview-kpis").innerHTML = `
       <div class="kpi-card">
         <div class="kpi-label">热泵晚高峰负荷 · ${esc(armLabel)}</div>
         <div class="kpi-val">${fmt(cur.HeatPump.evening_peak_mw_e, 2)}<small>MWₑ</small></div>
-        <div class="kpi-sub">基准 ${fmt(base.HeatPump.evening_peak_mw_e, 2)} MWₑ · 削减 <strong>${fmtSign(evRed, 2)} MWₑ</strong><br>重启最大 15min 爬坡 <strong>${fmt(ramp, 2)} MWₑ</strong></div>
-        ${rampPill}
+        <div class="kpi-sub">基准 ${fmt(base.HeatPump.evening_peak_mw_e, 2)} MWₑ · 削减 <strong>${fmtSign(evRed, 2)} MWₑ</strong><br>重启最大 15min 爬坡 <strong>${fmt(ramp, 2)} MWₑ</strong>${rampComparison}</div>
       </div>
-      <div class="kpi-card amber">
+      <div class="kpi-card">
         <div class="kpi-label">区域光伏新增消纳 ΔE_reg (${state.pv === "pv_50" ? "PV50" : "PV70"})</div>
         <div class="kpi-val">${fmtSign(pv.delta_E_reg_mwh, 1)}<small>MWh/周</small></div>
         <div class="kpi-sub">区域消纳率 <strong>${fmtPct(pv.regional_self_consumption)}</strong> vs 单体自用率 <strong>${fmtPct(pv.private_self_consumption)}</strong><br>净购电节省 ${fmtSign(pv.grid_net_import_savings_mwh, 1)} MWh</div>
-        <span class="kpi-pill good">区域协同显著优于单体自用</span>
       </div>
-      <div class="kpi-card slate">
+      <div class="kpi-card">
         <div class="kpi-label">热网 CAD 与其他热源（热力单列）</div>
         <div class="kpi-val">${fmt(cur.DistrictHeating.energy_mwh_th, 0)}<small>MWhₜₕ</small></div>
         <div class="kpi-sub">区域热网晚峰 <strong>${fmt(cur.DistrictHeating.evening_peak_mw_th, 2)} MWₜₕ</strong>（削减 ${fmtSign(cur.DistrictHeating.evening_peak_reduction_mw_th, 2)}）<br>气/油/木基准周耗热 ${fmt(cur.Other.energy_mwh_th, 0)} MWhₜₕ</div>
-        <span class="kpi-pill warn">电热单位严格解耦汇报</span>
       </div>
-      <div class="kpi-card terra">
-        <div class="kpi-label">${isSummer ? "夏季在室过热暴露 (>26°C)" : "冬季/春在室冷暴露 (<19°C)"}</div>
-        <div class="kpi-val">${fmt(isSummer ? hotAll : coldAll, 2)}<small>K·h/户·日</small></div>
+      <div class="kpi-card">
+        <div class="kpi-label">${isSummer ? "在室显著过热 (&gt;28°C)" : "在室冷暴露 (&lt;19°C)"}</div>
+        <div class="kpi-val">${fmt(isSummer ? comfort[HOT28] : coldAll, 2)}<small>K·h/户·日</small></div>
         <div class="kpi-sub">${
           isSummer
-            ? `热泵房 (可逆制冷) <strong>${fmt(hotHP, 3)}</strong> vs 非热泵房 <strong>${fmt(hotOther, 2)}</strong><br>全城最高室温 ${fmt(cur.comfort.all.maximum_t_air_C, 1)}°C`
+            ? `轻度过热 &gt;26°C <strong>${fmt(comfort[HOT26], 2)}</strong> K·h/户·日<br>全城最高室温 ${fmt(comfort.maximum_t_air_C, 1)}°C`
             : `全城最低室温 <strong>${fmt(cur.comfort.all.minimum_t_air_C, 1)}°C</strong>（基准 ${fmt(base.comfort.all.minimum_t_air_C, 1)}°C）<br>在室均温 ${fmt(cur.comfort.all.occupied_mean_t_air_C, 2)}°C`
         }</div>
-        <span class="kpi-pill ${(isSummer ? hotOther : coldAll) > 1.0 ? "bad" : "good"}">${isSummer ? "无冷源建筑过热公平缺口显著" : (coldAll > 1 ? "轻质老宅出现明显冷暴露" : "整体维持热舒适区间")}</span>
       </div>
-      <div class="kpi-card sage">
+      <div class="kpi-card">
         <div class="kpi-label">居民意愿违背率 &amp; 湿家电转移</div>
         <div class="kpi-val">${fmtPct(viol, 1)}<small>住户</small></div>
         <div class="kpi-sub">湿家电转移 <strong>${fmt(cur.appliances.wet_kwh_shifted / 1000, 1)} MWh</strong>（中位推迟 ${fmt(cur.appliances.chore_delay_median_h, 2)} h）<br>P90 推迟 ${fmt(cur.appliances.chore_delay_p90_h, 1)} h · 任务数 ${fmtInt(cur.appliances.moved_tasks)}</div>
-        <span class="kpi-pill ${viol < 0.05 ? "good" : viol < 0.4 ? "warn" : "bad"}">${viol < 0.05 ? "零强制违背" : "强制控温触发高意愿冲突"}</span>
       </div>
     `;
 
@@ -353,29 +343,29 @@
       unit = "MWₑ";
       series = [
         { key: "evPk",  name: "晚高峰热泵峰值 (17–22h)", color: "#0b6e72", get: (a) => wk.arms[a].kpis.HeatPump.evening_peak_mw_e },
-        { key: "rstPk", name: "重启窗口峰值 (MWₑ)",      color: "#c7821b", get: (a) => wk.arms[a].kpis.HeatPump.restart_peak_mw_e },
-        { key: "ramp",  name: "最大 15min 爬坡冲击",     color: "#b84a27", get: (a) => wk.arms[a].kpis.HeatPump.restart_max_15min_ramp_mw_e },
+        { key: "rstPk", name: "重启窗口峰值 (MWₑ)",      color: "#b87a1c", get: (a) => wk.arms[a].kpis.HeatPump.restart_peak_mw_e },
+        { key: "ramp",  name: "最大 15min 爬坡冲击",     color: "#b54826", get: (a) => wk.arms[a].kpis.HeatPump.restart_max_15min_ramp_mw_e },
       ];
     } else if (mode === "pv") {
       unit = "% / MWh";
       series = [
-        { key: "privSc", name: "单体光伏自用率 (%)", color: "#5c7378", get: (a) => wk.arms[a].kpis[state.pv].private_self_consumption * 100 },
+        { key: "privSc", name: "单体光伏自用率 (%)", color: "#5a6f72", get: (a) => wk.arms[a].kpis[state.pv].private_self_consumption * 100 },
         { key: "regSc",  name: "区域光伏消纳率 (%)", color: "#0b6e72", get: (a) => wk.arms[a].kpis[state.pv].regional_self_consumption * 100 },
-        { key: "dE",     name: "区域新增消纳 ΔE (×0.2 MWh)", color: "#c7821b", get: (a) => Math.max(0, wk.arms[a].kpis[state.pv].delta_E_reg_mwh * 0.2), raw: (a) => wk.arms[a].kpis[state.pv].delta_E_reg_mwh },
+        { key: "dE",     name: "区域新增消纳 ΔE (×0.2 MWh)", color: "#b87a1c", get: (a) => Math.max(0, wk.arms[a].kpis[state.pv].delta_E_reg_mwh * 0.2), raw: (a) => wk.arms[a].kpis[state.pv].delta_E_reg_mwh },
       ];
     } else {
       unit = "";
       const isSummer = state.week === "summer";
       series = [
-        { key: "viol", name: "意愿/容忍度违背率 (%)", color: "#8f2431", get: (a) => wk.arms[a].kpis.willingness_violations.share_any_violation * 100 },
-        { key: "comf", name: isSummer ? "过热暴露 ×10 (K·h/户·日)" : "冷暴露 ×10 (K·h/户·日)", color: "#b84a27",
-          get: (a) => (isSummer ? wk.arms[a].kpis.comfort.all.occupied_hot_dwelling_K_h_per_dwelling_day : wk.arms[a].kpis.comfort.all.occupied_cold_dwelling_K_h_per_dwelling_day) * 10,
-          raw: (a) => isSummer ? wk.arms[a].kpis.comfort.all.occupied_hot_dwelling_K_h_per_dwelling_day : wk.arms[a].kpis.comfort.all.occupied_cold_dwelling_K_h_per_dwelling_day },
-        { key: "wet",  name: "湿家电转移量 (×0.3 MWh)", color: "#2f7d5b", get: (a) => (wk.arms[a].kpis.appliances.wet_kwh_shifted / 1000) * 0.3, raw: (a) => wk.arms[a].kpis.appliances.wet_kwh_shifted / 1000 },
+        { key: "viol", name: "意愿/容忍度违背率 (%)", color: "#864a3d", get: (a) => wk.arms[a].kpis.willingness_violations.share_any_violation * 100 },
+        { key: "comf", name: isSummer ? "过热 >28°C ×10 (K·h/户·日)" : "冷暴露 <19°C ×10 (K·h/户·日)", color: "#b54826",
+          get: (a) => (isSummer ? wk.arms[a].kpis.comfort.all[HOT28] : wk.arms[a].kpis.comfort.all.occupied_cold_dwelling_K_h_per_dwelling_day) * 10 || 0,
+          raw: (a) => isSummer ? wk.arms[a].kpis.comfort.all[HOT28] : wk.arms[a].kpis.comfort.all.occupied_cold_dwelling_K_h_per_dwelling_day },
+        { key: "wet",  name: "湿家电转移量 (×0.3 MWh)", color: "#4d785e", get: (a) => (wk.arms[a].kpis.appliances.wet_kwh_shifted / 1000) * 0.3, raw: (a) => wk.arms[a].kpis.appliances.wet_kwh_shifted / 1000 },
       ];
     }
 
-    const W = 680, H = 290, M = { t: 28, r: 20, b: 56, l: 54 };
+    const W = 680, H = 290, M = { t: 28, r: 20, b: 36, l: 54 };
     const cw = W - M.l - M.r, ch = H - M.t - M.b;
     const allVals = ARMS.flatMap((a) => series.map((s) => s.get(a)));
     const yMax = niceMax(Math.max(...allVals, 1) * 1.12, 10);
@@ -389,7 +379,7 @@
     series.forEach((s, i) => {
       const gx = M.l + i * 205;
       svg.appendChild(svgEl("rect", { x: gx, y: 6, width: 10, height: 10, rx: 2, fill: s.color }));
-      svg.appendChild(svgEl("text", { x: gx + 15, y: 15, fill: "#486062", "font-size": 11.5, "font-weight": 600 }, s.name));
+      svg.appendChild(svgEl("text", { x: gx + 15, y: 15, fill: "#486062", "font-weight": 600 }, s.name));
     });
 
     // Y grid
@@ -397,7 +387,7 @@
       const val = (yMax * k) / 4;
       const y = yScale(val);
       svg.appendChild(svgEl("line", { x1: M.l, y1: y, x2: W - M.r, y2: y, stroke: k === 0 ? "#8da09d" : "#e5ece9", "stroke-width": 1 }));
-      svg.appendChild(svgEl("text", { x: M.l - 8, y: y + 4, "text-anchor": "end", fill: "#6c8082", "font-size": 11 }, fmt(val, yMax < 10 ? 1 : 0)));
+      svg.appendChild(svgEl("text", { x: M.l - 8, y: y + 4, "text-anchor": "end", fill: "#5a6f72" }, fmt(val, yMax < 10 ? 1 : 0)));
     }
 
     const groupW = cw / ARMS.length;
@@ -447,18 +437,15 @@
         const labelVal = s.raw ? s.raw(arm) : val;
         if (h > 14 || labelVal > 0.05) {
           svg.appendChild(svgEl("text", {
-            x: bx + barW / 2, y: y - 4, "text-anchor": "middle", fill: "#364c4e", "font-size": 9.8, "font-weight": 650,
+            x: bx + barW / 2, y: y - 4, "text-anchor": "middle", fill: "#364c4e", "font-weight": 650,
           }, mode === "social" && s.key === "comf" ? fmt(labelVal, 2) : fmt(labelVal, labelVal >= 100 ? 0 : 1)));
         }
       });
 
       svg.appendChild(svgEl("text", {
-        x: cx, y: H - 30, "text-anchor": "middle",
-        fill: isSelected ? "#0b6e72" : "#3a5153", "font-size": 11.5, "font-weight": isSelected ? 750 : 600,
+        x: cx, y: H - 14, "text-anchor": "middle",
+        fill: isSelected ? "#0b6e72" : "#3a5153", "font-weight": isSelected ? 700 : 600,
       }, ARM_META[arm].label));
-      svg.appendChild(svgEl("text", {
-        x: cx, y: H - 15, "text-anchor": "middle", fill: "#7a8f91", "font-size": 10,
-      }, ARM_META[arm].short));
     });
 
     box.appendChild(svg);
@@ -478,8 +465,8 @@
       const alphas = ["0.0", "0.25", "1.0"];
       const labels = ["α = 0.0 (纯气候补偿)", "α = 0.25 (主基准)", "α = 1.0 (全温控阀)"];
       const series = [
-        { name: "5h 停机冷暴露 (K·h/户·日)", color: "#b84a27", get: (a) => sens.alpha_winter[a].direct_5h.comfort.all.occupied_cold_dwelling_K_h_per_dwelling_day },
-        { name: "2h 错峰冷暴露 (K·h/户·日)", color: "#c7821b", get: (a) => sens.alpha_winter[a].direct_2h_staggered.comfort.all.occupied_cold_dwelling_K_h_per_dwelling_day },
+        { name: "5h 停机冷暴露 (K·h/户·日)", color: "#b54826", get: (a) => sens.alpha_winter[a].direct_5h.comfort.all.occupied_cold_dwelling_K_h_per_dwelling_day },
+        { name: "2h 错峰冷暴露 (K·h/户·日)", color: "#b87a1c", get: (a) => sens.alpha_winter[a].direct_2h_staggered.comfort.all.occupied_cold_dwelling_K_h_per_dwelling_day },
         { name: "5h 重启峰值 (÷5 MWₑ)",      color: "#0b6e72", get: (a) => sens.alpha_winter[a].direct_5h.HeatPump.restart_peak_mw_e / 5, raw: (a) => sens.alpha_winter[a].direct_5h.HeatPump.restart_peak_mw_e },
       ];
       drawGroupedMiniBars(svg, box, tip, W, H, M, cw, ch, alphas, labels, series, (a, s) => s.raw ? `${fmt(s.raw(a), 2)} MWₑ` : `${fmt(s.get(a), 2)} K·h/户·日`);
@@ -494,9 +481,9 @@
       const cats = ["voluntary_dual", "direct_2h_staggered"];
       const labels = ["自愿双窗口 (Voluntary)", "直接控制 2h 错峰"];
       const series = [
-        { name: "关闭周末在家 · 日间湿家电转移 (MWh)", color: "#6c8082", get: (c) => ws.false[c].appliances.daytime_pv_wet_kwh_shifted / 1000 },
+        { name: "关闭周末在家 · 日间湿家电转移 (MWh)", color: "#5a6f72", get: (c) => ws.false[c].appliances.daytime_pv_wet_kwh_shifted / 1000 },
         { name: "开启周末在家 · 日间湿家电转移 (MWh)", color: "#0b6e72", get: (c) => ws.true[c].appliances.daytime_pv_wet_kwh_shifted / 1000 },
-        { name: "区域光伏新增吸收 (MWh)",             color: "#c7821b", get: (c) => ws.true[c].appliances.daytime_regional_wet_pv_gain_kwh / 1000 },
+        { name: "区域光伏新增吸收 (MWh)",             color: "#b87a1c", get: (c) => ws.true[c].appliances.daytime_regional_wet_pv_gain_kwh / 1000 },
       ];
       drawGroupedMiniBars(svg, box, tip, W, H, M, cw, ch, cats, labels, series, (c, s) => `${fmt(s.get(c), 2)} MWh`);
       const d = ws.enabled_minus_disabled.direct_2h_staggered;
@@ -508,7 +495,7 @@
       const series = [
         { name: "PV50 区域消纳率 (%)", color: "#0b6e72", get: (w) => pc.pv_50[w][state.arm].regional_self_consumption * 100 },
         { name: "PV70 区域消纳率 (%)", color: "#52a3a6", get: (w) => pc.pv_70[w][state.arm].regional_self_consumption * 100 },
-        { name: "PV50 单体自用率 (%)", color: "#c7821b", get: (w) => pc.pv_50[w][state.arm].private_self_consumption * 100 },
+        { name: "PV50 单体自用率 (%)", color: "#b87a1c", get: (w) => pc.pv_50[w][state.arm].private_self_consumption * 100 },
         { name: "PV70 单体自用率 (%)", color: "#e3b262", get: (w) => pc.pv_70[w][state.arm].private_self_consumption * 100 },
       ];
       drawGroupedMiniBars(svg, box, tip, W, H, M, cw, ch, cats, labels, series, (w, s) => `${fmt(s.get(w), 1)}%`);
@@ -528,7 +515,7 @@
       const col = i % 2, row = Math.floor(i / 2);
       const gx = M.l + col * 245, gy = 4 + row * 14;
       svg.appendChild(svgEl("rect", { x: gx, y: gy, width: 9, height: 9, rx: 2, fill: s.color }));
-      svg.appendChild(svgEl("text", { x: gx + 13, y: gy + 8.5, fill: "#486062", "font-size": 10.5, "font-weight": 600 }, s.name));
+      svg.appendChild(svgEl("text", { x: gx + 13, y: gy + 8.5, fill: "#486062", "font-weight": 600 }, s.name));
     });
 
     const topShift = series.length > 2 ? 12 : 0;
@@ -539,7 +526,7 @@
       const val = (yMax * k) / 4;
       const y = ys(val);
       svg.appendChild(svgEl("line", { x1: M.l, y1: y, x2: W - M.r, y2: y, stroke: k === 0 ? "#8da09d" : "#e5ece9" }));
-      svg.appendChild(svgEl("text", { x: M.l - 7, y: y + 4, "text-anchor": "end", fill: "#6c8082", "font-size": 10.5 }, fmt(val, yMax < 10 ? 1 : 0)));
+      svg.appendChild(svgEl("text", { x: M.l - 7, y: y + 4, "text-anchor": "end", fill: "#5a6f72" }, fmt(val, yMax < 10 ? 1 : 0)));
     }
 
     const gw = cw / cats.length;
@@ -560,9 +547,9 @@
         });
         r.addEventListener("mouseleave", () => { tip.hidden = true; });
         svg.appendChild(r);
-        svg.appendChild(svgEl("text", { x: bx + bw / 2, y: y - 3, "text-anchor": "middle", fill: "#364c4e", "font-size": 9.5, "font-weight": 650 }, fmt(s.raw ? s.raw(cat) : val, (s.raw ? s.raw(cat) : val) >= 100 ? 0 : 1)));
+        svg.appendChild(svgEl("text", { x: bx + bw / 2, y: y - 3, "text-anchor": "middle", fill: "#364c4e", "font-weight": 650 }, fmt(s.raw ? s.raw(cat) : val, (s.raw ? s.raw(cat) : val) >= 100 ? 0 : 1)));
       });
-      svg.appendChild(svgEl("text", { x: cx, y: H - 14, "text-anchor": "middle", fill: "#3a5153", "font-size": 11, "font-weight": 650 }, labels[ci]));
+      svg.appendChild(svgEl("text", { x: cx, y: H - 14, "text-anchor": "middle", fill: "#3a5153", "font-weight": 650 }, labels[ci]));
     });
   }
 
@@ -583,7 +570,8 @@
           <td>${fmtSign(pv.delta_E_reg_mwh, 1)}</td>
           <td>${fmtPct(pv.regional_self_consumption)} / ${fmtPct(pv.private_self_consumption)}</td>
           <td>${fmt(k.comfort.all.occupied_cold_dwelling_K_h_per_dwelling_day, 2)}</td>
-          <td>${fmt(k.comfort.all.occupied_hot_dwelling_K_h_per_dwelling_day, 2)}</td>
+          <td><strong>${fmt(k.comfort.all[HOT28], 2)}</strong></td>
+          <td>${fmt(k.comfort.all[HOT26], 2)}</td>
           <td>${fmt(k.appliances.wet_kwh_shifted / 1000, 1)}</td>
           <td>${fmtPct(k.willingness_violations.share_any_violation, 1)}</td>
         </tr>
@@ -601,8 +589,9 @@
             <th>区域热网晚峰<br>(MWₜₕ)</th>
             <th>区域 PV 增量<br>ΔE_reg (MWh)</th>
             <th>区域 / 单体<br>光伏消纳率</th>
-            <th>在室冷暴露<br>(K·h/户·日)</th>
-            <th>在室过热<br>(K·h/户·日)</th>
+            <th>在室冷暴露 &lt;19°C<br>(K·h/户·日)</th>
+            <th>显著过热 &gt;28°C<br>(K·h/户·日)</th>
+            <th>轻度过热 &gt;26°C<br>(K·h/户·日)</th>
             <th>湿家电转移<br>(MWh)</th>
             <th>意愿违背<br>(% 住户)</th>
           </tr>
@@ -622,23 +611,95 @@
   /* =========================================================================
    * LAYER 2: LAUSANNE 250M SPATIAL HEATMAP
    * ========================================================================= */
+  function spatialSpec(label, field, unit, palette, digits = 1, scale = 1) {
+    return {
+      label,
+      palette,
+      get: (grid) => Number.isFinite(grid[field]) ? grid[field] * scale : null,
+      fmt: (v) => Number.isFinite(v) ? `${fmt(v, digits)}${unit === "%" ? "" : " "}${unit}` : "—",
+    };
+  }
+
   const SPATIAL_SPECS = {
-    hp_share:                     { label: "热泵渗透率", unit: "%",           get: (g) => g.hp_share * 100,                 palette: "teal",  fmt: (v) => `${fmt(v, 0)}%` },
-    pv_share:                     { label: "屋顶光伏渗透率", unit: "%",       get: (g) => g.pv_share * 100,                 palette: "amber", fmt: (v) => `${fmt(v, 0)}%` },
-    dh_share:                     { label: "区域热网渗透率", unit: "%",       get: (g) => g.dh_share * 100,                 palette: "slate", fmt: (v) => `${fmt(v, 0)}%` },
-    winter_peak_shed_kw:          { label: "冬季错峰热泵削峰潜力", unit: "kWₑ", get: (g) => Math.max(0, g.winter_peak_shed_kw || 0), palette: "teal", fmt: (v) => `${fmt(v, 1)} kWₑ` },
-    winter_cold_kh_per_dw_day:    { label: "冬季 5h 断供在室冷暴露", unit: "K·h/户·日", get: (g) => (g.winter_cold_kh_per_dw || 0) / 7, palette: "terra", fmt: (v) => `${fmt(v, 2)} K·h/户·日` },
-    summer_overheat_kh_per_dw_day:{ label: "夏季基准在室过热暴露", unit: "K·h/户·日", get: (g) => (g.summer_overheat_kh_per_dw || 0) / 7, palette: "terra", fmt: (v) => `${fmt(v, 2)} K·h/户·日` },
-    pv_50_annual_mwh:             { label: "屋顶光伏年发电量 (PV50)", unit: "MWh", get: (g) => g.pv_50_annual_mwh || 0,     palette: "amber", fmt: (v) => `${fmt(v, 1)} MWh` },
+    hp_share: spatialSpec("热泵渗透率", "hp_share", "%", "teal", 0, 100),
+    pv_share: spatialSpec("屋顶光伏渗透率", "pv_share", "%", "amber", 0, 100),
+    dh_share: spatialSpec("区域热网渗透率", "dh_share", "%", "slate", 0, 100),
+    winter_peak_shed_kw: spatialSpec("冬季错峰热泵削峰 · 17–20h", "winter_peak_shed_kw", "kWₑ", "teal"),
+    winter_hp_shed_5h_kw: spatialSpec("冬季 5h 热泵削峰 · 17–22h", "winter_hp_shed_5h_kw", "kWₑ", "teal"),
+    wet_evening_shed_kw: spatialSpec("湿家电直控晚峰削减 · 17–22h", "wet_evening_shed_kw", "kWₑ", "teal", 2),
+    wet_shifted_kwh_week: spatialSpec("湿家电直控周移峰电量", "wet_shifted_kwh_week", "kWh/周", "teal"),
+    winter_cold_kh_per_dw_day: spatialSpec("冬季 5h 在室冷暴露 <19°C", "winter_cold_kh_per_dw", COMFORT_UNIT, "terra", 2, 1 / WEEK_DAYS),
+    summer_overheat_28_kh_per_dw_day: spatialSpec("夏季基准在室显著过热 >28°C", "summer_overheat_28_kh_per_dw", COMFORT_UNIT, "terra", 2, 1 / WEEK_DAYS),
+    summer_overheat_kh_per_dw_day: spatialSpec("夏季基准在室轻度过热 >26°C", "summer_overheat_kh_per_dw", COMFORT_UNIT, "terra", 2, 1 / WEEK_DAYS),
+    pv_50_annual_mwh: spatialSpec("屋顶光伏年发电量 PV50", "pv_50_annual_mwh", "MWh", "amber"),
   };
+
+  function traceMapPolygons(ctx, polygons, project) {
+    ctx.beginPath();
+    for (const rings of polygons) {
+      for (const ring of rings) {
+        ring.forEach(([lon, lat], i) => {
+          const [x, y] = project(lon, lat);
+          if (i === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        });
+        ctx.closePath();
+      }
+    }
+  }
+
+  function drawCommuneLabels(ctx, communes, project, width, height) {
+    const offsets = [[0, 0], [0, -16], [0, 16], [-28, -14], [28, -14],
+      [-28, 14], [28, 14], [0, -32], [0, 32], [-44, 0], [44, 0], [-38, 29], [38, 29]];
+    const positions = [];
+    const byName = new Map(communes.map((commune) => [commune.name, commune]));
+    ctx.save();
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    for (const [name, label] of Object.entries(COMMUNE_LABELS)) {
+      const commune = byName.get(name);
+      if (!commune) continue;
+      const [px, py] = project(...commune.centroid);
+      if (px < 0 || px > width || py < 0 || py > height) continue;
+      const font = `${name === "Lausanne" ? 700 : 600} 12px system-ui, sans-serif`;
+      ctx.font = font;
+      const half = ctx.measureText(label).width / 2 + 4;
+      for (const [dx, dy] of offsets) {
+        const x = px + dx, y = py + dy;
+        if (x - half < 4 || x + half > width - 4 || y < 10 || y > height - 36) continue;
+        if (positions.some((p) => Math.abs(p.x - x) < p.half + half && Math.abs(p.y - y) < 15)) continue;
+        positions.push({ x, y, px, py, half, label, font, color: SECTOR_COLORS[commune.sector] || "#5a6f72" });
+        break;
+      }
+    }
+    for (const { x, y, px, py } of positions) {
+      if (x === px && y === py) continue;
+      ctx.beginPath();
+      ctx.moveTo(px, py);
+      ctx.lineTo(x, y);
+      ctx.strokeStyle = "#6b7d7d";
+      ctx.lineWidth = 0.7;
+      ctx.stroke();
+    }
+    for (const { x, y, label, font, color } of positions) {
+      ctx.font = font;
+      ctx.strokeStyle = "#fff";
+      ctx.lineWidth = 3.5;
+      ctx.lineJoin = "round";
+      ctx.strokeText(label, x, y);
+      ctx.fillStyle = color;
+      ctx.fillText(label, x, y);
+    }
+    ctx.restore();
+  }
 
   function colorForPalette(palette, t) {
     const u = Math.max(0, Math.min(1, t));
     const stops = {
       teal:  [[234, 244, 243], [134, 198, 198], [11, 110, 114], [10, 58, 66]],
-      amber: [[253, 248, 232], [244, 206, 118], [204, 128, 22], [128, 66, 8]],
-      terra: [[249, 241, 236], [239, 174, 138], [190, 76, 40],  [112, 24, 28]],
-      slate: [[238, 241, 243], [164, 184, 194], [69, 102, 118], [26, 48, 60]],
+      amber: [[253, 248, 232], [244, 206, 118], [184, 122, 28], [128, 66, 8]],
+      terra: [[249, 241, 236], [239, 174, 138], [181, 72, 38],  [112, 24, 28]],
+      slate: [[238, 241, 243], [164, 184, 194], [90, 111, 114], [26, 48, 60]],
     }[palette];
     const scaled = u * (stops.length - 1);
     const idx = Math.min(stops.length - 2, Math.floor(scaled));
@@ -722,7 +783,7 @@
     const spec = SPATIAL_SPECS[state.spatialLayer];
     const values = grids.map(spec.get).filter((v) => Number.isFinite(v));
     const sorted = [...values].sort((a, b) => a - b);
-    const p96 = sorted[Math.floor(sorted.length * 0.96)] || 1;
+    const p96 = sorted[Math.floor(sorted.length * 0.96)] || sorted[sorted.length - 1] || 1;
     const maxV = state.spatialLayer.endsWith("_share") ? 100 : Math.max(p96, 1e-4);
 
     // Coordinate projection using exact LV95 grid_x / grid_y (isotropic!)
@@ -740,7 +801,7 @@
     const offX = (W - spanX * cellPx) / 2;
     const offY = (H - spanY * cellPx) / 2 - 4;
 
-    // Approximate WGS84 -> LV95 for shoreline & landmarks (accurate to ~20m around Lausanne)
+    // WGS84 to LV95 for boundaries so they align with the 250 m grid.
     const lonLatToPx = (lon, lat) => {
       const lp = (lat * 3600 - 169028.66) / 10000;
       const bp = (lon * 3600 - 26782.5) / 10000;
@@ -752,27 +813,27 @@
 
     ctx.clearRect(0, 0, W, H);
 
-    // Draw stylized Lac Léman water polygon south of shoreline
-    ctx.save();
-    ctx.beginPath();
-    LAKE_SHORELINE.forEach(([lon, lat], i) => {
-      const [px, py] = lonLatToPx(lon, lat);
-      if (i === 0) ctx.moveTo(0, py);
-      ctx.lineTo(px, py);
-    });
-    ctx.lineTo(W, H);
-    ctx.lineTo(0, H);
-    ctx.closePath();
-    ctx.fillStyle = "rgba(181, 217, 232, 0.55)";
-    ctx.fill();
-    ctx.strokeStyle = "rgba(86, 148, 174, 0.65)";
-    ctx.lineWidth = 1.5;
-    ctx.stroke();
-    ctx.fillStyle = "rgba(44, 102, 126, 0.72)";
-    ctx.font = "italic 600 13px system-ui, sans-serif";
-    const [lx, ly] = lonLatToPx(6.62, 46.498);
-    ctx.fillText("Lac Léman (日内瓦湖)", Math.max(20, lx - 55), Math.min(H - 14, ly + 12));
-    ctx.restore();
+    const boundaries = state.core.map_boundaries || {};
+    if (boundaries.lake?.length) {
+      traceMapPolygons(ctx, boundaries.lake, lonLatToPx);
+      ctx.fillStyle = "#dcebf1";
+      ctx.fill("evenodd");
+      ctx.strokeStyle = "#a0bcc7";
+      ctx.lineWidth = 0.9;
+      ctx.stroke();
+      const [lx, ly] = lonLatToPx(6.60, 46.493);
+      if (ly < H - 14 && ly > 14) {
+        ctx.fillStyle = "#526e7b";
+        ctx.font = "italic 12px system-ui, sans-serif";
+        ctx.fillText("Lac Léman", Math.max(12, lx), ly);
+      }
+    }
+    if (state.spatialShowBoundaries && boundaries.context_communes?.length) {
+      traceMapPolygons(ctx, boundaries.context_communes.flatMap((commune) => commune.rings), lonLatToPx);
+      ctx.strokeStyle = "#c9d4d0";
+      ctx.lineWidth = 0.7;
+      ctx.stroke();
+    }
 
     // Draw all 1,464 grid cells
     const geom = [];
@@ -783,7 +844,7 @@
       const val = spec.get(g);
       const t = val / maxV;
       const hasInsp = g.sampled_egids.some((id) => state.inspectorSet.has(id));
-      ctx.fillStyle = colorForPalette(spec.palette, t);
+      ctx.fillStyle = Number.isFinite(val) ? colorForPalette(spec.palette, t) : "#e4e8e6";
       ctx.globalAlpha = (state.spatialHighlightInsp && !hasInsp) ? 0.22 : 0.94;
       ctx.fillRect(x, y, Math.max(1.5, cellPx - gap), Math.max(1.5, cellPx - gap));
       if (state.spatialHighlightInsp && hasInsp) {
@@ -797,6 +858,17 @@
     ctx.globalAlpha = 1;
     state.spatialCellsGeom = geom;
 
+    if (state.spatialShowBoundaries && boundaries.study_communes?.length) {
+      const communes = boundaries.study_communes;
+      for (const commune of communes) {
+        traceMapPolygons(ctx, commune.rings, lonLatToPx);
+        ctx.strokeStyle = SECTOR_COLORS[commune.sector] || "#5a6f72";
+        ctx.lineWidth = commune.name === "Lausanne" ? 1.6 : 0.9;
+        ctx.stroke();
+      }
+      drawCommuneLabels(ctx, communes, lonLatToPx, W, H);
+    }
+
     // Highlight pinned & hovered cells
     const drawOutline = (g, stroke, lw) => {
       if (!g) return;
@@ -807,26 +879,7 @@
       ctx.strokeRect(x - 1, y - 1, cellPx + 2, cellPx + 2);
     };
     drawOutline(state.pinnedGrid, "#142628", 2.4);
-    drawOutline(state.hoveredGrid, "#b84a27", 2.0);
-
-    // Draw landmark reference labels cleanly
-    ctx.font = "600 10.5px system-ui, sans-serif";
-    for (const lm of LANDMARKS) {
-      const [px, py] = lonLatToPx(lm.lon, lm.lat);
-      if (px < 10 || px > W - 60 || py < 14 || py > H - 14) continue;
-      ctx.beginPath();
-      ctx.arc(px, py, 2.8, 0, Math.PI * 2);
-      ctx.fillStyle = "#142628";
-      ctx.fill();
-      ctx.strokeStyle = "#ffffff";
-      ctx.lineWidth = 1.2;
-      ctx.stroke();
-      ctx.lineWidth = 3;
-      ctx.strokeStyle = "rgba(255,255,255,0.88)";
-      ctx.strokeText(lm.name, px + 6, py + 3.5);
-      ctx.fillStyle = "#142628";
-      ctx.fillText(lm.name, px + 6, py + 3.5);
-    }
+    drawOutline(state.hoveredGrid, "#b54826", 2.0);
 
     // Scale bar (2 km = 8 grids)
     const barPx = 8 * cellPx;
@@ -839,7 +892,7 @@
     ctx.lineTo(W - 18, H - 18);
     ctx.stroke();
     ctx.fillStyle = "#142628";
-    ctx.font = "600 10.5px system-ui, sans-serif";
+    ctx.font = "600 12px system-ui, sans-serif";
     ctx.fillText("2 km", W - barPx / 2 - 28, H - 22);
 
     // Legend & summary
@@ -849,9 +902,18 @@
       <span class="legend-bar" style="background:linear-gradient(90deg, ${grad})"></span>
       <span>${esc(spec.fmt(maxV))}${state.spatialLayer.endsWith("_share") ? "" : " (P96+)"}</span>
     `;
-    const median = sorted[Math.floor(sorted.length / 2)] || 0;
-    const mean = values.reduce((a, b) => a + b, 0) / Math.max(values.length, 1);
-    $("#spatial-stats").textContent = `全部 ${grids.length} 个网格 · 中位数 ${spec.fmt(median)} · 均值 ${spec.fmt(mean)} · 最大 ${spec.fmt(sorted[sorted.length - 1] || 0)}`;
+    const middle = Math.floor(sorted.length / 2);
+    const median = (sorted[middle] + sorted[Math.ceil(sorted.length / 2) - 1]) / 2;
+    const mean = values.reduce((a, b) => a + b, 0) / values.length;
+    $("#spatial-stats").textContent = `${fmtInt(grids.length)} 个网格 · 中位数 ${spec.fmt(median)} · 均值 ${spec.fmt(mean)} · 最大 ${spec.fmt(sorted[sorted.length - 1])}`;
+    const legend = $("#spatial-boundary-legend");
+    legend.hidden = !state.spatialShowBoundaries || !boundaries.study_communes?.length;
+    if (!legend.hidden) {
+      const missing = boundaries.missing_study_communes || [];
+      legend.innerHTML = `<div class="legend-inline" aria-label="研究分区">${Object.entries(SECTOR_COLORS).map(([sector, color]) =>
+        `<span><i class="sw" style="background:${color}"></i>${sector}</span>`
+      ).join("")}</div>${missing.length ? `<span class="map-stats">边界数据缺少 ${esc(missing.join("、"))}</span>` : ""}`;
+    }
   }
 
   function renderSpatialDetail(g) {
@@ -866,7 +928,7 @@
           <div class="bldg-mini">
             <div>
               <strong>EGID ${esc(b.egid)}</strong> ${heatTag(b.heatingSystem, b.raw_heating_system)}<br>
-              <span style="color:#6c8082">${esc(CLASS_LABELS[b.dwelling_class] || b.dwelling_class)} · ${b.dwellings} 户 · ${esc(b.era)} · ${b.pvAdopted ? "有PV" : "无PV"}</span>
+              <span style="color:#5a6f72">${esc(CLASS_LABELS[b.dwelling_class] || b.dwelling_class)} · ${b.dwellings} 户 · ${esc(b.era)} · ${b.pvAdopted ? "有PV" : "无PV"}</span>
             </div>
             ${hasDeep ? `<button class="btn-jump" data-egid="${esc(b.egid)}">深度检验 →</button>` : `<span class="tag tag-other">在 480 表中</span>`}
           </div>
@@ -882,12 +944,12 @@
         })
         .sort((a, b) => a.dist - b.dist)
         .slice(0, 3);
-      listHtml = `<p style="font-size:12px;color:#6c8082">该网格指标由 480 栋同分层均值回填（无直接抽样建筑）。邻近可深度检验建筑：</p>` +
+      listHtml = `<p class="sub">该网格指标由 480 栋同分层均值回填（无直接抽样建筑）。邻近可深度检验建筑：</p>` +
         nearest.map(({ b, dist }) => `
           <div class="bldg-mini">
             <div>
               <strong>EGID ${esc(b.egid)}</strong> (${fmt(dist, 0)}m) ${heatTag(b.heatingSystem, b.raw_heating_system)}<br>
-              <span style="color:#6c8082">${esc(CLASS_LABELS[b.dwelling_class] || b.dwelling_class)} · ${b.dwellings} 户 · ${esc(b.era)}</span>
+              <span style="color:#5a6f72">${esc(CLASS_LABELS[b.dwelling_class] || b.dwelling_class)} · ${b.dwellings} 户 · ${esc(b.era)}</span>
             </div>
             <button class="btn-jump" data-egid="${esc(b.egid)}">深度检验 →</button>
           </div>
@@ -895,18 +957,23 @@
     }
 
     $("#spatial-detail-body").innerHTML = `
-      <div style="font-size:13px;font-weight:700;color:#0b6e72">网格 (${g.grid_x}, ${g.grid_y}) · ${fmt(g.lat, 4)}°N, ${fmt(g.lon, 4)}°E</div>
+      <div class="side-title">网格 (${g.grid_x}, ${g.grid_y}) · ${fmt(g.lat, 4)}°N, ${fmt(g.lon, 4)}°E</div>
       <div class="side-kv-grid">
         <div class="side-kv"><div class="k">存量建筑 / 住户</div><div class="v">${g.n_buildings} 栋 · ${g.n_dwellings} 户</div></div>
         <div class="side-kv"><div class="k">新建建筑比例 (2050)</div><div class="v">${fmtPct(g.new_share, 0)}</div></div>
         <div class="side-kv"><div class="k">热泵渗透率 (HP)</div><div class="v">${fmtPct(g.hp_share, 1)}</div></div>
         <div class="side-kv"><div class="k">屋顶光伏渗透率 (PV)</div><div class="v">${fmtPct(g.pv_share, 1)}</div></div>
         <div class="side-kv"><div class="k">区域热网渗透率 (DH)</div><div class="v">${fmtPct(g.dh_share, 1)}</div></div>
-        <div class="side-kv"><div class="k">冬季错峰热泵削峰</div><div class="v">${fmt(g.winter_peak_shed_kw, 1)} kWₑ</div></div>
-        <div class="side-kv"><div class="k">冬季 5h 冷暴露</div><div class="v">${fmt((g.winter_cold_kh_per_dw || 0) / 7, 2)} K·h/户·日</div></div>
-        <div class="side-kv"><div class="k">夏季基准过热暴露</div><div class="v">${fmt((g.summer_overheat_kh_per_dw || 0) / 7, 2)} K·h/户·日</div></div>
+        ${[
+          "winter_peak_shed_kw", "winter_hp_shed_5h_kw", "wet_evening_shed_kw", "wet_shifted_kwh_week",
+          "winter_cold_kh_per_dw_day", "summer_overheat_28_kh_per_dw_day", "summer_overheat_kh_per_dw_day",
+          "pv_50_annual_mwh",
+        ].map((key) => {
+          const spec = SPATIAL_SPECS[key];
+          return `<div class="side-kv"><div class="k">${esc(spec.label)}</div><div class="v">${esc(spec.fmt(spec.get(g)))}</div></div>`;
+        }).join("")}
       </div>
-      <div style="font-size:12.5px;font-weight:700;margin-top:4px">网格抽样与钻取检验</div>
+      <h3 class="side-title">抽样建筑</h3>
       <div class="bldg-mini-list">${listHtml}</div>
     `;
     $$("#spatial-detail-body .btn-jump").forEach((btn) => {
@@ -940,7 +1007,7 @@
       const stacks = [
         { key: "non_hvac_mwh_e",   name: "非暖通基础电", color: "#8ba4a8" },
         { key: "hp_heating_mwh_e", name: "热泵供暖电",   color: "#0b6e72" },
-        { key: "hp_cooling_mwh_e", name: "热泵制冷电",   color: "#b84a27" },
+        { key: "hp_cooling_mwh_e", name: "热泵制冷电",   color: "#b54826" },
       ];
       const maxLoad = Math.max(...months.map((m) => (monthly[m].total_electric_mwh_e) / 1000));
       const maxPV = Math.max(...months.map((m) => monthly[m].pv_70.generation_mwh / 1000));
@@ -948,23 +1015,23 @@
       const yScale = (v) => M.t + ch - (v / yMax) * ch;
 
       // Legend
-      [...stacks, { name: "PV 50% 发电", color: "#c7821b", line: true }, { name: "PV 70% 上限", color: "#d99d3b", dash: true }].forEach((s, i) => {
+      [...stacks, { name: "PV 50% 发电", color: "#b87a1c", line: true }, { name: "PV 70% 上限", color: "#d99d3b", dash: true }].forEach((s, i) => {
         const gx = M.l + i * 104;
         if (s.line || s.dash) {
           svg.appendChild(svgEl("line", { x1: gx, y1: 11, x2: gx + 14, y2: 11, stroke: s.color, "stroke-width": 2.4, "stroke-dasharray": s.dash ? "4,3" : "" }));
         } else {
           svg.appendChild(svgEl("rect", { x: gx, y: 6, width: 9, height: 9, rx: 2, fill: s.color }));
         }
-        svg.appendChild(svgEl("text", { x: gx + (s.line || s.dash ? 18 : 13), y: 14, fill: "#486062", "font-size": 10.2, "font-weight": 600 }, s.name));
+        svg.appendChild(svgEl("text", { x: gx + (s.line || s.dash ? 18 : 13), y: 14, fill: "#486062", "font-weight": 600 }, s.name));
       });
 
       for (let k = 0; k <= 4; k++) {
         const val = (yMax * k) / 4;
         const y = yScale(val);
         svg.appendChild(svgEl("line", { x1: M.l, y1: y, x2: W - M.r, y2: y, stroke: k === 0 ? "#8da09d" : "#e5ece9" }));
-        svg.appendChild(svgEl("text", { x: M.l - 7, y: y + 4, "text-anchor": "end", fill: "#6c8082", "font-size": 10.5 }, `${fmt(val, 0)}`));
+        svg.appendChild(svgEl("text", { x: M.l - 7, y: y + 4, "text-anchor": "end", fill: "#5a6f72" }, `${fmt(val, 0)}`));
       }
-      svg.appendChild(svgEl("text", { x: 14, y: M.t + ch / 2, fill: "#6c8082", "font-size": 10.5, transform: `rotate(-90 14 ${M.t + ch / 2})`, "text-anchor": "middle" }, "月度电量 (GWhₑ)"));
+      svg.appendChild(svgEl("text", { x: 14, y: M.t + ch / 2, fill: "#5a6f72", transform: `rotate(-90 14 ${M.t + ch / 2})`, "text-anchor": "middle" }, "月度电量 (GWhₑ)"));
 
       const stepW = cw / 12, barW = stepW * 0.56;
       const pv50Pts = [], pv70Pts = [];
@@ -995,10 +1062,10 @@
         });
         hit.addEventListener("mouseleave", () => { tip.hidden = true; });
         svg.appendChild(hit);
-        svg.appendChild(svgEl("text", { x: cx, y: H - 14, "text-anchor": "middle", fill: "#486062", "font-size": 10.8, "font-weight": 600 }, `${m}月`));
+        svg.appendChild(svgEl("text", { x: cx, y: H - 14, "text-anchor": "middle", fill: "#486062", "font-weight": 600 }, `${m}月`));
       });
       svg.appendChild(svgEl("polyline", { points: pv70Pts.join(" "), fill: "none", stroke: "#d99d3b", "stroke-width": 2, "stroke-dasharray": "4,3" }));
-      svg.appendChild(svgEl("polyline", { points: pv50Pts.join(" "), fill: "none", stroke: "#c7821b", "stroke-width": 2.6 }));
+      svg.appendChild(svgEl("polyline", { points: pv50Pts.join(" "), fill: "none", stroke: "#b87a1c", "stroke-width": 2.6 }));
 
       const pvTot = total[state.pv];
       sum.innerHTML = `
@@ -1007,7 +1074,7 @@
       `;
     } else {
       const stacks = [
-        { key: "dh_mwh_th",    name: "区域热网 (GWhₜₕ)",     color: "#c7821b" },
+        { key: "dh_mwh_th",    name: "区域热网 (GWhₜₕ)",     color: "#b87a1c" },
         { key: "other_mwh_th", name: "气/油/木热源 (GWhₜₕ)", color: "#8b9da0" },
         { key: "hp_heating_mwh_e", name: "热泵供暖用电 (GWhₑ)", color: "#0b6e72" },
       ];
@@ -1016,13 +1083,13 @@
       stacks.forEach((s, i) => {
         const gx = M.l + i * 172;
         svg.appendChild(svgEl("rect", { x: gx, y: 6, width: 9, height: 9, rx: 2, fill: s.color }));
-        svg.appendChild(svgEl("text", { x: gx + 14, y: 14, fill: "#486062", "font-size": 10.5, "font-weight": 600 }, s.name));
+        svg.appendChild(svgEl("text", { x: gx + 14, y: 14, fill: "#486062", "font-weight": 600 }, s.name));
       });
       for (let k = 0; k <= 4; k++) {
         const val = (yMax * k) / 4;
         const y = yScale(val);
         svg.appendChild(svgEl("line", { x1: M.l, y1: y, x2: W - M.r, y2: y, stroke: k === 0 ? "#8da09d" : "#e5ece9" }));
-        svg.appendChild(svgEl("text", { x: M.l - 7, y: y + 4, "text-anchor": "end", fill: "#6c8082", "font-size": 10.5 }, fmt(val, 0)));
+        svg.appendChild(svgEl("text", { x: M.l - 7, y: y + 4, "text-anchor": "end", fill: "#5a6f72" }, fmt(val, 0)));
       }
       const stepW = cw / 12, barW = stepW * 0.56;
       months.forEach((m, i) => {
@@ -1046,7 +1113,7 @@
         });
         hit.addEventListener("mouseleave", () => { tip.hidden = true; });
         svg.appendChild(hit);
-        svg.appendChild(svgEl("text", { x: cx, y: H - 14, "text-anchor": "middle", fill: "#486062", "font-size": 10.8, "font-weight": 600 }, `${m}月`));
+        svg.appendChild(svgEl("text", { x: cx, y: H - 14, "text-anchor": "middle", fill: "#486062", "font-weight": 600 }, `${m}月`));
       });
       sum.innerHTML = `
         <span>全年热泵供暖用电 <strong>${fmt(total.hp_heating_mwh_e / 1000, 1)} GWhₑ</strong></span>
@@ -1094,8 +1161,8 @@
       yUnit = "MWₑ";
       lines = [
         { name: "基准总用电", color: "#0b6e72", dash: "5,4", width: 1.8, data: getArr("baseline", "total_elec_mw") },
-        { name: `${ARM_META[state.arm].label} 总用电`, color: "#b84a27", dash: "", width: 2.5, data: getArr(state.arm, "total_elec_mw") },
-        { name: `屋顶光伏 ${state.pv === "pv_50" ? "PV50" : "PV70"}`, color: "#c7821b", dash: "", width: 2.1, fill: "rgba(199,130,27,0.14)", data: getArr("baseline", state.pv === "pv_50" ? "pv_50_mw" : "pv_70_mw") },
+        { name: `${ARM_META[state.arm].label} 总用电`, color: "#b54826", dash: "", width: 2.5, data: getArr(state.arm, "total_elec_mw") },
+        { name: `屋顶光伏 ${state.pv === "pv_50" ? "PV50" : "PV70"}`, color: "#b87a1c", dash: "", width: 2.1, fill: "rgba(199,130,27,0.14)", data: getArr("baseline", state.pv === "pv_50" ? "pv_50_mw" : "pv_70_mw") },
       ];
     } else if (chKey === "wet") {
       yUnit = "MWₑ";
@@ -1120,8 +1187,8 @@
       yMinFixed = null;
       lines = [
         { name: `${ARM_META[state.arm].label} · 热泵均温`, color: "#0b6e72", dash: "", width: 2.4, data: getArr(state.arm, "mean_t_air_hp") },
-        { name: `${ARM_META[state.arm].label} · 热网均温`, color: "#c7821b", dash: "", width: 2.0, data: getArr(state.arm, "mean_t_air_dh") },
-        { name: `${ARM_META[state.arm].label} · 其他热源均温`, color: "#b84a27", dash: "", width: 2.0, data: getArr(state.arm, "mean_t_air_other") },
+        { name: `${ARM_META[state.arm].label} · 热网均温`, color: "#b87a1c", dash: "", width: 2.0, data: getArr(state.arm, "mean_t_air_dh") },
+        { name: `${ARM_META[state.arm].label} · 其他热源均温`, color: "#b54826", dash: "", width: 2.0, data: getArr(state.arm, "mean_t_air_other") },
         { name: "基准 · 热泵均温", color: "#0b6e72", dash: "4,4", width: 1.4, data: getArr("baseline", "mean_t_air_hp") },
       ];
     }
@@ -1134,7 +1201,7 @@
     const cw = W - M.l - M.r, ch = H - M.t - M.b;
     const flat = lines.flatMap((l) => l.data);
     const yMin = yMinFixed !== null ? yMinFixed : Math.floor(Math.min(...flat, 18.5) - 0.5);
-    const yMax = yMinFixed !== null ? niceMax(Math.max(...flat, 1) * 1.12, 2) : Math.ceil(Math.max(...flat, 26.5) + 0.5);
+    const yMax = yMinFixed !== null ? niceMax(Math.max(...flat, 1) * 1.12, 2) : Math.ceil(Math.max(...flat, 28.5) + 0.5);
     const xScale = (i) => M.l + (i / (n - 1)) * cw;
     const yScale = (v) => M.t + ch - ((v - yMin) / Math.max(yMax - yMin, 1e-6)) * ch;
 
@@ -1156,12 +1223,12 @@
       const val = yMin + ((yMax - yMin) * k) / 4;
       const y = yScale(val);
       svg.appendChild(svgEl("line", { x1: M.l, y1: y, x2: W - M.r, y2: y, stroke: k === 0 ? "#8da09d" : "#e5ece9" }));
-      svg.appendChild(svgEl("text", { x: M.l - 7, y: y + 4, "text-anchor": "end", fill: "#6c8082", "font-size": 10.5 }, fmt(val, yMax < 10 ? 1 : 0)));
+      svg.appendChild(svgEl("text", { x: M.l - 7, y: y + 4, "text-anchor": "end", fill: "#5a6f72" }, fmt(val, yMax < 10 ? 1 : 0)));
     }
     if (chKey === "temp") {
-      [19, 26].forEach((ref) => {
+      [19, 26, 28].forEach((ref) => {
         if (ref >= yMin && ref <= yMax) {
-          svg.appendChild(svgEl("line", { x1: M.l, y1: yScale(ref), x2: W - M.r, y2: yScale(ref), stroke: "#6c8082", "stroke-dasharray": "3,3", "stroke-width": 1.1 }));
+          svg.appendChild(svgEl("line", { x1: M.l, y1: yScale(ref), x2: W - M.r, y2: yScale(ref), stroke: "#5a6f72", "stroke-dasharray": "3,3", "stroke-width": 1.1 }));
         }
       });
     }
@@ -1172,13 +1239,13 @@
         const idx = Math.min(n - 1, h * 4);
         const x = xScale(idx);
         svg.appendChild(svgEl("line", { x1: x, y1: M.t + ch, x2: x, y2: M.t + ch + 4, stroke: "#8da09d" }));
-        svg.appendChild(svgEl("text", { x, y: H - 14, "text-anchor": "middle", fill: "#486062", "font-size": 10.5 }, `${String(h).padStart(2, "0")}:00`));
+        svg.appendChild(svgEl("text", { x, y: H - 14, "text-anchor": "middle", fill: "#486062" }, `${String(h).padStart(2, "0")}:00`));
       }
     } else {
       for (let d = 0; d < 7; d++) {
         const x = xScale(d * 96);
         svg.appendChild(svgEl("line", { x1: x, y1: M.t, x2: x, y2: M.t + ch, stroke: "#dce4e1", "stroke-dasharray": "2,3" }));
-        svg.appendChild(svgEl("text", { x: x + cw / 14, y: H - 14, "text-anchor": "middle", fill: "#486062", "font-size": 10.5 }, timestamps[d * 96].slice(5, 10)));
+        svg.appendChild(svgEl("text", { x: x + cw / 14, y: H - 14, "text-anchor": "middle", fill: "#486062" }, timestamps[d * 96].slice(5, 10)));
       }
     }
 
@@ -1237,48 +1304,41 @@
       return String(val);
     };
 
+    const arms = ["voluntary_dual", state.arm, "direct_5h"];
+    const primaryField = isSummer ? "hot_28_K_h_per_dw_day" : "cold_K_h_per_dw_day";
     for (const row of state.core.equity) {
       const key = String(row[dim]);
       if (!groups.has(key)) {
         groups.set(key, {
-          key, label: labelFor(row[dim]), dw: 0, bldg: 0,
-          volCold: 0, volHot: 0, volViol: 0, volWet: 0, volDelay: 0,
-          dirCold: 0, dirHot: 0, dirViol: 0, dirWet: 0, dirDelay: 0,
-          d5Cold: 0, d5Hot: 0,
+          label: labelFor(row[dim]), dw: 0,
+          exposures: arms.map(() => ({ primary: 0, hot26: 0 })),
+          volViol: 0, dirViol: 0, dirWet: 0, dirDelay: 0,
         });
       }
       const g = groups.get(key);
       const dw = row.weighted_dwellings;
-      const v = row.weeks[wk].voluntary_dual;
-      const d = row.weeks[wk][state.arm === "baseline" ? "direct_2h_staggered" : state.arm];
-      const d5 = row.weeks[wk].direct_5h;
+      const week = row.weeks[wk];
       g.dw += dw;
-      g.bldg += row.weighted_buildings;
-      g.volCold += v.cold_K_h_per_dw_day * dw;
-      g.volHot  += v.hot_K_h_per_dw_day * dw;
-      g.volViol += v.share_willingness_violation * dw;
-      g.volWet  += v.wet_kwh_shifted;
-      g.volDelay += v.chore_delay_h_per_dw * dw;
-      g.dirCold += d.cold_K_h_per_dw_day * dw;
-      g.dirHot  += d.hot_K_h_per_dw_day * dw;
-      g.dirViol += d.share_willingness_violation * dw;
-      g.dirWet  += d.wet_kwh_shifted;
-      g.dirDelay += d.chore_delay_h_per_dw * dw;
-      g.d5Cold  += d5.cold_K_h_per_dw_day * dw;
-      g.d5Hot   += d5.hot_K_h_per_dw_day * dw;
+      arms.forEach((arm, i) => {
+        g.exposures[i].primary += (week[arm][primaryField] ?? NaN) * dw;
+        g.exposures[i].hot26 += (week[arm].hot_K_h_per_dw_day ?? NaN) * dw;
+      });
+      const selected = week[state.arm];
+      g.volViol += week.voluntary_dual.share_willingness_violation * dw;
+      g.dirViol += selected.share_willingness_violation * dw;
+      g.dirWet += selected.wet_kwh_shifted;
+      g.dirDelay += selected.chore_delay_h_per_dw * dw;
     }
 
     const items = Array.from(groups.values()).map((g) => ({
       ...g,
-      volComf: (isSummer ? g.volHot : g.volCold) / g.dw,
-      dirComf: (isSummer ? g.dirHot : g.dirCold) / g.dw,
-      d5Comf:  (isSummer ? g.d5Hot  : g.d5Cold) / g.dw,
+      exposures: g.exposures.map(({ primary, hot26 }) => ({ primary: primary / g.dw, hot26: hot26 / g.dw })),
       volViolShare: g.volViol / g.dw,
       dirViolShare: g.dirViol / g.dw,
-      dirDelayAvg:  g.dirDelay / g.dw,
+      dirDelayAvg: g.dirDelay / g.dw,
     }));
 
-    const cmpArmLabel = ARM_META[state.arm === "baseline" ? "direct_2h_staggered" : state.arm].label;
+    const cmpArmLabel = ARM_META[state.arm].label;
     const box = $("#chart-equity-bars");
     const W = 560, H = 285, M = { t: 28, r: 18, b: 50, l: 48 };
     const cw = W - M.l - M.r, ch = H - M.t - M.b;
@@ -1286,23 +1346,32 @@
     const svg = svgEl("svg", { viewBox: `0 0 ${W} ${H}` });
     const tip = makeTooltip(box);
 
+    const threshold = isSummer ? ">28°C" : "<19°C";
     const series = [
-      { name: `自愿双窗口 ${isSummer ? "过热" : "冷"}暴露`, color: "#2f7d5b", get: (it) => it.volComf },
-      { name: `${cmpArmLabel} ${isSummer ? "过热" : "冷"}暴露`, color: "#c7821b", get: (it) => it.dirComf },
-      { name: `5h 停机 ${isSummer ? "过热" : "冷"}暴露`, color: "#b84a27", get: (it) => it.d5Comf },
-    ];
-    drawGroupedMiniBars(svg, box, tip, W, H, M, cw, ch, items, items.map((i) => i.label), series, (it, s) => `${fmt(s.get(it), 2)} K·h/户·日`);
+      { name: "自愿双窗口", color: "#4d785e" },
+      { name: cmpArmLabel, color: "#b87a1c" },
+      { name: "5h 停机", color: "#b54826" },
+    ].map((item, index) => ({
+      ...item, name: `${item.name} · ${threshold}`, index,
+      get: (it) => Number.isFinite(it.exposures[index].primary) ? it.exposures[index].primary : 0,
+    }));
+    drawGroupedMiniBars(svg, box, tip, W, H, M, cw, ch, items, items.map((i) => i.label), series, (it, s) => {
+      const { primary, hot26 } = it.exposures[s.index];
+      return `${fmt(primary, 2)} ${COMFORT_UNIT}${isSummer ? ` · >26°C ${fmt(hot26, 2)}` : ""}`;
+    });
     box.appendChild(svg);
 
+    const exposureHeader = isSummer ? "&gt;28°C / &gt;26°C" : "&lt;19°C";
     $("#table-equity").innerHTML = `
       <table>
+        <caption>在室暴露（${COMFORT_UNIT}）</caption>
         <thead>
           <tr>
             <th>群体维度 (${esc(WEEK_LABELS[wk])})</th>
             <th>代表住户</th>
-            <th>自愿暴露<br>(K·h/户·日)</th>
-            <th>${esc(cmpArmLabel)}<br>暴露</th>
-            <th>5h 停机<br>暴露</th>
+            <th>自愿双窗口<br>${exposureHeader}</th>
+            <th>${esc(cmpArmLabel)}<br>${exposureHeader}</th>
+            <th>5h 停机<br>${exposureHeader}</th>
             <th>自愿 / 选定臂<br>意愿违背率</th>
             <th>湿家电转移<br>(MWh)</th>
             <th>人均家务推迟<br>(h/户·周)</th>
@@ -1313,9 +1382,7 @@
             <tr>
               <th>${esc(it.label)}</th>
               <td>${fmtInt(it.dw)}</td>
-              <td>${fmt(it.volComf, 2)}</td>
-              <td><strong>${fmt(it.dirComf, 2)}</strong></td>
-              <td>${fmt(it.d5Comf, 2)}</td>
+              ${it.exposures.map(({ primary, hot26 }) => `<td><strong>${fmt(primary, 2)}</strong>${isSummer ? ` / ${fmt(hot26, 2)}` : ""}</td>`).join("")}
               <td>${fmtPct(it.volViolShare, 1)} / <strong>${fmtPct(it.dirViolShare, 1)}</strong></td>
               <td>${fmt(it.dirWet / 1000, 1)}</td>
               <td>${fmt(it.dirDelayAvg, 2)}</td>
@@ -1337,14 +1404,13 @@
       return `<option value="${esc(it.egid)}">${esc(it.egid)} · ${esc(it.heatingSystem)} · ${esc(it.dwelling_class)} · ${esc(it.era)} [${esc(tags)}]</option>`;
     }).join("");
 
-    // Dynamically pick 4 iconic storytelling cases from the 54 inspector roster
-    const pick = (pred) => idx.find(pred) || idx[0];
+    const pick = (pred) => idx.find(pred);
     const quick = [
-      { label: "❄️ 冬季极寒轻质独栋 (HP+PV)", item: pick((x) => x.selection.includes("top_winter_cold") && x.heatingSystem === "HeatPump") || pick((x) => x.selection.includes("top_winter_cold")) },
-      { label: "🥶 全城最冷 1950s 老独栋",      item: pick((x) => x.selection.includes("top_winter_cold")) },
-      { label: "🔥 夏季最热新建无冷源公寓",     item: pick((x) => x.selection.includes("top_summer_overheating")) },
-      { label: "⚡ 典型 2050 新建热泵+光伏独栋", item: pick((x) => x.heatingSystem === "HeatPump" && x.is_new_build && x.pvAdopted && x.dwelling_class === "SFH") },
-      { label: "🏢 大型区域热网公寓 (CAD)",      item: pick((x) => x.heatingSystem === "DistrictHeating" && x.dwelling_class === "MFH_large") },
+      { label: "冬季冷暴露 · 热泵", item: pick((x) => x.selection.includes("top_winter_cold") && x.heatingSystem === "HeatPump") || pick((x) => x.selection.includes("top_winter_cold")) },
+      { label: "冬季冷暴露 · 最高",      item: pick((x) => x.selection.includes("top_winter_cold")) },
+      { label: "夏季过热 · 最高",     item: pick((x) => x.selection.includes("top_summer_overheating")) },
+      { label: "新建独栋 · 热泵与光伏", item: pick((x) => x.heatingSystem === "HeatPump" && x.is_new_build && x.pvAdopted && x.dwelling_class === "SFH") },
+      { label: "大型公寓 · 区域热网",      item: pick((x) => x.heatingSystem === "DistrictHeating" && x.dwelling_class === "MFH_large") },
     ];
     const seen = new Set();
     const dedup = quick.filter((q) => {
@@ -1364,7 +1430,6 @@
   function jumpToInspector(egid) {
     state.inspEgid = egid;
     switchLayer("inspector");
-    loadAndRenderInspector(egid);
     window.scrollTo({ top: 0, behavior: "smooth" });
   }
 
@@ -1378,222 +1443,268 @@
     $("#ctrl-insp-egid").value = egid;
     $$("#inspector-quick-picks .pick-chip").forEach((b) => b.classList.toggle("active", b.dataset.egid === egid));
 
+    const status = $("#inspector-status");
+    const setStatus = (message) => {
+      status.textContent = message;
+      status.hidden = !message;
+      for (const id of ["inspector-charts", "inspector-scorecard", "inspector-meta-strip"]) {
+        document.getElementById(id).hidden = !!message;
+      }
+    };
     if (!state.inspCache.has(egid)) {
-      $("#chart-insp-temp").innerHTML = `<div style="padding:36px;text-align:center;color:#6c8082">正在加载建筑 ${esc(egid)} 的 15 分钟物理轨迹…</div>`;
-      const resp = await fetch(`data/inspectors/${encodeURIComponent(egid)}.json`);
-      if (!resp.ok) throw new Error(`无法加载建筑 ${egid}`);
-      state.inspCache.set(egid, await resp.json());
+      setStatus(`正在加载建筑 ${egid} 的时序…`);
+      const request = fetch(`data/inspectors/${encodeURIComponent(egid)}.json`).then((response) => {
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        return response.json();
+      });
+      state.inspCache.set(egid, request);
     }
-    renderInspectorDetail(state.inspCache.get(egid));
+    const request = state.inspCache.get(egid);
+    try {
+      const record = await request;
+      if (state.inspEgid !== egid || state.layer !== "inspector") return;
+      setStatus("");
+      renderInspectorDetail(record);
+    } catch (err) {
+      if (state.inspCache.get(egid) === request) state.inspCache.delete(egid);
+      if (state.inspEgid === egid && state.layer === "inspector") {
+        setStatus(`无法加载建筑 ${egid}（${err.message}）`);
+      }
+    }
   }
 
   function renderInspectorDetail(record) {
     const m = record.meta;
     const wkKey = state.week;
-    const cmpArm = state.arm === "baseline" ? "direct_2h_staggered" : state.arm;
-    const wkData = record.weeks[wkKey];
-    const base = wkData.arms.baseline;
-    const dr = wkData.arms[cmpArm];
-    const stamps = state.core.weeks[wkKey].arms.baseline.timeseries_15min.timestamps;
-    const tOutFull = state.core.weeks[wkKey].arms.baseline.timeseries_15min.t_out_C;
-
-    // Slice by day zoom
-    const s0 = state.inspDay === "all" ? 0 : Number(state.inspDay) * 96;
-    const s1 = state.inspDay === "all" ? 672 : s0 + 96;
-    const sl = (arr) => arr.slice(s0, s1);
-
-    const tags = record.selection.map((s) => s.replace("near_district:", "街区:")).join(" · ");
+    const cmpArm = state.arm;
+    const { arms } = record.weeks[wkKey];
+    const dr = arms[cmpArm], base = arms.baseline;
+    const weather = state.core.weeks[wkKey].arms.baseline.timeseries_15min;
+    const isHP = m.heatingSystem === "HeatPump";
+    const tags = record.selection.map((s) => s.replace("near_district:", "街区 ")).join(" · ");
     $("#inspector-meta-strip").innerHTML = `
-      <div class="meta-cell"><div class="k">建筑 EGID · 选入标签</div><div class="v">${esc(record.egid)} <span style="font-size:11px;color:#0b6e72">(${esc(tags)})</span></div></div>
+      <div class="meta-cell"><div class="k">建筑 EGID</div><div class="v" title="${esc(tags)}">${esc(record.egid)}</div></div>
       <div class="meta-cell"><div class="k">热源系统</div><div class="v">${heatTag(m.heatingSystem, m.raw_heating_system)}</div></div>
       <div class="meta-cell"><div class="k">住宅类型 · 户数 · 权重 w_h</div><div class="v">${esc(CLASS_LABELS[m.dwelling_class] || m.dwelling_class)} · ${m.dwellings} 户 · ×${fmt(m.w_h, 1)}</div></div>
       <div class="meta-cell"><div class="k">年代 · 热容 · 末端</div><div class="v">${esc(m.era)} · ${esc(m.mass_class)} · ${esc(m.emitter_kind)}</div></div>
-      <div class="meta-cell"><div class="k">屋顶光伏 (50% / 70%)</div><div class="v">${m.pvAdopted ? `${fmt(m.installed_kwp_50, 1)} / ${fmt(m.installed_kwp_70, 1)} kWp (${esc(m.pv_orientation)})` : "未安装 (0 kWp)"}</div></div>
-      <div class="meta-cell"><div class="k">对比周与 DR 臂</div><div class="v">${esc(WEEK_LABELS[wkKey].split(" ")[0])} · ${esc(ARM_META[cmpArm].label)}</div></div>
+      <div class="meta-cell"><div class="k">屋顶光伏 (50% / 70%)</div><div class="v">${m.pvAdopted ? `${fmt(m.installed_kwp_50, 1)} / ${fmt(m.installed_kwp_70, 1)} kWp (${esc(m.pv_orientation)})` : "未安装"}</div></div>
+      <div class="meta-cell"><div class="k">评估周 · 对比机制</div><div class="v">${esc(WEEK_LABELS[wkKey].split(" ")[0])} · ${esc(ARM_META[cmpArm].label)}</div></div>
     `;
 
-    const tAirDR = sl(dr.t_air_C), tMassDR = sl(dr.t_mass_C), tAirB = sl(base.t_air_C);
-    const occ = sl(dr.occupied), blinds = sl(dr.blinds_on);
-    const tOut = sl(tOutFull), ts = sl(stamps);
-    const n = tAirDR.length;
+    const start = state.inspDay === "all" ? 0 : Number(state.inspDay) * DAY_STEPS;
+    const stop = state.inspDay === "all" ? DAY_STEPS * WEEK_DAYS : start + DAY_STEPS;
+    const slice = (series) => series?.slice(start, stop);
+    const timestamps = slice(weather.timestamps);
+    const n = timestamps.length;
+    const outdoors = slice(weather.t_out_C);
+    const occupied = slice(dr.occupied);
+    const blinds = slice(dr.blinds_on);
+    const dw = m.dwellings || Math.max(1, ...dr.occupied);
+    const pvField = state.pv === "pv_50" ? "pv_50_kw" : "pv_70_kw";
+    const pvLabel = state.pv === "pv_50" ? "PV50" : "PV70";
+    // Older inspector bundles retain thermal heating for DH and Other in carrier-specific channels.
+    const heat = (arm) => arm.heat_th_kw ?? (isHP ? undefined : m.heatingSystem === "DistrictHeating" ? arm.dh_th_kw : arm.other_th_kw);
 
-    const isHP = m.heatingSystem === "HeatPump";
-    const isDH = m.heatingSystem === "DistrictHeating";
-    const hvacDR = isHP ? sl(dr.hp_elec_kw).map((v, i) => v + sl(dr.cool_elec_kw)[i])
-                 : isDH ? sl(dr.dh_th_kw) : sl(dr.other_th_kw);
-    const hvacB  = isHP ? sl(base.hp_elec_kw).map((v, i) => v + sl(base.cool_elec_kw)[i])
-                 : isDH ? sl(base.dh_th_kw) : sl(base.other_th_kw);
-    const wetDR = sl(dr.wet_kw), wetB = sl(base.wet_kw);
-    const nonHvacDR = sl(dr.non_hvac_kw);
-    const pvSeries = sl(state.pv === "pv_50" ? dr.pv_50_kw : dr.pv_70_kw);
-    const hvacUnit = isHP ? "kWₑ" : "kWₜₕ";
-    const hvacLabel = isHP ? "热泵电功率 (供暖+制冷)" : isDH ? "区域热网热功率" : "其他燃料热功率";
-
-    $("#insp-power-title").textContent = `B. 单栋功率分解（${hvacLabel} [${hvacUnit}] · 湿家电转移 [kWₑ] · 基础用电 [kWₑ] · 屋顶光伏 [kW]）`;
-    $("#insp-power-legend").innerHTML = `
-      <span><i class="sw" style="background:#b84a27"></i>DR ${esc(hvacLabel)} (${hvacUnit})</span>
-      <span><i class="sw" style="border-top:2px dashed #0b6e72;height:0"></i>基准暖通 (${hvacUnit})</span>
-      <span><i class="sw" style="background:#2f7d5b"></i>DR 湿家电 (kWₑ)</span>
-      <span><i class="sw" style="background:#8aa1a4"></i>非暖通总电 (kWₑ)</span>
-      <span><i class="sw" style="background:#c7821b"></i>屋顶光伏 ${state.pv === "pv_50" ? "PV50" : "PV70"} (kW)</span>
-    `;
-
-    // Render BOTH synchronized SVG charts with shared crosshair!
-    const W = 1120, H1 = 272, H2 = 235;
-    const M1 = { t: 40, r: 22, b: 30, l: 54 };
-    const M2 = { t: 18, r: 22, b: 30, l: 54 };
-    const cw = W - M1.l - M1.r, ch1 = H1 - M1.t - M1.b, ch2 = H2 - M2.t - M2.b;
-    const xScale = (i) => M1.l + (i / Math.max(n - 1, 1)) * cw;
-
-    // Chart A: Temperature + Occ/Blinds strips
-    const box1 = $("#chart-insp-temp");
-    box1.innerHTML = "";
-    const svg1 = svgEl("svg", { viewBox: `0 0 ${W} ${H1}` });
-    const tip1 = makeTooltip(box1);
-
-    const tMin = Math.floor(Math.min(...tAirDR, ...tMassDR, ...tAirB, 18.5) - 0.5);
-    const tMax = Math.ceil(Math.max(...tAirDR, ...tMassDR, ...tAirB, 26.5) + 0.5);
-    const y1 = (v) => M1.t + ch1 - ((v - tMin) / Math.max(tMax - tMin, 1)) * ch1;
-
-    drawWindowBands(svg1, s0, n, xScale, M1.t, ch1);
-    for (let k = 0; k <= 4; k++) {
-      const val = tMin + ((tMax - tMin) * k) / 4;
-      const y = y1(val);
-      svg1.appendChild(svgEl("line", { x1: M1.l, y1: y, x2: W - M1.r, y2: y, stroke: k === 0 ? "#8da09d" : "#e5ece9" }));
-      svg1.appendChild(svgEl("text", { x: M1.l - 7, y: y + 4, "text-anchor": "end", fill: "#6c8082", "font-size": 10.5 }, `${fmt(val, 1)}°`));
-    }
-    [19, 26].forEach((ref) => {
-      if (ref >= tMin && ref <= tMax) {
-        svg1.appendChild(svgEl("line", { x1: M1.l, y1: y1(ref), x2: W - M1.r, y2: y1(ref), stroke: ref === 19 ? "#0b6e72" : "#b84a27", "stroke-dasharray": "4,3", "stroke-width": 1.1, opacity: 0.75 }));
-        svg1.appendChild(svgEl("text", { x: W - M1.r - 4, y: y1(ref) - 3, "text-anchor": "end", fill: ref === 19 ? "#0b6e72" : "#b84a27", "font-size": 9.8, "font-weight": 650 }, `${ref}°C`));
-      }
-    });
-
-    // Top indicator strips (occupied & blinds) with clear vertical separation from Y-axis
-    svg1.appendChild(svgEl("rect", { x: M1.l, y: 5, width: cw, height: 8, rx: 2, fill: "#edf3f2" }));
-    svg1.appendChild(svgEl("rect", { x: M1.l, y: 18, width: cw, height: 8, rx: 2, fill: "#f7f3eb" }));
-    const stepPx = cw / Math.max(n - 1, 1);
-    for (let i = 0; i < n; i++) {
-      if (occ[i] > 0) svg1.appendChild(svgEl("rect", { x: xScale(i), y: 5, width: Math.max(1.2, stepPx), height: 8, fill: "#3b7c7e", opacity: 0.88 }));
-      if (blinds[i] > 0) svg1.appendChild(svgEl("rect", { x: xScale(i), y: 18, width: Math.max(1.2, stepPx), height: 8, fill: "#c7821b", opacity: 0.92 }));
-    }
-    svg1.appendChild(svgEl("text", { x: M1.l - 7, y: 12, "text-anchor": "end", fill: "#3b7c7e", "font-size": 10, "font-weight": 600 }, "在室"));
-    svg1.appendChild(svgEl("text", { x: M1.l - 7, y: 25, "text-anchor": "end", fill: "#b07014", "font-size": 10, "font-weight": 600 }, "遮阳"));
-
-    svg1.appendChild(svgEl("polyline", { points: tAirB.map((v, i) => `${xScale(i).toFixed(1)},${y1(v).toFixed(1)}`).join(" "), fill: "none", stroke: "#0b6e72", "stroke-width": 1.7, "stroke-dasharray": "5,3" }));
-    svg1.appendChild(svgEl("polyline", { points: tMassDR.map((v, i) => `${xScale(i).toFixed(1)},${y1(v).toFixed(1)}`).join(" "), fill: "none", stroke: "#c7821b", "stroke-width": 1.7, "stroke-dasharray": "4,3" }));
-    svg1.appendChild(svgEl("polyline", { points: tAirDR.map((v, i) => `${xScale(i).toFixed(1)},${y1(v).toFixed(1)}`).join(" "), fill: "none", stroke: "#b84a27", "stroke-width": 2.3 }));
-    drawInspXAxis(svg1, ts, n, xScale, M1.t, ch1, H1);
-
-    // Chart B: Power
-    const box2 = $("#chart-insp-power");
-    box2.innerHTML = "";
-    const svg2 = svgEl("svg", { viewBox: `0 0 ${W} ${H2}` });
-    const tip2 = makeTooltip(box2);
-
-    const pMax = niceMax(Math.max(...hvacDR, ...hvacB, ...nonHvacDR, ...pvSeries, 1) * 1.12, 2);
-    const y2 = (v) => M2.t + ch2 - (Math.max(0, v) / pMax) * ch2;
-    drawWindowBands(svg2, s0, n, xScale, M2.t, ch2);
-    for (let k = 0; k <= 4; k++) {
-      const val = (pMax * k) / 4;
-      const y = y2(val);
-      svg2.appendChild(svgEl("line", { x1: M2.l, y1: y, x2: W - M2.r, y2: y, stroke: k === 0 ? "#8da09d" : "#e5ece9" }));
-      svg2.appendChild(svgEl("text", { x: M2.l - 7, y: y + 4, "text-anchor": "end", fill: "#6c8082", "font-size": 10.5 }, fmt(val, pMax < 10 ? 1 : 0)));
-    }
-    const pvPts = pvSeries.map((v, i) => `${xScale(i).toFixed(1)},${y2(v).toFixed(1)}`).join(" ");
-    svg2.appendChild(svgEl("polygon", { points: `${xScale(0)},${y2(0)} ${pvPts} ${xScale(n - 1)},${y2(0)}`, fill: "rgba(199,130,27,0.16)" }));
-    svg2.appendChild(svgEl("polyline", { points: pvPts, fill: "none", stroke: "#c7821b", "stroke-width": 1.8 }));
-    svg2.appendChild(svgEl("polyline", { points: nonHvacDR.map((v, i) => `${xScale(i).toFixed(1)},${y2(v).toFixed(1)}`).join(" "), fill: "none", stroke: "#8aa1a4", "stroke-width": 1.4 }));
-    svg2.appendChild(svgEl("polyline", { points: wetDR.map((v, i) => `${xScale(i).toFixed(1)},${y2(v).toFixed(1)}`).join(" "), fill: "none", stroke: "#2f7d5b", "stroke-width": 1.8 }));
-    svg2.appendChild(svgEl("polyline", { points: hvacB.map((v, i) => `${xScale(i).toFixed(1)},${y2(v).toFixed(1)}`).join(" "), fill: "none", stroke: "#0b6e72", "stroke-width": 1.6, "stroke-dasharray": "5,3" }));
-    svg2.appendChild(svgEl("polyline", { points: hvacDR.map((v, i) => `${xScale(i).toFixed(1)},${y2(v).toFixed(1)}`).join(" "), fill: "none", stroke: "#b84a27", "stroke-width": 2.2 }));
-    drawInspXAxis(svg2, ts, n, xScale, M2.t, ch2, H2);
-
-    // Synchronized crosshair on BOTH charts
-    const v1 = svgEl("line", { x1: M1.l, y1: M1.t, x2: M1.l, y2: M1.t + ch1, stroke: "#142628", "stroke-width": 1, "stroke-dasharray": "3,2", opacity: 0 });
-    const v2 = svgEl("line", { x1: M2.l, y1: M2.t, x2: M2.l, y2: M2.t + ch2, stroke: "#142628", "stroke-width": 1, "stroke-dasharray": "3,2", opacity: 0 });
-    svg1.appendChild(v1);
-    svg2.appendChild(v2);
-
-    const bindSync = (svg, box, tip) => {
-      const mTop = box === box1 ? M1.t : M2.t;
-      const ov = svgEl("rect", { x: M1.l, y: mTop, width: cw, height: box === box1 ? ch1 : ch2, fill: "transparent", style: "cursor:crosshair" });
-      ov.addEventListener("mousemove", (ev) => {
-        const rect = svg.getBoundingClientRect();
-        const relX = ((ev.clientX - rect.left) / rect.width) * W - M1.l;
-        const idx = Math.max(0, Math.min(n - 1, Math.round((relX / cw) * (n - 1))));
-        const x = xScale(idx);
-        [v1, v2].forEach((v) => { v.setAttribute("x1", x); v.setAttribute("x2", x); v.setAttribute("opacity", 0.85); });
-        tip.innerHTML = `
-          <div class="tt-title">${esc(ts[idx].replace("T", " ").slice(0, 16))} · 室外 ${fmt(tOut[idx], 1)}°C</div>
-          <div class="tt-row"><span>DR T_air / T_mass</span><strong>${fmt(tAirDR[idx], 2)}°C / ${fmt(tMassDR[idx], 2)}°C</strong></div>
-          <div class="tt-row"><span>基准 T_air (温差)</span><strong>${fmt(tAirB[idx], 2)}°C (${fmtSign(tAirDR[idx] - tAirB[idx], 2)} K)</strong></div>
-          <div class="tt-row"><span>在室户数 / 外遮阳</span><strong>${occ[idx]} 户 / ${blinds[idx] ? "闭合 (×0.30)" : "打开"}</strong></div>
-          <div class="tt-row"><span>暖通 DR / 基准</span><strong>${fmt(hvacDR[idx], 2)} / ${fmt(hvacB[idx], 2)} ${hvacUnit}</strong></div>
-          <div class="tt-row"><span>湿家电 DR / 基准</span><strong>${fmt(wetDR[idx], 2)} / ${fmt(wetB[idx], 2)} kWₑ</strong></div>
-          <div class="tt-row"><span>基础电 / 屋顶光伏</span><strong>${fmt(nonHvacDR[idx], 2)} kWₑ / ${fmt(pvSeries[idx], 2)} kW</strong></div>
-        `;
-        positionTooltip(box, tip, ev.clientX, ev.clientY);
-      });
-      ov.addEventListener("mouseleave", () => {
-        v1.setAttribute("opacity", 0);
-        v2.setAttribute("opacity", 0);
-        tip1.hidden = true;
-        tip2.hidden = true;
-      });
-      svg.appendChild(ov);
+    const buildingSeries = (arm) => {
+      const hp = slice(arm.hp_elec_kw).map((v, i) => v + arm.cool_elec_kw[start + i]);
+      const total = hp.map((v, i) => v + arm.non_hvac_kw[start + i]);
+      const pv = slice(arm[pvField]);
+      return {
+        air: slice(arm.t_air_C), mass: slice(arm.t_mass_C),
+        heat: slice(heat(arm)),
+        cool: slice(arm.cool_th_kw), hp, total,
+        wet: slice(arm.wet_kw), pv,
+        net: total.map((v, i) => Math.max(0, v - pv[i])),
+      };
     };
-    bindSync(svg1, box1, tip1);
-    bindSync(svg2, box2, tip2);
-    box1.appendChild(svg1);
-    box2.appendChild(svg2);
+    const current = buildingSeries(dr), reference = buildingSeries(base);
+    const negativePv = current.pv.map((v) => v > 0 ? -v : 0);
+    const terracotta = "#b54826", slate = "#5a6f72", teal = "#0b6e72", amber = "#b87a1c";
+    const pair = (key, label, color, baseOptions = {}) => [
+      { label: `DR ${label}`, data: current[key], color },
+      { label: `基准${label}`, data: reference[key], color: slate, dash: "5 4", ...baseOptions },
+    ].filter((item) => item.data);
+    const cooling = [dr, base].some((arm) => arm.cool_th_kw?.some((v) => v > 0));
+    const heating = !cooling || [dr, base].some((arm) => heat(arm)?.some((v) => v > 0));
+    const thermal = [
+      ...(heating ? pair("heat", "热负荷 (kWₜₕ)", terracotta) : []),
+      ...(cooling ? pair("cool", "制冷热负荷 (kWₜₕ)", "#864a3d", { dash: "2 3" }) : []),
+    ];
+    const electric = [
+      ...pair("total", "总用电 (kWₑ)", teal),
+      ...(isHP ? pair("hp", "热泵用电 (kWₑ)", "#124b50", { color: teal, dash: "1 3" }) : []),
+      { label: "DR 湿家电 (kWₑ)", data: current.wet, color: "#4d785e" },
+      { label: `−PV 屋顶光伏 · ${pvLabel} (kWₑ)`, data: negativePv, color: amber, fill: "#b87a1c2b" },
+    ];
+    const legend = (lines) => lines.map(({ label, color, dash }) =>
+      `<span><i class="sw" style="border-top:2px ${dash ? (dash.startsWith("1") ? "dotted" : "dashed") : "solid"} ${color};height:0"></i>${esc(label)}</span>`
+    ).join("");
+    $("#insp-thermal-legend").innerHTML = thermal.length ? legend(thermal) : "此数据包缺少热力时序";
+    $("#insp-electric-legend").innerHTML = legend(electric);
 
-    // Single-week event scorecard computed directly from full 672-step week
-    const minDR = Math.min(...dr.t_air_C), maxDR = Math.max(...dr.t_air_C);
-    const minB = Math.min(...base.t_air_C), maxB = Math.max(...base.t_air_C);
-    const maxDrop = Math.max(0, ...dr.t_air_C.map((v, i) => base.t_air_C[i] - v));
-    const blindsHours = dr.blinds_on.reduce((a, b) => a + b, 0) * 0.25;
-    const hvacWeekDR = (isHP ? dr.hp_elec_kw.map((v, i) => v + dr.cool_elec_kw[i]) : isDH ? dr.dh_th_kw : dr.other_th_kw).reduce((a, b) => a + b, 0) * 0.25;
-    const hvacWeekB  = (isHP ? base.hp_elec_kw.map((v, i) => v + base.cool_elec_kw[i]) : isDH ? base.dh_th_kw : base.other_th_kw).reduce((a, b) => a + b, 0) * 0.25;
-    const pvWeek = (state.pv === "pv_50" ? dr.pv_50_kw : dr.pv_70_kw).reduce((a, b) => a + b, 0) * 0.25;
-    $("#inspector-scorecard").innerHTML = `
-      <span>整周最低 / 最高 T<sub>air</sub>：<strong>${fmt(minDR, 2)}°C / ${fmt(maxDR, 2)}°C</strong>（基准 ${fmt(minB, 2)} / ${fmt(maxB, 2)}°C）</span>
-      <span>最大同刻温降：<strong>${fmt(maxDrop, 2)} K</strong></span>
-      <span>整周暖通能耗：<strong>${fmt(hvacWeekDR, 1)} ${isHP ? "kWhₑ" : "kWhₜₕ"}</strong>（基准 ${fmt(hvacWeekB, 1)}）</span>
-      <span>整周光伏发电：<strong>${fmt(pvWeek, 1)} kWh</strong></span>
-      <span>外遮阳闭合时长：<strong>${fmt(blindsHours, 1)} h</strong></span>
-    `;
-  }
-
-  function drawWindowBands(svg, s0, n, xScale, top, h) {
-    for (let i = 0; i < n; i++) {
-      const slot = (s0 + i) % 96;
-      if (slot === 52) {
-        const end = Math.min(n - 1, i + 8);
-        svg.appendChild(svgEl("rect", { x: xScale(i), y: top, width: Math.max(1, xScale(end) - xScale(i)), height: h, fill: "rgba(253, 240, 206, 0.56)" }));
-      } else if (slot === 68) {
-        const end = Math.min(n - 1, i + 20);
-        svg.appendChild(svgEl("rect", { x: xScale(i), y: top, width: Math.max(1, xScale(end) - xScale(i)), height: h, fill: "rgba(250, 224, 214, 0.50)" }));
+    const stack = $("#inspector-charts");
+    const tip = $("#inspector-tooltip");
+    tip.hidden = true;
+    const width = Math.round(stack.clientWidth);
+    const compact = width < 450;
+    const left = compact ? 35 : 42, right = width - (compact ? 37 : 44), top = 12;
+    const plotWidth = right - left;
+    // The final interval ends at n, so all seven days use the same full width.
+    const xScale = (i) => left + i * plotWidth / n;
+    const crosshairs = [];
+    const rangeTicks = (min, max) => Array.from({ length: 5 }, (_, i) => min + i * (max - min) / 4);
+    const tooltipRow = (label, value) => `<div class="tt-row"><span>${label}</span><strong>${value}</strong></div>`;
+    const comparison = (key, i, unit) => `${fmt(current[key]?.[i], 2)} / ${fmt(reference[key]?.[i], 2)} ${unit}`;
+    const showHover = (ev, svg) => {
+      const r = svg.getBoundingClientRect();
+      const x = (ev.clientX - r.left) * width / r.width;
+      const i = Math.min(n - 1, Math.max(0, Math.floor((x - left) / plotWidth * n)));
+      for (const line of crosshairs) {
+        line.setAttribute("x1", xScale(i));
+        line.setAttribute("x2", xScale(i));
+        line.setAttribute("visibility", "visible");
       }
+      tip.innerHTML = `
+        <div class="tt-title">${esc(timestamps[i].replace("T", " ").slice(0, 16))} · 室外 ${fmt(outdoors[i], 1)}°C</div>
+        ${tooltipRow("T<sub>air</sub> · DR / 基准", comparison("air", i, "°C"))}
+        ${tooltipRow("T<sub>mass</sub> · DR / 基准", comparison("mass", i, "°C"))}
+        ${tooltipRow("在室户数 / 外遮阳", `${occupied[i]} 户 / ${blinds[i] ? "闭合" : "打开"}`)}
+        ${tooltipRow("供暖热负荷 · DR / 基准", comparison("heat", i, "kWₜₕ"))}
+        ${cooling ? tooltipRow("制冷热负荷 · DR / 基准", comparison("cool", i, "kWₜₕ")) : ""}
+        ${tooltipRow("总用电 · DR / 基准", comparison("total", i, "kWₑ"))}
+        ${tooltipRow("热泵用电 · DR / 基准", comparison("hp", i, "kWₑ"))}
+        ${tooltipRow("湿家电 · DR / 基准", comparison("wet", i, "kWₑ"))}
+        ${tooltipRow(`−PV · ${pvLabel}`, `${fmt(negativePv[i], 2)} kWₑ`)}
+        ${tooltipRow("净购电 · DR / 基准", comparison("net", i, "kWₑ"))}
+      `;
+      positionTooltip(stack, tip, ev.clientX, ev.clientY);
+    };
+
+    const chart = (id, height, min, max, ticks, lines, { bands = [], refs = [], zero = false } = {}) => {
+      const bottom = height - 24;
+      const plotHeight = bottom - top;
+      const y = (v) => bottom - (v - min) * plotHeight / (max - min);
+      const svg = svgEl("svg", { viewBox: `0 0 ${width} ${height}`, "aria-hidden": "true" });
+      for (const { from, to, fill } of bands) {
+        svg.appendChild(svgEl("rect", { x: xScale(from), y: top, width: xScale(to) - xScale(from), height: plotHeight, fill }));
+      }
+      for (const v of ticks) {
+        svg.appendChild(svgEl("line", { x1: left, x2: right, y1: y(v), y2: y(v), stroke: "#e5ebe8" }));
+        svg.appendChild(svgEl("text", { x: left - 6, y: y(v) + 4, "text-anchor": "end" }, fmt(v, Number.isInteger(v) ? 0 : max - min < 2 ? 2 : 1)));
+      }
+      for (const v of refs) {
+        const refColor = v === 19 ? slate : terracotta;
+        svg.appendChild(svgEl("line", { x1: left, x2: right, y1: y(v), y2: y(v), stroke: refColor, "stroke-dasharray": "4 4" }));
+        svg.appendChild(svgEl("text", { x: right + 6, y: y(v) + 4, fill: refColor }, `${v}°C`));
+      }
+      drawInspXAxis(svg, timestamps, xScale, top, bottom, height, width);
+      for (const { data, color, dash, fill, step } of lines) {
+        const point = (x, value) => `${x.toFixed(2)} ${y(value).toFixed(2)}`;
+        let d = `M ${point(left, data[0])}`;
+        for (let i = 1; i < n; i++) {
+          if (step) d += ` H ${xScale(i).toFixed(2)}`;
+          d += ` L ${point(xScale(i), data[i])}`;
+        }
+        d += ` H ${right}`;
+        if (fill) {
+          svg.appendChild(svgEl("path", { d: `${d} V ${y(0)} H ${left} Z`, fill }));
+        }
+        svg.appendChild(svgEl("path", {
+          d, fill: "none", stroke: color, "stroke-width": dash ? 1.5 : 1.9,
+          "stroke-dasharray": dash || "", "stroke-linecap": "round", "stroke-linejoin": "round",
+        }));
+      }
+      if (zero) {
+        svg.appendChild(svgEl("line", { x1: left, x2: right, y1: y(0), y2: y(0), stroke: slate, "stroke-width": 1.25, "data-zero": "true" }));
+      }
+
+      const marker = svgEl("line", {
+        x1: left, x2: left, y1: top, y2: bottom, stroke: "#223839", "stroke-dasharray": "3 2",
+        visibility: "hidden", class: "inspector-crosshair",
+      });
+      crosshairs.push(marker);
+      const overlay = svgEl("rect", { x: left, y: top, width: plotWidth, height: plotHeight, fill: "transparent", class: "inspector-hover" });
+      overlay.addEventListener("pointermove", (ev) => showHover(ev, svg));
+      overlay.addEventListener("pointerleave", () => {
+        for (const line of crosshairs) line.setAttribute("visibility", "hidden");
+        tip.hidden = true;
+      });
+      svg.append(marker, overlay);
+      document.getElementById(id).replaceChildren(svg);
+    };
+
+    const bands = [];
+    for (let i = 0; i < n; i += DAY_STEPS) {
+      bands.push({ from: i + 52, to: i + 60, fill: "var(--precondition-band)" });
+      bands.push({ from: i + 68, to: i + 88, fill: "var(--evening-band)" });
     }
+    for (let i = 0; i < n;) {
+      if (!blinds[i]) { i++; continue; }
+      const from = i;
+      while (i < n && blinds[i]) i++;
+      bands.push({ from, to: i, fill: "var(--blind-band)" });
+    }
+    const temperatures = [
+      { data: current.air, color: terracotta },
+      { data: current.mass, color: amber, dash: "4 3" },
+      { data: reference.air, color: slate, dash: "5 4" },
+    ];
+    const temps = temperatures.flatMap(({ data }) => data);
+    const tMin = Math.floor(Math.min(...temps, 18) - 0.5);
+    const tMax = Math.ceil(Math.max(...temps, 29) + 0.5);
+    chart("chart-insp-temp", 220, tMin, tMax, rangeTicks(tMin, tMax), temperatures, { bands, refs: [19, 26, 28] });
+    chart("chart-insp-occupancy", 115, 0, dw, [...new Set([0, Math.floor(dw / 2), dw])],
+      [{ data: occupied, color: teal, fill: "#0b6e7221", step: true }]);
+    const thermalMax = niceMax(Math.max(1, ...thermal.flatMap(({ data }) => data)) * 1.05);
+    chart("chart-insp-thermal", 185, 0, thermalMax, rangeTicks(0, thermalMax), thermal);
+
+    const eMax = niceMax(Math.max(1, ...electric.flatMap(({ data }) => data)) * 1.05);
+    const eMin = -niceMax(Math.max(...current.pv) * 1.05, eMax / 4);
+    chart("chart-insp-electric", 205, eMin, eMax, [eMin, 0, eMax / 2, eMax], electric, { zero: true });
+
+    renderInspectorScorecard(dr, base, pvField, dw, heat);
   }
 
-  function drawInspXAxis(svg, ts, n, xScale, top, ch, H) {
-    if (n <= 96) {
-      for (let h = 0; h <= 24; h += 3) {
-        const idx = Math.min(n - 1, h * 4);
-        const x = xScale(idx);
-        svg.appendChild(svgEl("line", { x1: x, y1: top + ch, x2: x, y2: top + ch + 4, stroke: "#8da09d" }));
-        svg.appendChild(svgEl("text", { x, y: H - 10, "text-anchor": "middle", fill: "#486062", "font-size": 10.5 }, `${String(h).padStart(2, "0")}:00`));
+  function drawInspXAxis(svg, timestamps, xScale, top, bottom, height, width) {
+    const n = timestamps.length;
+    const dayWidth = xScale(DAY_STEPS) - xScale(0);
+    if (n === DAY_STEPS) {
+      const interval = width < 480 ? 6 : 3;
+      for (let hour = 0; hour <= 24; hour += interval) {
+        const x = xScale(hour * 4);
+        svg.appendChild(svgEl("line", { x1: x, x2: x, y1: bottom, y2: bottom + 4, stroke: "#92a3a0" }));
+        svg.appendChild(svgEl("text", { x, y: height - 5, "text-anchor": "middle" }, `${String(hour).padStart(2, "0")}:00`));
       }
     } else {
-      const dayWidth = xScale(96) - xScale(0);
-      for (let d = 0; d < 7; d++) {
-        const x = xScale(d * 96);
-        svg.appendChild(svgEl("line", { x1: x, y1: top, x2: x, y2: top + ch, stroke: "#dde5e2", "stroke-dasharray": "2,3" }));
-        svg.appendChild(svgEl("text", { x: x + dayWidth / 2, y: H - 10, "text-anchor": "middle", fill: "#486062", "font-size": 10.5 }, ts[d * 96].slice(5, 10)));
+      for (let i = 0; i < n; i += DAY_STEPS) {
+        const x = xScale(i);
+        svg.appendChild(svgEl("line", { x1: x, x2: x, y1: top, y2: bottom, stroke: "#dde5e2", "stroke-dasharray": "2 3" }));
+        const date = timestamps[i].slice(5, 10);
+        const label = width < 450 ? date.split("-").map(Number).join("/") : date;
+        svg.appendChild(svgEl("text", { x: x + dayWidth / 2, y: height - 5, "text-anchor": "middle" }, label));
       }
     }
+  }
+
+  function renderInspectorScorecard(dr, base, pvField, dwellings, heat) {
+    const dt = (state.core.meta.time_step_minutes || 15) / 60;
+    const energy = (series) => series?.reduce((sum, v) => sum + v * dt, 0);
+    const exposure = (arm, threshold, direction) => arm.t_air_C.reduce(
+      (sum, value, i) => sum + Math.max(0, direction * (value - threshold)) * arm.occupied[i] * dt, 0,
+    ) / (dwellings * WEEK_DAYS);
+    const comfort = (label, threshold, direction) =>
+      `<span>${label} <strong>${fmt(exposure(dr, threshold, direction), 2)}</strong> / ${fmt(exposure(base, threshold, direction), 2)} ${COMFORT_UNIT}</span>`;
+    const minMax = (series) => `${fmt(Math.min(...series), 2)} / ${fmt(Math.max(...series), 2)}°C`;
+    const pairEnergy = (a, b, unit) => `<strong>${fmt(energy(a), 1)}</strong> / ${fmt(energy(b), 1)} ${unit}`;
+    $("#inspector-scorecard").innerHTML = `
+      <span>整周（DR / 基准）</span>
+      <span>最低 / 最高室温 <strong>${minMax(dr.t_air_C)}</strong>（基准 ${minMax(base.t_air_C)}）</span>
+      ${state.week === "summer" ? comfort("显著过热 &gt;28°C", 28, 1) + comfort("轻度过热 &gt;26°C", 26, 1) : comfort("冷暴露 &lt;19°C", 19, -1)}
+      <span>供暖 ${pairEnergy(heat(dr), heat(base), "kWhₜₕ")}</span>
+      ${state.week === "summer" ? `<span>制冷 ${pairEnergy(dr.cool_th_kw, base.cool_th_kw, "kWhₜₕ")}</span>` : ""}
+      <span>光伏发电 <strong>${fmt(energy(dr[pvField]), 1)} kWh</strong></span>
+      <span>外遮阳闭合 <strong>${fmt(energy(dr.blinds_on), 1)} h</strong></span>
+    `;
   }
 
   function renderBuildingsTable() {
@@ -1613,7 +1724,8 @@
 
     rows.sort((a, b) => {
       if (sortBy === "winter_cold") return b.winter.direct_5h.occupied_cold_K_h_per_dw - a.winter.direct_5h.occupied_cold_K_h_per_dw;
-      if (sortBy === "summer_hot") return b.summer.baseline.occupied_hot_K_h_per_dw - a.summer.baseline.occupied_hot_K_h_per_dw;
+      if (sortBy === "summer_hot") return (b.summer.baseline.occupied_hot_28_K_h_per_dw ?? -1) - (a.summer.baseline.occupied_hot_28_K_h_per_dw ?? -1);
+      if (sortBy === "summer_hot_26") return b.summer.baseline.occupied_hot_K_h_per_dw - a.summer.baseline.occupied_hot_K_h_per_dw;
       if (sortBy === "pv_annual") return b.pv_50_annual_mwh - a.pv_50_annual_mwh;
       if (sortBy === "dwellings") return b.dwellings - a.dwellings;
       return a.egid.localeCompare(b.egid);
@@ -1633,9 +1745,10 @@
           <td>${r.pvAdopted ? `${fmt(r.installed_kwp_50, 1)} kWp` : "—"}</td>
           <td>${fmt(r.pv_50_annual_mwh, 1)}</td>
           <td>${fmt(r.winter.direct_5h.min_t_air_C, 1)}°C</td>
-          <td><strong>${fmt(r.winter.direct_5h.occupied_cold_K_h_per_dw / 7, 2)}</strong></td>
+          <td><strong>${fmt(r.winter.direct_5h.occupied_cold_K_h_per_dw / WEEK_DAYS, 2)}</strong></td>
           <td>${fmt(r.summer.baseline.max_t_air_C, 1)}°C</td>
-          <td><strong>${fmt(r.summer.baseline.occupied_hot_K_h_per_dw / 7, 2)}</strong></td>
+          <td><strong>${fmt((r.summer.baseline.occupied_hot_28_K_h_per_dw ?? NaN) / WEEK_DAYS, 2)}</strong></td>
+          <td>${fmt(r.summer.baseline.occupied_hot_K_h_per_dw / WEEK_DAYS, 2)}</td>
           <td>×${fmt(r.w_h, 1)}</td>
         </tr>
       `;
@@ -1653,9 +1766,10 @@
             <th>PV50 装机</th>
             <th>年发电<br>(MWh)</th>
             <th>冬 5h 最低温</th>
-            <th>冬 5h 冷暴露<br>(K·h/户·日)</th>
+            <th>冬 5h 冷暴露 &lt;19°C<br>(K·h/户·日)</th>
             <th>夏基准最高温</th>
-            <th>夏基准过热<br>(K·h/户·日)</th>
+            <th>夏基准显著过热 &gt;28°C<br>(K·h/户·日)</th>
+            <th>夏基准轻度过热 &gt;26°C<br>(K·h/户·日)</th>
             <th>扩样权重<br>w_h</th>
           </tr>
         </thead>

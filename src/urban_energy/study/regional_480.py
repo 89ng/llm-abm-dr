@@ -798,9 +798,13 @@ def comfort_totals(stock, air, home, cold, hot, mask, delta):
     weight = stock.weight[mask]
     occupancy = home[:, mask]
     temperatures = air[:, mask]
+    cold_20 = np.maximum(20.0 - temperatures, 0.0) * occupancy * DT_H
+    hot_28 = np.maximum(temperatures - 28.0, 0.0) * occupancy * DT_H
     return dict(
         occupied_cold_dwelling_K_h=(cold[:, mask].sum(axis=0) @ weight),
+        occupied_cold_20_dwelling_K_h=(cold_20.sum(axis=0) @ weight),
         occupied_hot_dwelling_K_h=(hot[:, mask].sum(axis=0) @ weight),
+        occupied_hot_28_dwelling_K_h=(hot_28.sum(axis=0) @ weight),
         occupied_dwelling_h=(occupancy.sum(axis=0) @ weight) * DT_H,
         occupied_temperature_dwelling_K_h=((temperatures * occupancy).sum(axis=0) @ weight) * DT_H,
         minimum_t_air_C=temperatures.min(initial=np.inf) if mask.any() else None,
@@ -812,7 +816,7 @@ def comfort_totals(stock, air, home, cold, hot, mask, delta):
 
 def comfort_rates(totals, days, weighted_dwellings):
     result = dict(totals)
-    for status in ("cold", "hot"):
+    for status in ("cold", "cold_20", "hot", "hot_28"):
         name = f"occupied_{status}_dwelling_K_h"
         result[f"{name}_per_day"] = totals[name] / days
         result[f"{name}_per_dwelling_day"] = ratio(totals[name], days * weighted_dwellings)
@@ -1185,6 +1189,8 @@ def building_metrics(stock, branches):
         p = branch.physics
         delta = p.air[:WEEK] - baseline.air[:WEEK]
         cold, hot = exposures(p.air[:WEEK], branch.inputs.occupied[:WEEK])
+        hot_28 = np.maximum(p.air[:WEEK] - 28.0, 0.0) * branch.inputs.occupied[:WEEK] * DT_H
+        cold_20 = np.maximum(20.0 - p.air[:WEEK], 0.0) * branch.inputs.occupied[:WEEK] * DT_H
         home = branch.inputs.occupied[:WEEK]
         metrics[arm] = dict(
             hp_heating_kwh_e=p.hp[:WEEK].sum(axis=0) * WH_KWH,
@@ -1192,7 +1198,9 @@ def building_metrics(stock, branches):
             dh_kwh_th=p.heat[:WEEK].sum(axis=0) * WH_KWH * stock.masks["DistrictHeating"],
             other_kwh_th=p.heat[:WEEK].sum(axis=0) * WH_KWH * stock.masks["Other"],
             occupied_cold_K_h_per_dw=cold.sum(axis=0) / stock.dwellings.count,
+            occupied_cold_20_K_h_per_dw=cold_20.sum(axis=0) / stock.dwellings.count,
             occupied_hot_K_h_per_dw=hot.sum(axis=0) / stock.dwellings.count,
+            occupied_hot_28_K_h_per_dw=hot_28.sum(axis=0) / stock.dwellings.count,
             min_t_air_C=p.air[:WEEK].min(axis=0),
             max_t_air_C=p.air[:WEEK].max(axis=0),
             max_drop_K=np.maximum(0.0, -delta.min(axis=0)),
@@ -1213,6 +1221,10 @@ def building_table(stock, metrics, annual_pv):
         rows.append(dict(
             {key: row[key] for key in fields},
             lat=lat, lon=lon, dwellings=row["dwelling_count"], era=row["construction_era"],
+            area_m2=row["area_m2"], area_source=row.get("area_source", ""),
+            area_roof_solar_m2=row["area_roof_solar_m2"],
+            roof_solar_source=row.get("roof_solar_source", ""),
+            sector=row.get("sector", ""), renovationState=row.get("renovationState", "NotRenovated"),
             pv_orientation=ORIENTATIONS[stock.orientation[i]] if row["pvAdopted"] else None,
             installed_kwp_50=stock.roof_kwp[i] * COVERAGES["pv_50"],
             installed_kwp_70=stock.roof_kwp[i] * COVERAGES["pv_70"],
@@ -1224,13 +1236,22 @@ def building_table(stock, metrics, annual_pv):
 
 
 def winter_peak_shed(stock, winter):
+    """Active-window mean evening shedding per building (kW_e for HP/wet, kW_th for DH/Other)."""
     base = thermal_loads(stock, winter["baseline"].physics)
     stagger = thermal_loads(stock, winter["direct_2h_staggered"].physics)
+    stop5 = thermal_loads(stock, winter["direct_5h"].physics)
     slots = np.arange(WEEK) % STEPS_DAY
-    evening = np.flatnonzero((slots >= 68) & (slots < 88))
-    return {carrier: (base[carrier] - stagger[carrier])[
-        evening[weighted_power(base[carrier][evening], stock.weight).argmax()]] / 1000
-        for carrier in CARRIERS}
+    stag_window = (slots >= 68) & (slots < 80)   # 17:00–20:00 active staggered shed window
+    ev_window = (slots >= 68) & (slots < 88)     # 17:00–22:00 full evening peak window
+    result = {
+        carrier: (base[carrier][:WEEK][stag_window] - stagger[carrier][:WEEK][stag_window]).mean(axis=0) / 1000
+        for carrier in CARRIERS
+    }
+    result["HeatPump_5h"] = (base["HeatPump"][:WEEK][ev_window] - stop5["HeatPump"][:WEEK][ev_window]).mean(axis=0) / 1000
+    base_wet = winter["baseline"].inputs.wet[:WEEK]
+    dr_wet = winter["direct_2h_staggered"].inputs.wet[:WEEK]
+    result["wet_evening_kw"] = (base_wet[ev_window] - dr_wet[ev_window]).mean(axis=0) / 1000
+    return result
 
 
 def spatial_grids(stock, population, metrics, winter, annual_pv):
@@ -1242,14 +1263,20 @@ def spatial_grids(stock, population, metrics, winter, annual_pv):
     values = np.column_stack((
         shed["HeatPump"], shed["DistrictHeating"], shed["Other"],
         metrics["winter"]["direct_5h"]["occupied_cold_K_h_per_dw"],
-        metrics["summer"]["baseline"]["occupied_hot_K_h_per_dw"], annual_pv,
+        metrics["summer"]["baseline"]["occupied_hot_K_h_per_dw"],
+        metrics["summer"]["baseline"]["occupied_hot_28_K_h_per_dw"],
+        annual_pv,
+        shed["HeatPump_5h"],
+        shed["wet_evening_kw"],
+        metrics["winter"]["direct_2h_staggered"]["wet_kwh_shifted"],
+        metrics["winter"]["voluntary_dual"]["wet_kwh_shifted"],
     ))
-    # Per-building power and PV, per-dwelling comfort, for cells with little
+    # Per-building power/PV/wet-shift, per-dwelling comfort, for cells with little
     # or no sample support. The known frame supplies the exact cell mix.
     means = {key: np.r_[
         np.average(values[indices, :3], axis=0, weights=stock.weight[indices]),
-        np.average(values[indices, 3:5], axis=0, weights=stock.dw_weight[indices]),
-        np.average(values[indices, 5], weights=stock.weight[indices]),
+        np.average(values[indices, 3:6], axis=0, weights=stock.dw_weight[indices]),
+        np.average(values[indices, 6:], axis=0, weights=stock.weight[indices]),
     ] for key, indices in groups.items()}
     cells = defaultdict(list)
     for row in population:
@@ -1258,7 +1285,7 @@ def spatial_grids(stock, population, metrics, winter, annual_pv):
     for (gx, gy), rows in sorted(cells.items()):
         n = len(rows)
         dwellings = sum(r["dwelling_count"] for r in rows)
-        estimates = np.zeros(6)
+        estimates = np.zeros(11)
         observed = []
         unresolved = 0
         for row in rows:
@@ -1270,7 +1297,8 @@ def spatial_grids(stock, population, metrics, winter, annual_pv):
             if prediction is None:
                 unresolved += 1
                 continue
-            estimates += prediction * [1, 1, 1, row["dwelling_count"], row["dwelling_count"], 1]
+            dw = row["dwelling_count"]
+            estimates += prediction * [1, 1, 1, dw, dw, dw, 1, 1, 1, 1, 1]
         x, y = gx * 250 + 125, gy * 250 + 125
         lat, lon = lv95_to_wgs84(x, y)
         output.append(dict(
@@ -1285,7 +1313,12 @@ def spatial_grids(stock, population, metrics, winter, annual_pv):
             winter_other_peak_shed_kw_th=estimates[2] if not unresolved else None,
             winter_cold_kh_per_dw=estimates[3] / dwellings if not unresolved else None,
             summer_overheat_kh_per_dw=estimates[4] / dwellings if not unresolved else None,
-            pv_50_annual_mwh=estimates[5] if not unresolved else None,
+            summer_overheat_28_kh_per_dw=estimates[5] / dwellings if not unresolved else None,
+            pv_50_annual_mwh=estimates[6] if not unresolved else None,
+            winter_hp_shed_5h_kw=estimates[7] if not unresolved else None,
+            wet_evening_shed_kw=estimates[8] if not unresolved else None,
+            wet_shifted_kwh_week=estimates[9] if not unresolved else None,
+            wet_shifted_voluntary_kwh_week=estimates[10] if not unresolved else None,
             n_without_stratum_estimate=unresolved,
         ))
     return output
@@ -1316,6 +1349,7 @@ def equity_table(stock, weeks):
                 p = branch.physics
                 air = p.air[:WEEK, indices]
                 cold, hot = exposures(air, branch.inputs.occupied[:WEEK, indices])
+                hot_28 = np.maximum(air - 28.0, 0.0) * branch.inputs.occupied[:WEEK, indices] * DT_H
                 load = thermal_loads(stock, p)[carrier][:WEEK, indices]
                 total = (p.hp + p.cool + branch.inputs.meter)[:WEEK, indices]
                 called = p.called[dw_index]
@@ -1329,6 +1363,7 @@ def equity_table(stock, weeks):
                     record,
                     cold_K_h_per_dw_day=(cold.sum(axis=0) @ weights) / (7 * dwelling_weights.sum()),
                     hot_K_h_per_dw_day=(hot.sum(axis=0) @ weights) / (7 * dwelling_weights.sum()),
+                    hot_28_K_h_per_dw_day=(hot_28.sum(axis=0) @ weights) / (7 * dwelling_weights.sum()),
                     wet_kwh_shifted=moves.sum(),
                     chore_delay_h_per_dw=sum((m.dst - m.src) * DT_H * stock.weight[m.building]
                                              for m in branch.moves if m.building in indices) / dwelling_weights.sum(),
@@ -1391,6 +1426,8 @@ def inspector_records(stock, table, metrics, weeks, snapshots, weather):
                 arms[arm] = dict(
                     t_air_C=number_series(p.air[:WEEK, i], 2),
                     t_mass_C=number_series(p.mass[:WEEK, i], 2),
+                    heat_th_kw=number_series(p.heat[:WEEK, i] / 1000, 3),
+                    cool_th_kw=number_series(p.cool[:WEEK, i] * stock.cool_cop[i] / 1000, 3),
                     hp_elec_kw=number_series(p.hp[:WEEK, i] / 1000, 3),
                     cool_elec_kw=number_series(p.cool[:WEEK, i] / 1000, 3),
                     dh_th_kw=number_series(p.heat[:WEEK, i] * stock.masks["DistrictHeating"][i] / 1000, 3),

@@ -33,7 +33,14 @@ _NEW = ("is_new_build", "BuildingIsSynthetic", "is_synthetic", "isSynthetic")
 _DWELLINGS = ("dwelling_count", "nDwellings", "n_dwellings", "number_of_dwellings", "GANZWHG")
 _AREA_ERA = ("area_era_m2", "ERA", "GAREA")
 _ROOF_SOLAR = ("area_roof_solar_m2", "roof_solar_m2")
-_BUILDING_COLUMNS = set(_X + _Y + _YEAR + _NEW + _DWELLINGS + _AREA_ERA + _ROOF_SOLAR + ("heatingSystem", "pvAdopted"))
+_INSTALLED_PV_KW = ("installed_capacity_kW", "installed_pv_kw")
+_SECTOR = ("sector", "Sector")
+_CITY = ("id_city", "GGDENR")
+_BUILDING_COLUMNS = set(
+    _X + _Y + _YEAR + _NEW + _DWELLINGS + _AREA_ERA + _ROOF_SOLAR
+    + _INSTALLED_PV_KW + _SECTOR + _CITY
+    + ("heatingSystem", "pvAdopted", "renovationState", "energy_heating_kWh_y", "solar_potential_kWh")
+)
 
 
 def _value(row, names):
@@ -110,6 +117,7 @@ def load_herus_population(
     root = Path(herus_root)
     snapshot = root / "Urban Twin HERUS ABM output" / f"growth_{growth}" / f"buildings_2050_{scenario}.csv"
     matched = root / "UrbanTwin HERUS ABM input" / f"synthetic_households_matched_growth{growth}.csv"
+    default_inventory = root / "UrbanTwin HERUS ABM input" / f"synthetic_buildings_final_growth{growth}.csv"
     inventory = {}
     if buildings_table is not None:
         override = Path(buildings_table)
@@ -119,6 +127,8 @@ def load_herus_population(
             snapshot = override
         else:
             inventory = _read_buildings(override, herus_seed)
+    elif default_inventory.is_file():
+        inventory = _read_buildings(default_inventory, herus_seed)
     buildings = _read_buildings(snapshot, herus_seed)
     households = _household_summary(Path(households_table) if households_table else matched)
 
@@ -163,10 +173,16 @@ def load_herus_population(
             raise ValueError(f"missing heatingSystem for EGID {egid}")
         area_era_raw = _value(metadata, _AREA_ERA) or _value(row, _AREA_ERA)
         roof_solar_raw = _value(metadata, _ROOF_SOLAR) or _value(row, _ROOF_SOLAR)
+        installed_pv_raw = _value(metadata, _INSTALLED_PV_KW) or _value(row, _INSTALLED_PV_KW)
+        sector = _value(metadata, _SECTOR) or _value(row, _SECTOR) or ""
+        id_city = _value(metadata, _CITY) or _value(row, _CITY) or ""
+        renovation_state = row.get("renovationState", "").strip() or "NotRenovated"
         population.append({
             "egid": egid,
             "x": x, "y": y,
             "grid_x": math.floor(x / 250), "grid_y": math.floor(y / 250),
+            "sector": sector,
+            "id_city": id_city,
             "is_new_build": is_new,
             "construction_year": construction_year,
             "matched_household_count": household_count,
@@ -176,8 +192,10 @@ def load_herus_population(
             "raw_heating_system": heating,
             "heatingSystem": heating if heating in {"HeatPump", "DistrictHeating"} else "Other",
             "pvAdopted": _bool(row["pvAdopted"]),
+            "renovationState": renovation_state,
             "area_era_m2_observed": float(area_era_raw) if area_era_raw else None,
             "area_roof_solar_m2_observed": float(roof_solar_raw) if roof_solar_raw else None,
+            "installed_capacity_kW_observed": float(installed_pv_raw) if installed_pv_raw else None,
         })
     return population
 
@@ -267,7 +285,16 @@ def assign_proxy_thermal_parameters(building: dict, *, thermal_seed: int = 0) ->
         area = _AREA_PER_DWELLING_M2[kind] * building["dwelling_count"]
         area_source = "dwelling_class_proxy"
     obs_roof = building.get("area_roof_solar_m2_observed")
-    if obs_roof is not None and math.isfinite(float(obs_roof)) and float(obs_roof) >= 0.0:
+    obs_kw = building.get("installed_capacity_kW_observed")
+    if obs_roof is not None and math.isfinite(float(obs_roof)) and float(obs_roof) > 0.0:
+        roof_solar_m2 = float(obs_roof)
+        roof_source = "building_inventory_sonnendach"
+    elif building.get("pvAdopted") and obs_kw is not None and math.isfinite(float(obs_kw)) and float(obs_kw) > 0.0:
+        # 127 existing PV buildings carry observed installed_capacity_kW despite 0 Sonnendach area;
+        # map back via HERUS's 0.10 kWp/m² (50% × 0.20) so PV50 reproduces observed kWp exactly.
+        roof_solar_m2 = float(obs_kw) / 0.10
+        roof_source = "pv_registry_installed_kw"
+    elif obs_roof is not None and math.isfinite(float(obs_roof)) and float(obs_roof) >= 0.0:
         roof_solar_m2 = float(obs_roof)
         roof_source = "building_inventory_sonnendach"
     else:
@@ -278,6 +305,11 @@ def assign_proxy_thermal_parameters(building: dict, *, thermal_seed: int = 0) ->
     emitter = "underfloor" if building["is_new_build"] else "radiator"
     split = build_iso_2r2c_params(area, ua, capacity, emitter_kind=emitter)
     reversible = building["heatingSystem"] == "HeatPump"
+    thermal_src = (
+        "herus_inventory_era_qbuildings_geak2009"
+        if area_source == "building_inventory_era"
+        else "herus_proxy_qbuildings_geak2009"
+    )
     return dict(
         building,
         area_m2=area, area_source=area_source,
@@ -288,7 +320,7 @@ def assign_proxy_thermal_parameters(building: dict, *, thermal_seed: int = 0) ->
         cooling_enabled=reversible,
         cooling_capacity_W=30.0 * area if reversible else 0.0,
         cooling_cop=3.0,
-        thermal_parameter_source="herus_proxy_qbuildings_geak2009",
+        thermal_parameter_source=thermal_src,
         **split.model_dump(),
     )
 
