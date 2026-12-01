@@ -573,25 +573,30 @@
         <article class="card">
           <div class="card-head">
             <div>
-              <h2 data-i18n="Baseline validation overview (2024 hindcast and Swiss multi-scale checks)">基线验证总览（2024 历史回溯与瑞士多尺度实测对标）</h2>
-              <p class="sub" data-i18n="Eight P0 checks cover the 2024 hindcast and the 2050 production baseline.">八项 P0 检验覆盖 2024 年历史回溯与 2050 年现行基线。</p>
+              <h2 data-i18n="Baseline validation against Swiss data">基线验证与瑞士参考数据对比</h2>
+              <p class="sub" data-i18n="Eight checks cover the 2024 weather run (ours), driven by observed Lausanne weather, and the 2050 simulation (ours).">八项检验涵盖使用洛桑实测气象的 2024 历史气象模拟（本模型），以及 2050 模拟（本模型）。</p>
             </div>
           </div>
           <ul class="validation-evidence">
-            <li><strong>C</strong> <span data-i18n="Construction &amp; balance check">构造与账本闭合</span></li>
-            <li><strong>S</strong> <span data-i18n="Shared-source check">同源模型对照</span></li>
+            <li><strong>C</strong> <span data-i18n="Model setup and energy balance">模型设置与能量平衡</span></li>
+            <li><strong>S</strong> <span data-i18n="Comparison using shared data sources">使用共同数据来源的对照</span></li>
             <li><strong>I</strong> <span data-i18n="Independent meter data">独立实测数据</span></li>
-            <li><strong>P</strong> <span data-i18n="Plausibility range / scenario / transfer diagnostic">合理性包络 / 情景 / 迁移诊断</span></li>
+            <li><strong>P</strong> <span data-i18n="Plausibility, scenario or comparison across locations">合理性检查、情景比较或跨地区对照</span></li>
           </ul>
           <div id="validation-scorecard"></div>
         </article>
 
         <div class="validation-grid">
           <article class="card">
-            <div class="card-head"><h2 data-i18n="2024 Vaud 27-commune meter bridge (I / P)">2024 年沃州 27 市镇计量口径衔接（I / P）</h2></div>
+            <div class="card-head">
+              <div>
+                <h2 data-i18n="Electricity and natural gas in the 27-commune Vaud study area (I / P)">沃州 27 个市镇的购电与天然气对比（I / P）</h2>
+                <p id="validation-meter-guide" class="sub"></p>
+              </div>
+            </div>
             <div class="seg-ctrl" id="validation-meter-tabs" role="group" aria-label="计量能源类型" data-i18n-aria="Metered energy type">
-              <button class="seg-btn active" data-value="electricity" aria-pressed="true" data-i18n="Electricity (16 clean communes)">居民购电 · 16 洁净市镇</button>
-              <button class="seg-btn" data-value="gas" aria-pressed="false" data-i18n="Natural gas (26 communes)">天然气 · 26 市镇</button>
+              <button class="seg-btn active" data-value="electricity" aria-pressed="true" data-i18n="Electricity (16 communes)">居民购电（16 个市镇）</button>
+              <button class="seg-btn" data-value="gas" aria-pressed="false" data-i18n="Natural gas (26 communes)">天然气（26 个市镇）</button>
             </div>
             <div id="validation-meter-chart" class="chart-box validation-chart"></div>
             <div id="validation-meter-legend" class="legend-row"></div>
@@ -602,8 +607,8 @@
           <article class="card">
             <div class="card-head"><h2 data-i18n="Building heating intensity and peak loads by vintage (S / C / P)">按建造年代比较建筑供暖强度与峰值（S / C / P）</h2></div>
             <div class="seg-ctrl" id="validation-heating-tabs" role="group" aria-label="供暖指标" data-i18n-aria="Heating metric">
-              <button class="seg-btn active" data-value="eui" aria-pressed="true" data-i18n="Annual EUI (kWh/m²·yr)">年供暖强度</button>
-              <button class="seg-btn" data-value="peak" aria-pressed="false" data-i18n="Peak load (W/m²)">冷日与设计峰值</button>
+              <button class="seg-btn active" data-value="eui" aria-pressed="true" data-i18n="Heating EUI (kWh/m²·yr)">年供暖强度（kWh/m²·年）</button>
+              <button class="seg-btn" data-value="peak" aria-pressed="false" data-i18n="Peak Load (W/m²)">供暖峰值（W/m²）</button>
             </div>
             <div id="validation-heating-chart" class="chart-box validation-chart"></div>
             <div id="validation-heating-legend" class="legend-row"></div>
@@ -613,17 +618,17 @@
 
         <div class="validation-grid">
           <article class="card">
-            <div class="card-head"><h2 data-i18n="Quarter-hour load and heat pump response vs ETH Zurich–EKZ (I / P)">15 分钟负荷与热泵温敏实测对标（ETH Zurich–EKZ，I / P）</h2></div>
+            <div class="card-head"><h2 data-i18n="Apartment and heat pump loads vs ETH Zurich–EKZ meters (I / P)">公寓和热泵用电与 ETH Zurich–EKZ 实测对比（I / P）</h2></div>
             <div class="validation-controls">
               <div class="seg-ctrl" id="validation-ekz-tabs" role="group" aria-label="电表对比类型" data-i18n-aria="Meter comparison">
-                <button class="seg-btn active" data-value="winter_djf" aria-pressed="true" data-i18n="MFH Winter DJF">公寓冬季 96 点</button>
-                <button class="seg-btn" data-value="summer_jja" aria-pressed="false" data-i18n="MFH Summer JJA">公寓夏季 96 点</button>
-                <button class="seg-btn" data-value="hp" aria-pressed="false" data-i18n="HP vs Outdoor Temp">热泵温敏曲线</button>
+                <button class="seg-btn active" data-value="winter_djf" aria-pressed="true" data-i18n="Apartments in winter">冬季公寓用电</button>
+                <button class="seg-btn" data-value="summer_jja" aria-pressed="false" data-i18n="Apartments in summer">夏季公寓用电</button>
+                <button class="seg-btn" data-value="hp" aria-pressed="false" data-i18n="Heat pumps by outdoor temperature">热泵用电与室外温度</button>
               </div>
               <select id="validation-ekz-day" class="compact-select" aria-label="日期类型" data-i18n-aria="Day type">
                 <option value="weekday" data-i18n="Weekdays">工作日</option>
                 <option value="weekend" data-i18n="Weekends">周末</option>
-                <option value="all" data-i18n="All days">全周</option>
+                <option value="all" data-i18n="All days">所有日期</option>
               </select>
             </div>
             <div id="validation-ekz-chart" class="chart-box validation-chart"></div>
@@ -633,10 +638,10 @@
           </article>
 
           <article class="card">
-            <div class="card-head"><h2 data-i18n="Heating cuts and rebound vs the 73-home Sion GOFLEX study (P)">供暖停机与反弹对比：锡永 GOFLEX 73 户试验（P）</h2></div>
+            <div class="card-head"><h2 data-i18n="Heating cuts and rebound vs the 73-home Sion GOFLEX field test (P)">供暖停机与恢复用电：对照锡永 GOFLEX 73 户实测（P）</h2></div>
             <div class="seg-ctrl" id="validation-sion-tabs" role="group" aria-label="停机试验方案" data-i18n-aria="Cut protocol">
-              <button class="seg-btn active" data-value="fig9_1h_cut_2h_rest" aria-pressed="true" data-i18n="1h cut / 2h rest (Fig. 9)">1h 断电 / 2h 恢复</button>
-              <button class="seg-btn" data-value="fig10_2h_cut_4h_rest" aria-pressed="false" data-i18n="2h cut / 4h rest (Fig. 10)">2h 断电 / 4h 恢复</button>
+              <button class="seg-btn active" data-value="fig9_1h_cut_2h_rest" aria-pressed="true" data-i18n="1-hour cut / 2-hour recovery">停机 1 小时 / 恢复 2 小时</button>
+              <button class="seg-btn" data-value="fig10_2h_cut_4h_rest" aria-pressed="false" data-i18n="2-hour cut / 4-hour recovery">停机 2 小时 / 恢复 4 小时</button>
             </div>
             <div id="validation-sion-chart" class="chart-box validation-chart"></div>
             <div id="validation-sion-legend" class="legend-row"></div>
@@ -645,11 +650,11 @@
           </article>
         </div>
 
-        <article class="card">
-          <div class="card-head"><h2 data-i18n="Baseline physics ablation (A0 → A4)">基线物理消融（A0 → A4）</h2></div>
+        <details class="v1-drawer">
+          <summary data-i18n="Show baseline physics refinement log (A0 → A4 ablation, including evening airing)">展开查看：基线物理逐步修正记录（A0 → A4 消融实验，含夜间通风对比）</summary>
           <div id="validation-ablation"></div>
           <p id="validation-ablation-note" class="sub validation-footer"></p>
-        </article>
+        </details>
 
         <div class="validation-grid">
           <article class="card">
@@ -658,7 +663,7 @@
             <p id="validation-pv-note" class="sub validation-footer"></p>
           </article>
           <article class="card">
-            <div class="card-head"><h2 data-i18n="Passive summer overheating and conditional 2050 cooling (P)">夏季被动过热与 2050 年条件制冷（P）</h2></div>
+            <div class="card-head"><h2 data-i18n="Summer overheating and a 2050 heat pump cooling scenario (P)">夏季室内过热与 2050 年热泵制冷情景（P）</h2></div>
             <div id="validation-cooling"></div>
             <p id="validation-cooling-note" class="sub validation-footer"></p>
           </article>

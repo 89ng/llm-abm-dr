@@ -2363,9 +2363,62 @@
   }
 
   const validationColors = {
-    model: "#286a65", modelLight: "#7ea097", field: "#ae6536", reference: "#637379",
-    bridge: "#ad8754", mixed: "#c2aa86", band: "#dce7e175", cut: "#b5482624",
+    model: "#286a65", field: "#ae6536", reference: "#637379", cut: "#b5482624",
   };
+  const vaudProfile = "https://www.stat-climat-vd.ch/profil-climat/";
+  const ekzDataset = ["ETHZ–EKZ (Zenodo)", "https://zenodo.org/records/21398769"];
+  const validationSources = [
+    [
+      ["MeteoSwiss", "https://opendatadocs.meteoswiss.ch/a-data-groundbased/a1-automatic-weather-stations"],
+      ["FSO GWR/RegBL", "https://www.housing-stat.ch/"],
+    ],
+    [
+      ["Vaud RegEner", "https://viageo.ch/catalogue/donnee/300579"],
+      ["QBuildings", "https://ipese-web.epfl.ch/lepour/qbuildings/index.html"],
+      ["Pongelli 2023", "https://doi.org/10.3390/buildings13010040"],
+      ["Cozza 2020", "https://doi.org/10.1016/j.enpol.2019.111085"],
+      ["SIA 384/2", "https://shop.sia.ch/collection%20des%20normes/architecte/384-2_2020_f/F/Product"],
+    ],
+    [
+      ["Vaud Profil climatique", vaudProfile],
+      ["Vaud GRD Directive", "https://www.vd.ch/fileadmin/user_upload/themes/environnement/energie/fichiers_pdf/Directive_Transmission_Donn%C3%A9es_Consommation_Production.pdf#page=11"],
+    ],
+    [
+      ekzDataset,
+      ["Kaiser et al.", "https://arxiv.org/html/2607.19294v1"],
+      ["BDEW H0", "https://www.bdew.de/energie/standardlastprofile-strom/"],
+    ],
+    [
+      ekzDataset,
+      ["OST / WPZ", "https://www.ost.ch/de/forschung-und-dienstleistungen/technik/systemtechnik/ies/wpz/waermepumpen-feldmessung"],
+    ],
+    [
+      ["Sidqi et al. 2020 (Sion)", "https://pmc.ncbi.nlm.nih.gov/articles/PMC7592190/"],
+      ["Meister 2026", "https://doi.org/10.1016/j.apenergy.2026.127856"],
+      ["Schilt 2026", "https://doi.org/10.1016/j.rset.2026.100160"],
+    ],
+    [
+      ["Vaud Solar", vaudProfile],
+      ["SFOE 2024", "https://pubdb.bfe.admin.ch/de/publication/download/12222#page=25"],
+      ["Walch 2021", "https://doi.org/10.1088/1742-6596/2042/1/012011"],
+    ],
+    [
+      ["Silva 2022", "https://doi.org/10.1016/j.buildenv.2021.108574"],
+      ["Swiss ResCool", "https://www.aramis.admin.ch/Texte/?ProjectID=44741"],
+    ],
+  ];
+
+  const validationWeatherRun = () => t("2024 历史气象模拟（本模型）", "2024 weather run (ours)");
+  const validationFutureRun = () => t("2050 模拟（本模型）", "2050 simulation (ours)");
+  const sionRebound = "evening_recovery_peak_vs_reference_18_20";
+  const sionTiming = "recovery_peak_minutes_after_cut";
+  // Display the rebound ratios from the report's three-decimal presentation.
+  const sionRatio = (value) => `${fmt(Number(value.toFixed(3)), 2)}×`;
+  function sionReboundText({ scores, alpha_1_0: ideal }) {
+    const model = [`α=0.25: ${sionRatio(scores[sionRebound].modeled)}`];
+    if (ideal) model.push(`α=1.0: ${sionRatio(ideal.scores[sionRebound].modeled)}`);
+    return [...model, t("锡永：{0}", "Sion: {0}", sionRatio(scores[sionRebound].observed))].join(" · ");
+  }
 
   const validationPercent = (value, digits = 1) => `${fmt(value, digits)}%`;
   const validationSigned = (value, digits = 1) => `${fmtSign(value, digits).replace("-", "−")}%`;
@@ -2395,170 +2448,176 @@
   function renderValidationScorecard({ scorecard, stock, heating, vaud, ekz, sion, pv, cooling }) {
     const a = ekz.mfh_profiles[2024].winter_djf.weekly_peak_mean;
     const hp = ekz.hp.groups.map((row) => validationSigned(row.cold_p95_kW_e_dw.signed_error_pct));
-    const rebound = Object.values(sion.protocols).map(({ scores }) => {
-      const peak = scores.evening_recovery_peak_vs_reference_18_20;
-      return t("{0}× 对 {1}×", "{0}× vs {1}×", fmt(peak.modeled, 2), fmt(peak.observed, 3));
-    });
-    const timing = Math.max(...Object.values(sion.protocols).map(({ scores }) =>
-      Math.abs(scores.recovery_peak_minutes_after_cut.signed_error)));
+    const protocols = Object.values(sion.protocols);
+    const rebound = protocols.map(sionReboundText);
+    const timing = Math.max(...protocols.flatMap(({ scores, alpha_1_0: ideal }) =>
+      [scores, ideal?.scores].filter(Boolean).map((result) => Math.abs(result[sionTiming].signed_error))));
     const coverage = stock.coverage;
-    const stockLabel = t("2024 非合成 HERUS 建筑底表（{0} 栋，含 {1} 栋 PopSynth 插补状态记录与 {2} 条 2024 年后采暖更新）",
+    const stockLabel = t("2024 年 HERUS 建筑清单（共 {0} 栋，含 {1} 栋由 PopSynth 补填状态的建筑，以及 {2} 条 2024 年后的供暖系统更新记录）",
       coverage.label, fmtInt(coverage.buildings), fmtInt(coverage.audited_non_existing_buildings),
       fmtInt(stock.post_2024_heating_updates));
     const flagged = heating.vintage.filter((row) => row.metric === "paired_regener_GWh_th" && row.status === "investigate").length;
     const copy = [
-      [t("回溯设定、存量覆盖与能量闭合", "Hindcast setup, stock coverage and energy balance"),
-        t("{0}。{1} 个时步，最大闭合误差 {2} MWh。", "{0}. {1} time steps. Maximum balance error {2} MWh.",
-          stockLabel, fmtInt(stock.steps), stock.max_closure_error_MWh.toExponential(1)),
-        t("HERUS、PopSynth 与瑞士气象局", "HERUS, PopSynth and MeteoSwiss")],
+      [t("历史气象、建筑覆盖与能量平衡", "Historical weather, stock coverage and energy balance"),
+        t("{0}。全年共 {1} 个 15 分钟时段，最大能量平衡误差为 {2} MWh。", "{0}. {1} time steps. Maximum balance error {2} MWh.",
+          stockLabel, fmtInt(stock.steps), stock.max_closure_error_MWh.toExponential(1))],
       [t("供暖强度、翻新与峰值", "Heating intensity, renovation and peaks"),
-        t("{0} 个年份与建造年代分组偏离配对 RegEner 超过 ±20%，2050 A3 比 REAL 高 {1}。",
-          "{0} year and vintage groups fall outside ±20% of paired RegEner. 2050 A3 is {1} relative to REAL.",
-          flagged, validationSigned(heating.real_2050.signed_error_pct)),
-        t("沃州 RegEner、QBuildings、GEAK 与 REAL", "Vaud RegEner, QBuildings, GEAK and REAL")],
-      [t("沃州购电与天然气计量口径", "Vaud electricity and natural gas meter comparisons"),
-        t("16 市镇购电偏差 {0}，26 市镇天然气与居民账户相差 {1}。",
-          "Electricity is {0} across 16 communes. Gas is {1} against household accounts in 26 communes.",
-          validationSigned(vaud.electricity.error_pct), validationSigned(vaud.gas.error_pct)),
-        t("沃州 DGE-DIREN 居民交付统计", "Canton of Vaud DGE-DIREN household deliveries")],
-      [t("户内非暖通负荷曲线与用电量", "Private non-HVAC load and energy use"),
-        t("公寓冬季周峰均比 {0} 对 {1}。21 天滞后相关性经错相回放后由 {2} 降至 {3}。",
-          "Winter apartment weekly peak-to-mean is {0} vs {1}. Staggered replay lowers 21-day autocorrelation from {2} to {3}.",
-          fmt(a.modeled, 2), fmt(a.observed, 2), fmt(ekz.replay.lag21d, 3), fmt(ekz.replay.phased_lag21d, 3)),
-        t("苏黎世联邦理工学院与 EKZ 公寓电表", "ETH Zurich–EKZ apartment meters")],
+        t("按模拟年份和建造年代分组后，有 {0} 组与同一批建筑的 RegEner 数据相差超过 20%。{1}相对 REAL 的偏差为 {2}。",
+          "{0} groups by simulation year and building vintage differ by more than 20% from matched RegEner values. The difference between the {1} and REAL is {2}.",
+          flagged, validationFutureRun(), validationSigned(heating.real_2050.signed_error_pct))],
+      [t("沃州居民购电与天然气实测对比", "Vaud electricity and natural gas meter comparisons"),
+        t("与居民实测相比，16 个市镇的购电量偏差为 {0}，26 个市镇的天然气用量偏差为 {1}。",
+          "Relative to household meters, electricity differs by {0} across 16 communes and gas by {1} across 26 communes.",
+          validationSigned(vaud.electricity.error_pct), validationSigned(vaud.gas.error_pct))],
+      [t("公寓户内用电曲线与用电量", "Apartment load profiles and electricity use"),
+        t("冬季公寓每周峰值与平均功率之比，模拟为 {0}，实测为 {1}。错开各户曲线的起始日后，相隔 21 天的用电相关性从 {2} 降至 {3}。",
+          "The winter weekly peak-to-average ratio for apartments is {0} in the model and {1} in EKZ. Staggering the profile start dates reduces 21-day autocorrelation from {2} to {3}.",
+          fmt(a.modeled, 2), fmt(a.observed, 2), fmt(ekz.replay.lag21d, 3), fmt(ekz.replay.phased_lag21d, 3))],
       [t("热泵冷日峰值与季节效率", "Heat pump cold-day peaks and seasonal efficiency"),
-        t("按住户加权的冷日 P95 偏差为独栋 {0}、多户 {1}。2024 年供暖 SCOP 为 {2}。",
+        t("冷日热泵用电功率的第 95 百分位按户数加权后，独栋住宅偏差为 {0}，多户住宅偏差为 {1}。2024 年供暖季性能系数（SCOP）为 {2}。",
           "Dwelling-weighted cold-day P95 error is {0} for single-family and {1} for multi-family homes. 2024 heating SCOP is {2}.",
-          ...hp, fmt(ekz.hp.scop.find(({ year }) => year === 2024).fleet_SCOP, 2)),
-        t("EKZ 专用热泵电表与 OST/WPZ 现场测量", "EKZ dedicated heat pump meters and OST/WPZ field measurements")],
-      [t("锡永停机、反弹与自由降温", "Sion heating cuts, rebound and free cooling"),
-        t("迁移诊断。1 小时停机反弹峰值比 {0}，2 小时停机 {1}。峰值时差 ≤{2} 分钟。",
-          "Transfer diagnostic. Rebound peak ratios are {0} for the 1-hour cut and {1} for the 2-hour cut. Peak timing differs by ≤{2} min.",
-          ...rebound, timing),
-        t("Sidqi 等（2020），锡永 GOFLEX 73 户", "Sidqi et al. (2020), 73 Sion GOFLEX homes")],
+          ...hp, fmt(ekz.hp.scop.find(({ year }) => year === 2024).fleet_SCOP, 2))],
+      [t("锡永停机、恢复用电与自然降温", "Sion heating cuts, rebound and indoor cooldown"),
+        t("停机后峰值与参考功率之比。停机 1 小时：{0}。停机 2 小时：{1}。模拟与实测的峰值时差不超过 {2} 分钟。",
+          "Rebound ratios after a 1-hour cut: {0}. After a 2-hour cut: {1}. Peak timing differs by at most {2} min.",
+          ...rebound, timing)],
       [t("光伏发电、自用与日内时序", "PV yield, self-consumption and timing"),
-        t("2024 年住宅年化发电量 {0}，沃州全行业 {1} kWh/kWp。住宅自用率 {2}。",
+        t("2024 年住宅光伏折算为全年每千瓦装机发电 {0} kWh，沃州全行业为 {1} kWh。住宅光伏自用率为 {2}。",
           "2024 annualized residential yield is {0} vs {1} kWh/kWp across Vaud sectors. Residential self-consumption is {2}.",
           fmtInt(pv.hindcast.yield_exposure_kWh_kWp), fmtInt(pv.vaud.yield_approx_midyear_kWh_kWp.value),
-          validationPercent(pv.hindcast.self_consumption_pct)),
-        t("沃州光伏统计、瑞士联邦能源局与 Walch 等（2021）", "Vaud PV statistics, SFOE and Walch et al. (2021)")],
-      [t("夏季被动过热与可逆热泵制冷", "Passive summer overheating and reversible heat pump cooling"),
-        t("自由运行时超过 28°C 的在室暴露为 {0} 百万户·K·h，全量可逆热泵耗电 {1} GWhₑ。",
-          "Free-running exposure above 28°C is {0} million dwelling·K·h. Full reversible heat pump cooling uses {1} GWhₑ.",
-          fmt(cooling.passive.above_28_occupied_dwelling_K_h / 1e6, 2), fmt(cooling.full_reversible_HP.cooling_GWh_e, 3)),
-        t("A0–A4 模拟、ResCool 与 Silva 等", "A0–A4 simulations, ResCool and Silva et al.")],
+          validationPercent(pv.hindcast.self_consumption_pct))],
+      [t("夏季室内过热与可逆热泵制冷", "Summer overheating and reversible heat pump cooling"),
+        t("关闭制冷和夏季供暖后，有人在家且室温超过 28°C 的累计热暴露为 {0} 百万户·K·h。可逆热泵全部用于制冷时，耗电 {1} GWhₑ。",
+          "With cooling and summer heating off, occupied heat exposure above 28°C totals {0} million dwelling·K·h. Using all reversible heat pumps for cooling consumes {1} GWhₑ.",
+          fmt(cooling.passive.above_28_occupied_dwelling_K_h / 1e6, 2), fmt(cooling.full_reversible_HP.cooling_GWh_e, 3))],
     ];
-    const headers = ["#", t("检验项", "Check"), t("证据类", "Evidence"), t("状态", "Status"),
-      t("核心结果", "Key finding"), t("基准来源", "Reference source")];
-    const statuses = { pass: t("通过", "Pass"), investigate: t("需关注", "Investigate"), diagnostic: t("诊断参考", "Diagnostic") };
+    const headers = ["#", t("检验项", "Check"), t("证据类型", "Evidence"), t("状态", "Status"),
+      t("主要结果", "Key finding"), t("参考来源", "Reference source")];
+    const statuses = { pass: t("通过", "Pass"), investigate: t("需核查", "Investigate"), diagnostic: t("供参考", "Diagnostic") };
     $("#validation-scorecard").innerHTML = `<div class="table-wrap method-table validation-scorecard"><table>
       <thead><tr>${headers.map((label) => `<th scope="col">${esc(label)}</th>`).join("")}</tr></thead>
       <tbody>${scorecard.map(({ check, classes, status }) => {
-        const [title, finding, source] = copy[check - 1];
+        const [title, finding] = copy[check - 1];
+        const sources = validationSources[check - 1].map(([label, url]) =>
+          `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(label)}</a>`).join(" · ");
         return `<tr><td>${check}</td><th scope="row">${esc(title)}</th><td>${esc(classes.join(" / "))}</td>
           <td><span class="validation-status status-${esc(status)}">${esc(statuses[status])}</span></td>
-          <td>${esc(finding)}</td><td>${esc(source)}</td></tr>`;
+          <td>${esc(finding)}</td><td class="validation-sources">${sources}</td></tr>`;
       }).join("")}</tbody></table></div>`;
   }
 
-  function validationWaterfall(rows, unit) {
-    const { svg, x } = methodFrame("validation-meter-chart", unit, 54 + rows.length * 21,
-      niceMax(Math.max(...rows.map(({ from, end, range }) => Math.max(from, end, range?.[1] ?? 0)))), 1,
-      { left: 142, right: 57, minWidth: 348 });
-    svg.appendChild(svgEl("text", { x: x(0), y: 17, fill: "#5a6f72" }, unit));
-    svg.appendChild(svgEl("line", { x1: x(0), x2: x(0), y1: 27, y2: 31 + rows.length * 21, stroke: "#c6d1ce" }));
-    rows.forEach(({ name, from, end, value, color, range }, i) => {
-      const cy = 38 + i * 21;
-      if (end > 0 && rows[i + 1]?.from === end) svg.appendChild(svgEl("line", {
-        x1: x(end), x2: x(end), y1: cy + 6, y2: cy + 15, stroke: "#8da09d",
-      }));
+  function validationMeterBars(bars, unit, label) {
+    const max = niceMax(Math.max(...bars.map(({ value, range }) => range?.[1] ?? value)) * 1.12);
+    const frame = methodFrame("validation-meter-chart", label, 235, bars.length, max,
+      { left: 36, right: 8, minWidth: 268, bottom: 57 });
+    const { svg, x, y } = frame;
+    methodGrid(frame, [], unit, fmtInt);
+    const half = Math.min(30, (x(1) - x(0)) * 0.27);
+    bars.forEach(({ name, lines, value, color, additions = [], range }, i) => {
+      const cx = x(i + 0.5);
+      const group = svgEl("g");
+      group.appendChild(svgEl("title", {}, `${name} · ${fmt(value)} ${unit}${range ? ` (${validationRange(range)})` : ""}`));
+      let base = value - additions.reduce((sum, part) => sum + part.value, 0);
+      group.appendChild(svgEl("rect", { x: cx - half, y: y(base), width: half * 2, height: y(0) - y(base), fill: color }));
+      for (const part of additions) {
+        const rect = svgEl("rect", {
+          x: cx - half, y: y(base + part.value), width: half * 2, height: y(base) - y(base + part.value), fill: part.color,
+        });
+        rect.appendChild(svgEl("title", {}, `${part.name} · +${fmt(part.value)} ${unit}`));
+        group.appendChild(rect);
+        base += part.value;
+      }
       if (range) {
-        svg.appendChild(svgEl("line", {
-          x1: x(range[0]), x2: x(range[1]), y1: cy + 8, y2: cy + 8, stroke: color, "stroke-width": 2,
+        const rx = cx + half + 6;
+        group.appendChild(svgEl("path", {
+          d: `M${rx - 3} ${y(range[0])}h6m-3 0V${y(range[1])}m-3 0h6`,
+          fill: "none", stroke: color, "stroke-width": 1.5,
         }));
       }
-      const bar = svgEl("rect", {
-        x: x(Math.min(from, end)), y: cy - 6, width: Math.max(1, Math.abs(x(end) - x(from))), height: 12, fill: color,
-      });
-      const shown = fmt(value).replace("-", "−");
-      bar.appendChild(svgEl("title", {}, `${name} · ${shown} ${unit}${range ? ` (${validationRange(range)})` : ""}`));
-      svg.append(bar,
-        svgEl("text", { x: x(0) - 7, y: cy + 4, "text-anchor": "end", fill: "#486062" }, name),
-        svgEl("text", { x: x(Math.max(from, end)) + 6, y: cy + 4, fill: "#253b3d" }, shown));
+      group.appendChild(svgEl("text", {
+        x: cx, y: y(value) - 6, "text-anchor": "middle", fill: "#334155", "font-weight": 700,
+      }, fmt(value)));
+      lines.forEach((line, j) => group.appendChild(svgEl("text", {
+        x: cx, y: y(0) + 15 + j * 13, "text-anchor": "middle", fill: "#334155",
+        "font-weight": range ? 700 : 500,
+      }, line)));
+      svg.appendChild(group);
     });
   }
 
   function renderValidationMeter({ vaud, stock }) {
     const mode = state.validation.meter;
+    const isElectricity = mode === "electricity";
     const d = vaud[mode];
     const { low, central, high } = d.estimates;
     const errors = ["low", "central", "high"].map((scenario) => validationSigned(d.scenario_error_pct[scenario], 2));
-    const { model, bridge, reference, mixed } = validationColors;
-    const full = (name, value, color, range) => ({ name, from: 0, end: value, value, color, range });
-    const component = (name, value, from, color) => ({ name, from, end: from + value, value, color });
-    const modeled = t("模拟加衔接项", "Model + adjustments");
-    const official = t("居民账户", "Household accounts");
-    const legend = [
-      { name: t("模拟 GKAT 1020", "Modeled GKAT 1020"), color: model, key: true },
-      { name: t("外部衔接估计", "External adjustments"), color: bridge, key: true },
-      { name: t("沃州 DGE-DIREN 实测", "Vaud DGE-DIREN meters"), color: reference, key: true },
+    const unit = isElectricity ? "GWh" : t("GWh（燃料）", "GWh of fuel");
+    const scope = {
+      name: t("商住混合住宅", "Mixed-use housing"), color: "#b7aa90",
+      value: isElectricity ? central.gkat1030_1040 : central.gkat1030_1040_GWh_fuel,
+    };
+    const additions = isElectricity ? [
+      { name: t("公区用电", "Common areas"), color: "#e9dfca", value: central.common_areas_increment },
+      { name: t("电热水", "Electric hot water"), color: "#d5c8ad", value: central.electric_dhw },
+      scope,
+    ] : [scope];
+    const total = isElectricity ? "bridged_total" : "bridged_total_GWh_fuel";
+    const range = [low[total], high[total]];
+    const bars = [
+      { name: t("纯住宅模拟（本模型）", "Residential only (ours)"),
+        lines: t(["纯住宅模拟", "（本模型）"], ["Residential", "only (ours)"]), color: "#64748b",
+        value: isElectricity ? central.gkat1020_net_grid_import : central.gkat1020_purchased_GWh_fuel },
+      { name: t("本模型补齐后总计", "Ours total"),
+        lines: t(["本模型补齐", "后总计"], ["Ours total"]), color: "#0f766e", value: central[total], additions, range },
     ];
+    if (!isElectricity) bars.push({
+      name: t("沃州 RegEner 参考", "Vaud RegEner"),
+      lines: t(["沃州", "RegEner"], ["Vaud", "RegEner"]),
+      color: "#475569", value: d.regener_gkat1020_GWh_fuel,
+    });
+    bars.push({
+      name: t("沃州电网实测（居民）", "Vaud GRD metered (households)"),
+      lines: t(["沃州电网实测", "（居民）"], ["Vaud GRD", "metered", "(households)"]),
+      color: "#d97706", value: d.deliveries.menages_GWh,
+    });
+    validationMeterBars(bars, unit, isElectricity
+      ? t("居民购电量，模拟与实测对比", "Household grid electricity purchases")
+      : t("居民天然气用量，模拟与实测对比", "Household natural gas deliveries"));
+    methodLegend("validation-meter-legend", additions.map(({ name, color, value }) =>
+      ({ name: `${name} +${fmt(value)} GWh`, color, key: true })));
+    $("#validation-meter-legend").setAttribute("aria-label", isElectricity
+      ? t("口径补齐项（未建模的公区、电热水与商住混合住宅）", "Unmodeled common areas, electric hot water and mixed-use housing")
+      : t("口径补齐项（商住混合住宅）", "Additional use from mixed-use housing"));
+    $("#validation-meter-guide").textContent = isElectricity
+      ? t("读图顺序（从左到右）：先看本模型直接算出的纯住宅用能，再补上未直接建模的公区、电热水和商住混合住宅得到「本模型补齐后总计」，最后与最右侧的沃州电网实测对比。",
+        'How to read (left to right): our residential-only model, plus unmodeled common areas, electric hot water, and mixed-use housing to reach "Ours total", compared against Vaud metered household deliveries on the right.')
+      : t("读图顺序（从左到右）：先看纯住宅燃气用量，再加上商住混合住宅得到「本模型补齐后总计」，最后对照 RegEner 的纯住宅估算和最右侧的沃州居民燃气实测。",
+        'How to read (left to right): residential gas use, then "Ours total" with mixed-use housing included, followed by the RegEner residential estimate and Vaud metered household deliveries.');
     let note;
-    if (mode === "electricity") {
-      const terms = [
-        ["private_non_hvac", t("户内非暖通", "Private non-HVAC"), model],
-        ["shared_laundry", t("共享洗衣", "Shared laundry"), model],
-        ["direct_resistance", t("直接电供暖", "Direct electric heat"), model],
-        ["hp_space_heat", t("热泵供暖", "Heat pump heat"), model],
-        ["pv_self_consumption", t("扣除光伏自用", "PV self-use"), model],
-        ["common_areas_increment", t("公共区域", "Common areas"), bridge],
-        ["electric_dhw", t("电热水", "Electric hot water"), bridge],
-        ["gkat1030_1040", t("GKAT 1030/1040", "GKAT 1030/1040"), bridge],
-      ];
-      let total = 0;
-      const rows = terms.map(([key, name, color]) => {
-        const row = component(name, central[key], total, color);
-        total = row.end;
-        return row;
-      });
-      const range = [low.bridged_total, high.bridged_total];
+    if (isElectricity) {
       const tolerance = Math.abs(d.error_pct) <= 15
-        ? t("在 ±15% 阈值以内", "within the ±15% tolerance")
-        : t("超出 ±15% 阈值", "outside the ±15% tolerance");
-      validationWaterfall([...rows, full(modeled, central.bridged_total, model, range),
-        full(official, d.deliveries.menages_GWh, reference)], "GWh");
-      note = t("{0} 个计量口径清晰市镇的模拟购电量为 {1} GWh（{2}），居民实测 {3} GWh。低、中、高情景偏差分别为 {4}、{5}、{6}，中值{7}。",
-        "Across {0} communes with clear meter classifications, modeled purchases are {1} GWh (range {2}) vs {3} GWh metered for household accounts. Low, central and high errors are {4}, {5} and {6}. The central result is {7}.",
-        d.n_communes, fmt(central.bridged_total), validationRange(range), fmt(d.deliveries.menages_GWh),
-        ...errors, tolerance);
+        ? t("在 ±15% 的容许范围内", "within the ±15% tolerance")
+        : t("超出 ±15% 的容许范围", "outside the ±15% tolerance");
+      note = t("在 {0} 个住户电表分类明确的市镇，补齐后的购电量为 {1} GWh（低至高情景范围 {2}），居民实测为 {3} GWh。低、中、高情景的偏差分别为 {4}、{5} 和 {6}，中间情景{7}。",
+        "Across {0} communes with clear meter classifications, the model total is {1} GWh (range {2}) vs {3} GWh metered for households. Low, central and high errors are {4}, {5} and {6}. The central result is {7}.",
+        d.n_communes, fmt(central[total]), validationRange(range), fmt(d.deliveries.menages_GWh), ...errors, tolerance);
     } else {
-      const regen = d.regener_gkat1020_GWh_fuel;
-      validationWaterfall([
-        full(t("模拟 GKAT 1020", "Model GKAT 1020"), central.gkat1020_purchased_GWh_fuel, model),
-        component("GKAT 1030/1040", central.gkat1030_1040_GWh_fuel, central.gkat1020_purchased_GWh_fuel, bridge),
-        full(modeled, central.bridged_total_GWh_fuel, model, [low.bridged_total_GWh_fuel, high.bridged_total_GWh_fuel]),
-        full(t("沃州 RegEner 参考", "Vaud RegEner"), regen, mixed),
-        full(official, d.deliveries.menages_GWh, reference),
-        full(t("非居民账户", "Non-household accounts"), d.deliveries.hors_menages_GWh, reference),
-      ], t("GWh（燃料）", "GWh of fuel"));
-      legend.push({ name: t("RegEner 存量对照", "RegEner stock reference"), color: mixed, key: true });
-      note = t("模型 GKAT 1020 的燃料用量为（{0} GWh 供暖 + {1} GWh 热水）÷ {2}。匹配的 26 市镇（不含 Lutry）RegEner GKAT 1020 参考值为 {3} GWh 燃料。低、中、高情景相对居民账户的偏差分别为 {4}、{5}、{6}。在沃州按主客户类型归类的电/气表上报口径下，由物业统一计费的公寓燃气锅炉可能被归入非居民，但公开汇总表无法直接核实具体比例。",
-        "Modeled GKAT 1020 fuel use is ({0} GWh of space heat + {1} GWh of hot water) ÷ {2}. The matched 26-commune RegEner GKAT 1020 reference is {3} GWh of fuel, excluding Lutry. Low, central and high errors against household accounts are {4}, {5} and {6}. Under Vaud’s principal-customer meter reporting rule, property-managed apartment gas boilers could be classified as non-household. This is a plausible, unverified sector-classification boundary. The published totals cannot verify the share.",
+      note = t("纯住宅燃气量按（{0} GWh 供暖 + {1} GWh 热水）÷ {2} 的锅炉效率折算。RegEner 对同一批 26 个市镇（不含 Lutry）的纯住宅估算为 {3} GWh。低、中、高情景相对居民实测的偏差分别为 {4}、{5} 和 {6}。沃州按电表或燃气表的主客户归类，物业统一缴费的公寓锅炉可能计入非居民账户（共 {7} GWh）。公开数据无法确认其中有多少来自住宅。",
+        "Residential gas use is ({0} GWh of space heat + {1} GWh of hot water) ÷ {2} boiler efficiency. The matched 26-commune RegEner estimate is {3} GWh of fuel, excluding Lutry. Low, central and high errors against household accounts are {4}, {5} and {6}. Vaud classifies meters by principal customer. Apartment boilers billed to property managers may fall under non-household accounts ({7} GWh in total). The published data cannot establish the residential share.",
         fmt(central.gkat1020_space_heat_GWh_th), fmt(central.gkat1020_dhw_GWh_th),
-        fmt(central.gas_boiler_efficiency, 2), fmt(regen, 1), ...errors);
+        fmt(central.gas_boiler_efficiency, 2), fmt(d.regener_gkat1020_GWh_fuel), ...errors, fmt(d.deliveries.hors_menages_GWh));
     }
-    methodLegend("validation-meter-legend", legend);
     $("#validation-meter-note").textContent = note;
     const c = stock.coverage;
     $("#validation-meter-meta").textContent = t(
-      "2024 · 沃州 {0} 市镇 · GKAT 1020 覆盖率 {1}（{2} / {3} 户）· I + P 类",
-      "2024 · {0} Vaud communes · GKAT 1020 coverage {1} ({2} / {3} dwellings) · Class I + P",
-      stock.communes, fmtPct(c.existing_gkat1020_share), fmtInt(c.existing_dwellings_GKAT1020), fmtInt(c.existing_dwellings_all_residential));
+      "比较采用{0}。{4} 个市镇共有 {1} 户住宅，其中纯住宅建筑（GKAT 1020）有 {2} 户，占 {3}。",
+      "The comparison uses the {0}. Across the {4}-commune study area, {2} of {1} dwellings ({3}) are in residential-only buildings (GKAT 1020).",
+      validationWeatherRun(), fmtInt(c.existing_dwellings_all_residential), fmtInt(c.existing_dwellings_GKAT1020),
+      fmtPct(c.existing_gkat1020_share), stock.communes);
   }
 
   function renderValidationHeating({ heating }) {
     const peak = state.validation.heating === "peak";
-    const { model, modelLight, reference, mixed, band } = validationColors;
     const euiMetric = "useful_heat_kWh_th_m2_yr";
     const coldMetric = "cold_peak_W_th_m2";
     const pairedMetric = "paired_regener_GWh_th";
@@ -2576,26 +2635,30 @@
         return { value: source === "modeled" ? row?.area_weighted_mean : null };
       }),
     });
+    const design = t("模型设计供暖功率（本模型，−4.3°C 工况）", "Design heating power (ours, −4.3°C)");
+    const cold = t("冷日实得峰值（本模型，<2°C）", "Cold-day peak (ours, <2°C)");
     const bars = peak ? [
-      series(2024, "nameplate_W_th_m2", t("2024 铭牌容量", "2024 nameplate capacity"), model),
-      series(2024, coldMetric, t("2024 冷日实得峰值", "2024 cold-day peak"), modelLight),
-      series(2050, "nameplate_W_th_m2", t("2050 铭牌容量", "2050 nameplate capacity"), reference),
-      series(2050, coldMetric, t("2050 冷日实得峰值", "2050 cold-day peak"), mixed),
+      series(2024, "nameplate_W_th_m2", `2024 · ${design}`, "#6d28d9"),
+      series(2024, coldMetric, `2024 · ${cold}`, "#be123c"),
+      series(2050, "nameplate_W_th_m2", `2050 · ${design}`, "#a78bfa"),
+      series(2050, coldMetric, `2050 · ${cold}`, "#fb7185"),
     ] : [
-      series(2024, euiMetric, t("2024 历史回溯", "2024 hindcast"), model),
-      series(2024, euiMetric, t("沃州 RegEner（匹配 2024）", "Vaud RegEner (paired to 2024)"), modelLight, "observed"),
-      series(2050, euiMetric, "2050 A3", reference),
-      series(2050, euiMetric, t("沃州 RegEner（匹配 2050）", "Vaud RegEner (paired to 2050)"), mixed, "observed"),
+      series(2024, euiMetric, validationWeatherRun(), "#2563a0"),
+      series(2024, euiMetric, t("沃州 RegEner（与 2024 年建筑匹配）", "Vaud RegEner (matched to 2024 buildings)"), "#b7791f", "observed"),
+      series(2050, euiMetric, validationFutureRun(), "#7da9d7"),
+      series(2050, euiMetric, t("沃州 RegEner（与 2050 年建筑匹配）", "Vaud RegEner (matched to 2050 buildings)"), "#e5ba75", "observed"),
     ];
     const qb = heating.matched_qbuildings.find((row) => row.metric === (peak ? coldMetric : euiMetric)).observed;
     const sia = heating.sizing[0].band_W_m2;
     const unit = peak ? "W/m²" : "kWh/m²·yr";
-    const chart = peak ? t("各建造年代供暖峰值与容量", "Heating peaks and capacity by vintage")
+    const chart = peak ? t("各建造年代的设计供暖功率与冷日峰值", "Design heating power and cold-day peaks by vintage")
       : t("各建造年代年供暖强度", "Annual heating intensity by vintage");
     const max = niceMax(Math.max(qb, ...(peak ? sia : []), ...bars.flatMap(({ data }) => data.map(({ value }) => value ?? 0))) * 1.04);
     const frame = methodFrame("validation-heating-chart", chart, 264, vintages.length, max,
       { left: 36, right: 10, bottom: 62, minWidth: 445 });
     const { svg, x, y, xMax } = frame;
+    const benchmark = "#334155";
+    const band = "#f1f0ed";
     if (peak) svg.appendChild(svgEl("rect", {
       x: x(0), y: y(sia[1]), width: x(xMax) - x(0), height: y(sia[0]) - y(sia[1]), fill: band,
     }));
@@ -2618,18 +2681,19 @@
       });
     });
     svg.appendChild(svgEl("line", {
-      x1: x(0), x2: x(xMax), y1: y(qb), y2: y(qb), stroke: "#425557", "stroke-dasharray": "4 4",
+      x1: x(0), x2: x(xMax), y1: y(qb), y2: y(qb), stroke: benchmark, "stroke-dasharray": "4 4",
     }));
-    const qbLabel = peak ? t("QBuildings 供暖特征峰值", "QBuildings signature peak") : t("QBuildings 匹配中位数", "Matched QBuildings median");
+    const qbLabel = t("QBuildings 中位数", "QBuildings median");
+    const siaLabel = t("SIA 384/2 常见设计范围", "SIA 384/2 typical range");
     methodLegend("validation-heating-legend", [
-      ...bars, { name: `${qbLabel} · ${fmt(qb)} ${unit}`, color: "#425557", dash: true },
-      ...(peak ? [{ name: `SIA 384/2 · ${validationRange(sia, 0)} ${unit}`, color: "#dce7e1", key: true }] : []),
+      ...bars, { name: `${qbLabel} (${fmt(qb)} ${unit})`, color: benchmark, dash: true },
+      ...(peak ? [{ name: `${siaLabel} (${validationRange(sia, 0)} ${unit})`, color: band, key: true }] : []),
     ]);
     $("#validation-heating-note").textContent = peak
-      ? t("各柱为年代分组中位数。铭牌容量按 24.3 × UA/A 计算（C），冷日峰值为日均室外温度低于 2°C 时的最大供暖负荷（P）。虚线为同源特征峰值（S），阴影为设计参考范围（P）。",
-        "Bars show vintage medians. Nameplate capacity uses 24.3 × UA/A (C). Cold-day peaks use the maximum delivered load on days with a mean outdoor temperature below 2°C (P). The dashed line is the shared-source peak (S). Shading marks the design range (P).")
-      : t("配对柱使用同一批建筑的供暖量除以其加权面积。无配对数据时显示模拟组强度。2005 年后 UA/A 先验从 1.52 降至 0.83 W/(m²·K)。Cozza 等（2020）报告瑞士样本实际供暖及热水中位值比理论值低 {0}。",
-        "Paired bars use the same buildings and their weighted floor area. Where no pair exists, the model bar uses the full cohort. The UA/A prior falls from 1.52 to 0.83 W/(m²·K) after 2005. Cozza et al. (2020) report a median actual-to-theoretical gap of {0} for Swiss space and water heating.",
+      ? t("每根柱显示同一建造年代建筑的中位数。模型设计供暖功率按室外 −4.3°C、室内 20°C 计算（C）。冷日峰值取日均室外温度低于 2°C 的日子里实际提供的最大供暖功率（P）。虚线是 QBuildings 中位数（S），阴影是设计参考范围（P）。",
+        "Bars show medians by building vintage. Design heating power assumes −4.3°C outdoors and 20°C indoors (C). Cold-day peaks use the highest delivered load on days averaging below 2°C (P). The dashed line shows the QBuildings median (S). Shading marks the design range (P).")
+      : t("模拟和 RegEner 对比时，用同一批建筑的供暖量除以这些建筑的加权面积。没有对应数据时，模拟值采用该年代的全部样本。2005 年后建成的建筑，单位面积的热损失系数由 1.52 降至 0.83 W/(m²·K)。Cozza 等（2020）发现，瑞士住宅的供暖和热水实际能耗相对理论值的偏差中位数为 {0}。",
+        "Matched bars use the same buildings and weighted floor area. For groups without matches, the model bar uses the full group. Assumed heat loss per unit area falls from 1.52 to 0.83 W/(m²·K) for buildings built after 2005. Cozza et al. (2020) found a median actual-to-theoretical gap of {0} for Swiss space and water heating.",
         validationSigned(heating.cozza.median_actual_vs_theoretical_pct));
   }
 
@@ -2646,11 +2710,11 @@
       const sample = (type) => groups.find(({ dwelling_type }) => dwelling_type === type);
       lines = types.flatMap((type, i) => {
         const data = bins.filter(({ dwelling_type }) => dwelling_type === type);
-        const name = i ? t("多户", "Multi-family") : t("独栋", "Single-family");
+        const name = i ? t("多户住宅", "Multi-family") : t("独栋住宅", "Single-family");
         const color = i ? reference : model;
         return [
-          { name: t("2024 模拟{0}热泵", "2024 modeled {0} HP", name), color, data: data.map((bin) => bin.modeled) },
-          { name: t("EKZ {0}热泵（n={1}）", "EKZ {0} HP (n={1})", name, sample(type).annual.n_EKZ_meters),
+          { name: t("2024 年{0}热泵（本模型）", "2024 {0} heat pumps (ours)", name), color, data: data.map((bin) => bin.modeled) },
+          { name: t("EKZ {0}热泵（{1} 块电表）", "EKZ {0} heat pumps ({1} meters)", name, sample(type).annual.n_EKZ_meters),
             color: i ? "#7e675d" : field, dash: "4,3", data: data.map((bin) => bin.observed) },
         ];
       });
@@ -2659,21 +2723,21 @@
       ]);
       title = t("热泵日用电量与室外温度", "Daily heat pump electricity by outdoor temperature");
       options = {
-        ticks, unit: t("室外温度组 (°C) · kWhₑ/户·日", "Outdoor temperature bins (°C) · kWhₑ/dwelling/day"),
+        ticks, unit: t("室外温度范围（°C）· 每户日用电量（kWhₑ）", "Outdoor temperature bins (°C) · kWhₑ/dwelling/day"),
         tooltipTitle: (i) => `${ticks[i][1]}°C`, formatValue: (v) => fmt(v, 2),
       };
       metrics = [
-        [t("<2°C 冷日 P95，按住户加权 (kWₑ/户)", "Dwelling-weighted cold-day P95 (<2°C, kWₑ/dwelling)"),
+        [t("冷日（<2°C）功率第 95 百分位，按户数加权（kWₑ/户）", "Dwelling-weighted cold-day P95 (<2°C, kWₑ/dwelling)"),
           types.map((type, i) => {
             const peak = sample(type).cold_p95_kW_e_dw;
-            const name = i ? t("多户", "Multi-family") : t("独栋", "Single-family");
+            const name = i ? t("多户住宅", "Multi-family") : t("独栋住宅", "Single-family");
             return `${name} ${pair(peak, (v) => fmt(v, 3))} (${validationSigned(peak.signed_error_pct)})`;
           }).join(" · ")],
-        [t("模拟供暖季节效率", "Modeled heating SCOP"), scop.map((row) => `${row.year} · ${fmt(row.fleet_SCOP, 2)}`).join(" / ")],
-        [t("OST/WPZ 现场效率", "OST/WPZ field SCOP"), validationRange(Object.values(scop[0].tolerance))],
+        [t("供暖季性能系数（本模型）", "Heating SCOP (ours)"), scop.map((row) => `${row.year} · ${fmt(row.fleet_SCOP, 2)}`).join(" / ")],
+        [t("OST/WPZ 实测供暖季性能系数", "OST/WPZ field SCOP"), validationRange(Object.values(scop[0].tolerance))],
       ];
-      note = t("EKZ 专用热泵电表扣除夏季热水基荷后估计供暖用电。模拟与 EKZ 均按总功率除以总户数计算，Kloten 气温按时段起点对齐。按电表等权的冷日 P95 仅供参考（独栋 {0}、多户 {1} kWₑ/户）。2050 年建筑 SCOP 的第 75 百分位为 {2}。",
-        "EKZ space heating is estimated by subtracting summer hot-water use from dedicated heat pump meters. Both pools use total kW divided by total dwellings, with Kloten weather aligned to interval starts. Meter-equal EKZ cold-day P95 is provided for reference ({0} single-family and {1} multi-family kWₑ/dwelling). The 2050 building SCOP is {2} at the 75th percentile.",
+      note = t("用 EKZ 热泵电表的读数减去夏季热水用电，估算供暖用电。模拟和实测均用总功率除以总户数，Kloten 的气温与各时段的开始时间对齐。若每块电表权重相同，冷日用电功率的第 95 百分位为独栋住宅 {0}、多户住宅 {1} kWₑ/户。2050 年建筑供暖季性能系数的第 75 百分位为 {2}。",
+        "EKZ space-heating electricity is estimated by subtracting summer hot-water use from dedicated heat pump meter readings. Both datasets divide total power by the number of dwellings. Kloten weather is aligned to interval starts. Weighting each EKZ meter equally gives a cold-day 95th percentile of {0} for single-family and {1} kWₑ/dwelling for multi-family homes. The 2050 building SCOP is {2} at the 75th percentile.",
         ...types.map((type) => fmt(sample(type).cold_p95_kW_e_dw_meter_equal.observed, 4)),
         fmt(scop.find(({ year }) => year === 2050).building_SCOP.q75, 2));
     } else {
@@ -2684,9 +2748,9 @@
       const quantiles = (row) => ["p05", "q25", "median", "q75", "p95"].map((key) => fmtInt(row[key])).join(" / ");
       const n = annual.n_EKZ_active;
       lines = [
-        { name: t("模拟多户住宅户内表（2024）", "Simulated apartment private meter (2024)"), color: model,
+        { name: t("2024 年公寓户内用电（本模型）", "2024 apartment electricity (ours)"), color: model,
           data: day.modeled_P_over_mean_96, raw: day.modeled_kW_dw_96 },
-        { name: t("EKZ {0} 户瑞士用电公寓", "EKZ {0} active Swiss apartments", n), color: field,
+        { name: t("EKZ 实测（{0} 户瑞士公寓）", "EKZ meters ({0} Swiss apartments)", n), color: field,
           data: day.reference_P_over_mean_96, raw: day.reference_kW_dw_96 },
       ];
       title = t("15 分钟公寓用电曲线", "Quarter-hour apartment load profile");
@@ -2697,18 +2761,18 @@
       };
       metrics = [
         [t("年用电量 (kWh/户)", "Annual electricity (kWh/dwelling)"),
-          t("2024 模拟 {0}，2050 模拟 {1}；EKZ 中位数 {2}、均值 {3}", "Model means {0} (2024) and {1} (2050). EKZ median {2}, mean {3}.",
+          t("本模型均值：2024 年 {0}，2050 年 {1}。EKZ 中位数 {2}，均值 {3}。", "Model means are {0} (2024) and {1} (2050). The EKZ median is {2} and the mean is {3}.",
             fmtInt(annual.modeled_kWh_dw.mean), fmtInt(future.mean), fmtInt(annual.observed_kWh_dw.median), fmtInt(annual.observed_kWh_dw.mean))],
-        [t("逐户模拟年用电分位数 (kWh/户)", "Modeled individual-dwelling quantiles (kWh/dwelling)"),
-          t("P05 / P25 / P50 / P75 / P95，2024 年 {0}，2050 年 {1}。",
+        [t("各户年用电量的分位数（本模型，kWh/户）", "Modeled individual-dwelling quantiles (kWh/dwelling)"),
+          t("第 5 / 25 / 50 / 75 / 95 百分位。2024 年：{0}。2050 年：{1}。",
             "P05 / P25 / P50 / P75 / P95. 2024 · {0}. 2050 · {1}.",
             quantiles(annual.modeled_kWh_dw), quantiles(future))],
         [t("17:00–21:00 用电占比", "17:00–21:00 share"), pair(day.evening_17_21_pct, validationPercent)],
-        [t("周峰均比", "Weekly peak-to-mean"), pair(profile.weekly_peak_mean, (v) => fmt(v, 2))],
+        [t("每周峰值与平均功率之比", "Weekly peak-to-average ratio"), pair(profile.weekly_peak_mean, (v) => fmt(v, 2))],
       ];
-      note = t("基准回放池来自 {0} 户供体，仅由工作日轨迹生成，晚间峰值比 EKZ 实测更尖。",
-        "The replay pool uses weekday profiles from {0} donor households. Its evening peak is sharper than the EKZ peak.",
-        ekz.replay.donor_households);
+      note = t("本模型复用早期 {0} 户试点家庭的 {1} 天工作日用电曲线循环拼接，导致傍晚高峰比 EKZ 实测更集中。",
+        "The model repeats {1}-day blocks of weekday load profiles from {0} pilot households. This produces a sharper evening peak than EKZ records.",
+        ekz.replay.donor_households, ekz.replay.replay_days);
     }
     methodLineChart("validation-ekz-chart", title, lines, { height: 244, ...options });
     methodLegend("validation-ekz-legend", lines);
@@ -2717,62 +2781,84 @@
   }
 
   function renderValidationSion({ sion }) {
-    const { curve_96: curve, scores, thermal_drop: drop, original_peak_shed: shed, n_sion_households: n } =
-      sion.protocols[state.validation.sion];
-    const { model, field, cut } = validationColors;
-    const lines = [
-      ["sion_reference_normalized", t("锡永参考", "Sion reference"), field, "4,3"],
-      ["sion_cut_normalized", t("锡永停机（{0} 户）", "Sion cut ({0} homes)", n), field, ""],
-      ["model_reference_normalized", t("洛桑 2024 热泵参考", "Lausanne 2024 HP reference"), model, "4,3"],
-      ["model_cut_normalized", t("洛桑 2024 热泵停机", "Lausanne 2024 HP cut"), model, ""],
-    ].map(([key, name, color, dash]) => ({ name, color, dash, data: curve[key] }));
-    const off = { name: t("继电器断开", "Relays OFF"), color: cut };
+    const protocol = sion.protocols[state.validation.sion];
+    const { curve_96: curve, scores, thermal_drop: drop, original_peak_shed: shed,
+      n_sion_households: n, alpha_1_0: ideal } = protocol;
+    const sources = [
+      { name: t("锡永 {0} 户实测", "Sion {0}-home field test", n), color: "#d97706", prefix: "sion", curve,
+        reference: t("锡永实测 · 参考日", "Sion field test · reference day"),
+        cut: t("锡永实测 · 停机日", "Sion field test · cut day") },
+      { name: t("α=0.25 · 机械恒温阀（本模型）", "α=0.25 · Mechanical TRV (ours)"), color: "#0e7490", prefix: "model", curve,
+        reference: t("α=0.25 · 机械恒温阀参考曲线（本模型）", "α=0.25 · TRV reference (ours)"),
+        cut: t("α=0.25 · 机械恒温阀停机曲线（本模型）", "α=0.25 · TRV cut (ours)") },
+    ];
+    if (ideal) sources.push({
+      name: t("α=1.0 · 理想温控器（本模型）", "α=1.0 · Ideal thermostat (ours)"), color: "#7c3aed", prefix: "model",
+      curve: ideal.curve_96,
+      reference: t("α=1.0 · 理想温控器参考曲线（本模型）", "α=1.0 · Ideal thermostat reference (ours)"),
+      cut: t("α=1.0 · 理想温控器停机曲线（本模型）", "α=1.0 · Ideal thermostat cut (ours)"),
+    });
+    const lines = sources.flatMap(({ color, prefix, curve: values, reference, cut }) => [
+      { name: reference, color, dash: "4,3", data: values[`${prefix}_reference_normalized`] },
+      { name: cut, color, data: values[`${prefix}_cut_normalized`] },
+    ]);
+    const off = { name: t("停机时段", "Heating off"), color: validationColors.cut };
     const windows = [];
-    for (let i = 0; i < curve.cut_active.length; i++) {
-      if (!curve.cut_active[i]) continue;
+    curve.cut_active.forEach((active, i) => {
+      if (!active) return;
       if (curve.cut_active[i - 1]) windows[windows.length - 1].to = i + 1;
       else windows.push({ ...off, from: i, to: i + 1 });
-    }
-    methodLineChart("validation-sion-chart", t("锡永与洛桑停机试验，归一化功率", "Sion and Lausanne cut tests, normalized power"), lines, {
+    });
+    methodLineChart("validation-sion-chart", t("锡永与洛桑停机试验，相对参考日均功率", "Sion and Lausanne heating cuts, normalized power"), lines, {
       height: 244, ticks: validationDayTicks, holdLast: true, windows,
-      unit: t("当地时间 · P(t) / 参考日均功率", "Local time · P(t) / reference day mean"),
+      unit: t("当地时间 · 功率 ÷ 参考日平均功率", "Local time · power / reference day mean"),
       tooltipTitle: validationClock, formatY: (v) => fmt(v, 1), formatValue: (v) => `${fmt(v, 2)}×`,
     });
-    methodLegend("validation-sion-legend", [...lines, { ...off, to: true }]);
-    const pair = (row, format) => t("{0} 对 {1}", "{0} vs {1}", format(row.modeled), format(row.observed));
+    methodLegend("validation-sion-legend", [
+      ...sources, { name: t("参考曲线", "Reference curves"), color: "#475569", dash: true }, { ...off, to: true },
+    ]);
+    const compare = (base, thermostat, field) => [
+      `α=0.25: ${base}`, ...(ideal ? [`α=1.0: ${thermostat}`] : []),
+      ...(field ? [t("锡永：{0}", "Sion: {0}", field)] : []),
+    ].join(" · ");
+    const event = "evening_event_recovery_peak_vs_reference_daily_peak";
     const multiple = (value) => `${fmt(value, 2)}×`;
+    const minutes = (row) => t("{0} 分钟", "{0} min", Math.abs(row.signed_error));
+    const dropRange = (row) => `${fmt(row.median, 2)} / ${fmt(row.p90, 2)} K`;
     validationMetrics("validation-sion-metrics", [
-      [t("原峰削减", "Original-peak shed"), pair(shed, (v) => fmtPct(v))],
-      [t("事件加恢复期最大负荷", "Full event + recovery max"), pair(scores.evening_event_recovery_peak_vs_reference_daily_peak, multiple)],
-      [t("反弹峰值比与时差", "Rebound ratio and timing"), t("{0}× 对 {1}× · 相差 {2} 分钟", "{0}× vs {1}× · {2} min apart",
-        fmt(scores.evening_recovery_peak_vs_reference_18_20.modeled, 2),
-        fmt(scores.evening_recovery_peak_vs_reference_18_20.observed, 3),
-        Math.abs(scores.recovery_peak_minutes_after_cut.signed_error))],
-      [t("模拟室温下降（中位 / P90）", "Modeled indoor drop (median / P90)"), `${fmt(drop.median, 2)} / ${fmt(drop.p90, 2)} K`],
+      [t("停机后反弹峰值比", "Rebound peak ratio"), sionReboundText(protocol)],
+      [t("18:00 停机时段的峰值削减", "Original-peak shed"), compare(fmtPct(shed.modeled), fmtPct(ideal?.original_peak_shed), fmtPct(shed.observed))],
+      [t("停机及恢复期的最高负荷", "Full event + recovery max"),
+        compare(multiple(scores[event].modeled), multiple(ideal?.scores[event].modeled), multiple(scores[event].observed))],
+      [t("与实测峰值的时差", "Peak timing gap vs Sion"),
+        compare(minutes(scores[sionTiming]), ideal && minutes(ideal.scores[sionTiming]))],
+      [t("室温下降（中位数 / 第 90 百分位）", "Indoor drop (median / 90th percentile)"),
+        compare(dropRange(drop), ideal && dropRange(ideal.thermal_drop))],
     ]);
     const { drop_K, nominal_C_over_UA_h } = sion.cooldown;
+    const warmup = ideal ? t("理想温控器在试验前按相同设置预跑 {0} 天。", " The ideal thermostat runs for {0} days before the trial.", ideal.warmup_days) : "";
     $("#validation-sion-note").textContent = t(
-      "迁移诊断（P）。锡永 73 户试验采用另一气象条件相似的日期作为参考，涵盖启停式热泵和生活热水罐。洛桑模型测算 α=0.25 比例天气补偿下的空间供暖压缩机负荷。指标按洛桑、锡永顺序。原峰指 18:00 起停机窗内参考峰，事件及恢复期最大值除以参考全天峰，反弹峰除以 18:00–20:00 参考均值。两小时零得热降温中位数为 {0} K，名义 τ 为 {1} h（参照 Meister 和 Schilt，2026）。",
-      "Transfer diagnostic (P). The 73-home Sion field study used a different, similar reference day and included on/off heat pumps and domestic hot-water tanks. The Lausanne model measures space-heating compressor load under proportional weather compensation at α=0.25. Metrics list Lausanne first. Original-peak shed uses the reference peak within the cut starting at 18:00. The event and recovery maximum uses the daily reference peak. The rebound ratio uses the 18:00–20:00 reference mean. With zero gains, the median two-hour drop is {0} K and nominal τ is {1} h (Meister and Schilt, 2026, for context).",
-      fmt(drop_K.median, 2), fmt(nominal_C_over_UA_h.median));
+      "锡永实测包含启停式热泵和生活热水罐，参考日选用天气相近的另一天。洛桑模拟记录的是热泵供暖压缩机的用电。{0}峰值削减以 18:00 起的停机时段为准，停机和恢复期的最高负荷以参考日全天峰值为基准，反弹峰值则与参考日 18:00–20:00 的平均功率相比。另做的自然降温测试中，没有内部或太阳热量时，两小时室温下降的中位数为 {1} K，名义热时间常数为 {2} 小时（参见 Meister 和 Schilt，2026）。",
+      "The Sion field study included on/off heat pumps and hot-water tanks. It used another day with similar weather as the reference. The Lausanne model tracks compressor electricity for space heating.{0} Peak shed uses the cut window starting at 18:00. The event and recovery maximum is relative to the daily reference peak, and the rebound is relative to mean reference power from 18:00 to 20:00. In a separate cooldown test without internal or solar gains, the median two-hour drop is {1} K and the nominal thermal time constant is {2} h (Meister and Schilt, 2026).",
+      warmup, fmt(drop_K.median, 2), fmt(nominal_C_over_UA_h.median));
   }
 
   function renderValidationDiagnostics({ ablation, pv, cooling }) {
     const stageNames = {
       A0_legacy_baseline: t("A0 旧基线", "A0 Legacy baseline"),
-      A1_era_repair: t("A1 + 异常面积修复", "A1 + ERA outlier repair"),
-      A2_renov_ua: t("A2 + 翻新挂钩 UA", "A2 + REAL renovation → UA"),
-      A3_heating_season_prod: t("A3 + 48h 供暖季控制（现行基线）", "A3 + 48h Heizgrenze (Production)"),
-      A4_no_evening_vent: t("A4 − 关闭夜间通风（对照实验）", "A4 − Evening airing (0.0 ACH)"),
+      A1_era_repair: t("A1 修正异常建筑面积", "A1 Correct outlier floor areas"),
+      A2_renov_ua: t("A2 按翻新情况调整建筑热损失", "A2 Use REAL renovation data to adjust heat loss"),
+      A3_heating_season_prod: t("A3 用 48 小时平均气温控制供暖（现行基线）", "A3 Use a 48-hour outdoor average for seasonal heating (current baseline)"),
+      A4_no_evening_vent: t("A4 关闭晚间开窗通风（对照）", "A4 Turn off evening airing (comparison)"),
     };
     const columns = [
-      ["useful_heat_gwh", t("有效供暖 (GWhₜₕ)", "Useful heat (GWhₜₕ)"), 1],
+      ["useful_heat_gwh", t("实际供热量（GWhₜₕ）", "Useful heat (GWhₜₕ)"), 1],
       ["eui_kwh_m2", t("年供暖强度 (kWh/m²)", "EUI (kWh/m²)"), 1],
       ["jun_aug_heat_gwh", t("6–8 月供暖 (GWh)", "Jun–Aug heat (GWh)"), 1],
       ["win_cool_mwh_e", t("冬季制冷 (MWhₑ)", "Winter cooling (MWhₑ)"), 1],
-      ["max_15min_heat_ramp_mw_th", t("15 分钟最大升幅 (MWₜₕ)", "Max 15m ramp (MWₜₕ)"), 1],
-      ["winter_2h_sync_cold19_dwkh", t("冬季 2h 冷暴露 <19°C (千户·K·h)", "Winter 2h cold <19°C (k dw·K·h)"), 1000],
-      ["summer_base_hot28_dwkh", t("夏季过热 >28°C (千户·K·h)", "Summer >28°C (k dw·K·h)"), 1000],
+      ["max_15min_heat_ramp_mw_th", t("15 分钟内供暖功率最大增量（MWₜₕ）", "Largest 15-minute heating increase (MWₜₕ)"), 1],
+      ["winter_2h_sync_cold19_dwkh", t("冬季停机 2 小时后低于 19°C 的冷暴露（千户·K·h）", "Exposure below 19°C after a 2-hour winter cut (thousand dwelling·K·h)"), 1000],
+      ["summer_base_hot28_dwkh", t("夏季超过 28°C 的热暴露（千户·K·h）", "Summer exposure above 28°C (thousand dwelling·K·h)"), 1000],
     ];
     const a3 = ablation.findIndex(({ stage }) => stage === "A3_heating_season_prod");
     const a4 = ablation.find(({ stage }) => stage === "A4_no_evening_vent");
@@ -2783,26 +2869,26 @@
       return `${fmtSign(value, digits).replace("-", "−")}%`;
     };
     $("#validation-ablation-note").textContent = t(
-      "保留 0.25 ACH 晚间通风：取消后，供暖量变化 {0}，冬季 2 小时同步停机的冷暴露变化 {1}，夏季周过热变化 {2}。",
-      "The baseline retains 0.25 ACH to represent occupied evening airing. Without it, annual heat changes by {0}, cold exposure after a synchronized 2-hour winter cut by {1}, and overheating in the summer week by {2}.",
+      "基线假设有人在家时，晚间开窗每小时额外换气 0.25 次。关闭晚间开窗通风后，全年供暖量变化 {0}，冬季同步停机 2 小时后的冷暴露变化 {1}，夏季评估周的热暴露变化 {2}。",
+      "The baseline adds 0.25 air changes per hour when homes are occupied in the evening. Turning off this airing changes annual heating by {0}, cold exposure after a synchronized 2-hour winter cut by {1}, and heat exposure in the summer assessment week by {2}.",
       change("useful_heat_gwh", 1), change("winter_2h_sync_cold19_dwkh", 0), change("summer_base_hot28_dwkh", 0));
 
     const { hindcast, vaud, production_PV50: future } = pv;
     $("#validation-pv").innerHTML = methodTable([
-      t("对象", "Case"), t("按装机暴露折算 (kWh/kWp)", "Exposure-adjusted yield (kWh/kWp)"),
-      t("按年末容量 (kWh/kWp)", "Year-end yield (kWh/kWp)"), t("自用率", "Self-consumption"),
+      t("对象", "Case"), t("按装机运行时长折算（kWh/kWp）", "Yield adjusted for time in service (kWh/kWp)"),
+      t("按年末装机容量计算（kWh/kWp）", "Yield per year-end capacity (kWh/kWp)"), t("自用率", "Self-consumption"),
     ], [
-      [t("2024 住宅回溯", "2024 residential hindcast"), fmtInt(hindcast.yield_exposure_kWh_kWp),
+      [validationWeatherRun(), fmtInt(hindcast.yield_exposure_kWh_kWp),
         fmtInt(hindcast.yield_year_end_kWh_kWp), validationPercent(hindcast.self_consumption_pct)],
       [t("2024 沃州 27 市镇全行业", "2024 Vaud 27 communes, all sectors"), fmtInt(vaud.yield_approx_midyear_kWh_kWp.value),
         fmtInt(vaud.yield_year_end_kWh_kWp), validationPercent(vaud.self_consumption_pct)],
       [t("2024 瑞士联邦能源局全国统计", "2024 SFOE national"), "—", fmtInt(pv.comparisons.SFOE_2024_compare_yield.observed), "—"],
-      ["2050 PV50 TMYx", fmtInt(future.yield_exposure_kWh_kWp), fmtInt(future.yield_year_end_kWh_kWp),
+      [validationFutureRun(), fmtInt(future.yield_exposure_kWh_kWp), fmtInt(future.yield_year_end_kWh_kWp),
         validationPercent(future.self_consumption_pct)],
     ]);
     $("#validation-pv-note").textContent = t(
-      "PopSynth 将同一 EGID 的合计光伏容量归于最早安装日期，后续增容可能提前计入回溯发电。按建筑 EGID 哈希分配 {0} 类朝向（南向、西南向、东西向）。沃州以年中装机估算暴露量，Walch 等（2021）报告平屋顶年发电偏差 +{1}%。",
-      "PopSynth assigns each EGID’s summed PV capacity to its earliest installation date, so later additions can enter hindcast generation early. EGID hashing assigns {0} orientations (south, southwest and east–west). Vaud uses midyear capacity as an exposure estimate. Walch et al. (2021) report an annual flat-roof bias of +{1}%.",
+      "PopSynth 把每栋建筑的全部光伏容量记在最早的安装日期，后续扩容有可能被提前计入 2024 年的发电量。模拟根据建筑编号分配 {0} 种朝向（南向、西南向、东西向），2050 年采用 PV50 情景和 TMYx 典型气象年。沃州用年中装机容量估算全年平均容量。Walch 等（2021）的平屋顶发电量估计比实测高 {1}%。",
+      "PopSynth assigns a building’s total PV capacity to its earliest installation date, so later additions may count too early in the 2024 run. The model assigns one of {0} orientations (south, southwest and east–west) from the building ID. The 2050 run uses the PV50 scenario and typical-year TMYx weather. Vaud uses midyear capacity as a proxy for the annual average. Walch et al. (2021) estimated {1}% more annual generation than measured on flat roofs.",
       Object.keys(pv.orientations).length, pv.walch.Aargau_16_roofs_annual_bias_pct);
 
     const { passive, full_reversible_HP: full, legacy_A0: legacy } = cooling;
@@ -2810,16 +2896,16 @@
     $("#validation-cooling").innerHTML = methodTable([
       t("情景", "Case"), t("年制冷用电 (GWhₑ)", "Annual cooling (GWhₑ)"),
       t("6–8 月供暖 (GWhₜₕ)", "June–August heating (GWhₜₕ)"),
-      t("在室 >28°C (百万户·K·h)", "Occupied >28°C (million dw·K·h)"),
+      t("有人在家且室温超过 28°C 的热暴露（百万户·K·h）", "Occupied exposure above 28°C (million dwelling·K·h)"),
     ], [
-      [t("自由运行（关闭制冷与夏季供暖）", passive.label),
+      [t("关闭制冷和夏季供暖（本模型）", "Free-running (no cooling or summer heating) (ours)"),
         fmt(passive.annual_cooling_GWh_e, 3), fmt(passive.jja_heating_GWh_th), exposure(passive)],
-      [t("2050 A3 可逆热泵全量制冷", "2050 A3 full reversible heat pump cooling"),
+      [t("2050 年可逆热泵全部用于制冷（本模型）", "2050 cooling with all reversible heat pumps (ours)"),
         fmt(full.cooling_GWh_e, 3), fmt(full.jja_heating_GWh_th), exposure(full)],
     ]);
     $("#validation-cooling-note").textContent = t(
-      "自由运行从关闭制冷的年度模拟的 6 月 1 日状态开始。修复 {0} 的面积后，制冷用电最高的单栋占比从 A0 的 {1} 降至 A3 的 {2}。两种情景采用相同 2050 存量和 TMYx 气象。",
-      "The free-running summer starts from the June 1 state of the annual run with cooling off. After the floor-area repair for {0}, the largest single-building cooling share fell from {1} in A0 to {2} in A3. Both cases use the same 2050 stock and TMYx weather.",
+      "关闭制冷和夏季供暖的情景，以全年无制冷模拟在 6 月 1 日的室温为起点。修正编号为 {0} 的建筑面积后，用电最多的一栋建筑占总制冷用电的比例从 {1} 降至 {2}。两种情景采用同一批 2050 年建筑和 TMYx 典型气象年。",
+      "The free-running scenario starts from the June 1 thermal state of the annual run with cooling off. After correcting floor area for building {0}, the largest single-building share of cooling electricity fell from {1} to {2}. Both cases use the same 2050 building stock and typical-year TMYx weather.",
       legacy.top_building_egid, validationPercent(legacy.top_building_share_pct), validationPercent(full.top_building_share_pct));
   }
 

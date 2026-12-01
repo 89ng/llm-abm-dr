@@ -202,9 +202,32 @@ def test_build_dashboard_splits_core_and_inspectors(tmp_path, method_sources, wi
         assert hp["MFH"]["cold_p95_kW_e_dw"]["observed"] == pytest.approx(0.5470)
         assert hp["MFH"]["cold_p95_kW_e_dw_meter_equal"]["observed"] == pytest.approx(0.6933)
         assert summary["scorecard"][5]["classes"] == ["P"]
-        for protocol in summary["sion"]["protocols"].values():
+        protocols = summary["sion"]["protocols"]
+        expected_ratios = {
+            "fig9_1h_cut_2h_rest": (1.235, 1.384, 1.733),
+            "fig10_2h_cut_4h_rest": (1.117, 1.250, 1.888),
+        }
+        report = json.loads((tmp_path / "validation_report.json").read_text())
+        report_protocols = {row["protocol"]: row for row in report["checks"][5]["metrics"]["protocols"]}
+        assert protocols.keys() == expected_ratios.keys()
+        for key, protocol in protocols.items():
             assert all(len(values) == 96 for values in protocol["curve_96"].values() if isinstance(values, list))
             assert protocol["original_peak_shed"]["modeled"] == 1
+            ideal = protocol["alpha_1_0"]
+            assert ideal["warmup_days"] == 14
+            assert ideal["original_peak_shed"] == 1
+            assert ideal["curve_96"] == report_protocols[key]["alpha_1_0"]["curve_96"]
+            assert ideal["thermal_drop"] == report_protocols[key]["alpha_1_0"]["thermal_drop"]
+            assert 0 < ideal["thermal_drop"]["median"] <= ideal["thermal_drop"]["p90"]
+            assert {name for name, values in ideal["curve_96"].items() if isinstance(values, list) and len(values) == 96} == {
+                "model_reference_kW_dw", "model_cut_kW_dw", "model_reference_normalized", "model_cut_normalized",
+            }
+            rebound = "evening_recovery_peak_vs_reference_18_20"
+            assert (protocol["scores"][rebound]["modeled"], ideal["scores"][rebound]["modeled"],
+                    ideal["scores"][rebound]["observed"]) == pytest.approx(expected_ratios[key], abs=0.0005)
+            timing = ideal["scores"]["recovery_peak_minutes_after_cut"]
+            assert timing["modeled"] <= 15
+            assert abs(timing["signed_error"]) <= 15
         passive = summary["cooling"]["passive"]
         assert passive["jja_heating_GWh_th"] == passive["jja_cooling_GWh_e"] == 0.0
         assert passive["above_28_occupied_dwelling_K_h"] == pytest.approx(5_098_247.69, abs=0.02)
@@ -399,10 +422,13 @@ def test_bilingual_dashboard_assets():
             self.tags = []
             self.stack = []
             self.untranslated = []
+            self.ablation = None
 
         def handle_starttag(self, tag, attrs):
             attrs = dict(attrs)
             self.tags.append((tag, attrs))
+            if attrs.get("id") == "validation-ablation":
+                self.ablation = next((attrs for tag, attrs in reversed(self.stack) if tag == "details"), None)
             if tag not in {"meta", "link", "input", "br", "hr", "img"}:
                 self.stack.append((tag, attrs))
 
@@ -432,6 +458,10 @@ def test_bilingual_dashboard_assets():
     assert by_id["flt-search"]["data-i18n-placeholder"] == "Search EGID / era…"
     assert by_id["thermal-canvas"]["data-i18n-aria"] == "Thermal parameter map"
     assert by_id["layer-validation"]["role"] == "tabpanel"
+    assert assets.ablation is not None
+    assert "v1-drawer" in assets.ablation["class"].split()
+    assert "open" not in assets.ablation
+    assert ("summary", {"data-i18n": "Show baseline physics refinement log (A0 → A4 ablation, including evening airing)"}) in assets.tags
     assert {f"validation-{name}" for name in ("scorecard", "meter-chart", "heating-chart", "ekz-chart",
                                                  "sion-chart", "ablation", "pv", "cooling")} <= by_id.keys()
     assert not assets.untranslated
@@ -445,6 +475,9 @@ def test_bilingual_dashboard_assets():
     assert any(attrs.get("data-i18n-html") for _, attrs in assets.tags)
     assert all(not attrs.get(attr, "").startswith(("https:", "http:", "//"))
                for _, attrs in assets.tags for attr in ("src", "href"))
+    css = (dash.ASSETS_DIR / "styles.css").read_text(encoding="utf-8")
+    assert re.search(r"\.validation-sources a\s*\{[^}]*color:\s*#1d4ed8;[^}]*text-decoration:\s*underline;"
+                     r"[^}]*text-underline-offset:\s*2px;", css)
 
 
 def test_validation_renders_every_english_view_without_chinese(node, validation_report_paths):
@@ -458,22 +491,25 @@ const vm = require("node:vm");
 const summary = JSON.parse(fs.readFileSync(0, "utf8"));
 const source = fs.readFileSync(process.argv[1], "utf8").replace(
   /\binit\(\);\s*\}\)\(\);\s*$/,
-  "globalThis.view = { state, setupLanguage, renderValidation };\n})();"
+  "globalThis.view = { state, setupLanguage, setupControls, renderValidation };\n})();"
 );
 class Element {
   constructor(tag) {
     this.tag = tag;
     this.children = [];
     this.attrs = {};
+    this.dataset = {};
+    this.classList = {toggle: () => {}};
     this.style = {};
     this.events = {};
     this.clientWidth = 640;
     this.clientHeight = 244;
   }
   setAttribute(key, value) { this.attrs[key] = value; }
+  getAttribute(key) { return this.attrs[key]; }
   append(...nodes) { this.children.push(...nodes); }
   appendChild(node) { this.append(node); }
-  replaceChildren(...nodes) { this.children = nodes; }
+  replaceChildren(...nodes) { this.children = nodes; this.innerHTML = ""; }
   querySelector(selector) { return this.children.find((child) => "." + child.className === selector); }
   addEventListener(name, callback) { this.events[name] = callback; }
   getBoundingClientRect() { return {left: 0, top: 0, width: this.clientWidth, height: this.clientHeight}; }
@@ -483,16 +519,41 @@ const get = (id) => {
   if (!nodes.has(id)) nodes.set(id, new Element(id));
   return nodes.get(id);
 };
+const modes = {
+  meter: ["electricity", "gas"], heating: ["eui", "peak"],
+  ekz: ["winter_djf", "summer_jja", "hp"], sion: ["fig9_1h_cut_2h_rest", "fig10_2h_cut_4h_rest"],
+};
+const buttons = Object.fromEntries(Object.entries(modes).map(([card, values]) => [
+  card, values.map((value) => {
+    const button = get("#" + card + "-" + value);
+    button.dataset.value = value;
+    return button;
+  }),
+]));
+const languages = ["zh", "en"].map((lang) => {
+  const button = get("#lang-" + lang);
+  button.dataset.lang = lang;
+  return button;
+});
 get("#validation-ekz-day").value = "weekday";
 const document = {
-  documentElement: get("html"), querySelector: get, querySelectorAll: () => [],
+  documentElement: get("html"), querySelector: get,
+  querySelectorAll: (selector) => {
+    if (selector === "#lang-switch .seg-btn") return languages;
+    const card = selector.match(/^#validation-(\w+)-tabs \.seg-btn$/)?.[1];
+    return buttons[card] || [];
+  },
   createElement: (tag) => new Element(tag), createElementNS: (_, tag) => new Element(tag),
 };
-const sandbox = {document, URL, window: {location: {href: "http://localhost/?lang=en"}}};
+const sandbox = {document, URL, window: {
+  location: {href: "http://localhost/?lang=en"}, history: {replaceState: () => {}}, addEventListener: () => {},
+}};
 vm.runInNewContext(source, sandbox);
-const { state, setupLanguage, renderValidation } = sandbox.view;
+const { state, setupLanguage, setupControls, renderValidation } = sandbox.view;
 setupLanguage();
-state.core = {validation_summary: summary};
+setupControls();
+state.core = {validation_summary: summary, meta: {}, inspector_index: []};
+state.visitedLayers.add("validation");
 assert.equal(document.documentElement.lang, "en");
 const check = () => assert.doesNotMatch(JSON.stringify([...nodes.values()]), /\p{Script=Han}/u);
 const hover = (id) => {
@@ -504,47 +565,123 @@ const hover = (id) => {
   return tooltip.innerHTML;
 };
 renderValidation();
-assert.equal((get("#validation-scorecard").innerHTML.match(/<th scope="row">/g) || []).length, 8);
+const scorecard = get("#validation-scorecard").innerHTML;
+assert.equal((scorecard.match(/<th scope="row">/g) || []).length, 8);
+const sources = [...scorecard.matchAll(/<td class="validation-sources">(.*?)<\/td>/g)].map(([, cell]) =>
+  [...cell.matchAll(/<a href="(https:\/\/[^"]+)" target="_blank" rel="noopener noreferrer">([^<]+)<\/a>/g)]);
+assert.deepEqual(sources.map((row) => row.length), [2, 5, 2, 3, 2, 3, 3, 2]);
+assert.deepEqual(sources.map((row) => row.map(([, , label]) => label)), [
+  ["MeteoSwiss", "FSO GWR/RegBL"],
+  ["Vaud RegEner", "QBuildings", "Pongelli 2023", "Cozza 2020", "SIA 384/2"],
+  ["Vaud Profil climatique", "Vaud GRD Directive"],
+  ["ETHZ–EKZ (Zenodo)", "Kaiser et al.", "BDEW H0"],
+  ["ETHZ–EKZ (Zenodo)", "OST / WPZ"],
+  ["Sidqi et al. 2020 (Sion)", "Meister 2026", "Schilt 2026"],
+  ["Vaud Solar", "SFOE 2024", "Walch 2021"],
+  ["Silva 2022", "Swiss ResCool"],
+]);
+assert.equal(sources[2][1][1].split("#")[1], "page=11");
+assert.equal(sources[6][1][1].split("#")[1], "page=25");
 for (const status of ["Pass", "Investigate", "Diagnostic"]) {
-  assert.ok(get("#validation-scorecard").innerHTML.includes(">" + status + "<"));
+  assert.ok(scorecard.includes(">" + status + "<"));
 }
 assert.match(get("#validation-meter-note").textContent, /119\.9 GWh .*108\.7 GWh/);
 assert.match(get("#validation-meter-note").textContent, /\+2\.87%, \+10\.33% and \+20\.36%/);
-assert.match(get("#validation-scorecard").innerHTML, /25,379 buildings; includes 575 PopSynth imputed-status records and 3,664 post-2024 heating updates/);
-assert.match(get("#validation-scorecard").innerHTML, /1\.23× vs 1\.733×.*1\.12× vs 1\.888×.*15 min/);
-assert.match(hover("ekz"), /kW\/dwelling/);
+assert.match(scorecard, /25,379 buildings; includes 575 PopSynth imputed-status records and 3,664 post-2024 heating updates/);
+assert.match(scorecard, /α=0\.25: 1\.24× · α=1\.0: 1\.38× · Sion: 1\.73×.*α=0\.25: 1\.12× · α=1\.0: 1\.25× · Sion: 1\.89×.*15 min/);
+assert.match(scorecard, /2050 simulation \(ours\)/);
+assert.match(hover("ekz"), /2024 apartment electricity \(ours\).*kW\/dwelling/);
 assert.match(get("#validation-ablation").innerHTML, /validation-production/);
+const checkStageNames = () => {
+  const outsideAblation = [...nodes.entries()].filter(([id]) => !id.startsWith("#validation-ablation"));
+  assert.doesNotMatch(JSON.stringify(outsideAblation), /\bA3\b/);
+};
+checkStageNames();
 check();
-for (const [card, modes] of Object.entries({
-  meter: ["gas", "electricity"], heating: ["peak", "eui"],
-  ekz: ["summer_jja", "hp", "winter_djf"], sion: ["fig10_2h_cut_4h_rest", "fig9_1h_cut_2h_rest"],
-})) {
-  for (const mode of modes) {
-    state.validation[card] = mode;
-    renderValidation();
-    if (card === "ekz" || card === "sion") hover(card);
+for (const [card, controls] of Object.entries(buttons)) {
+  for (const button of controls) {
+    button.events.click();
+    const mode = button.dataset.value;
+    assert.equal(state.validation[card], mode);
+    assert.equal(button.attrs["aria-pressed"], "true");
+    if (card === "meter") {
+      const bars = get("#validation-meter-chart").children[0].children.filter((node) => node.tag === "g");
+      const expected = mode === "gas" ? ["#64748b", "#0f766e", "#475569", "#d97706"]
+        : ["#64748b", "#0f766e", "#d97706"];
+      assert.deepEqual(bars.map((group) => group.children[1].attrs.fill), expected);
+      assert.match(bars[0].children[0].textContent, /Residential only \(ours\)/);
+      assert.match(bars[1].children[0].textContent, /Ours total/);
+      assert.match(bars[expected.length - 1].children[0].textContent, /Vaud GRD metered \(households\)/);
+    }
+    if (mode === "electricity") {
+      assert.match(get("#validation-meter-guide").textContent, /How to read \(left to right\).*"Ours total"/);
+      assert.match(get("#validation-meter-legend").innerHTML, /Common areas.*Electric hot water.*Mixed-use housing/);
+    }
     if (mode === "gas") {
       assert.match(get("#validation-meter-note").textContent, /500\.0 GWh of fuel, excluding Lutry/);
       assert.match(get("#validation-meter-note").textContent, /\+118\.78%, \+153\.71% and \+179\.99%/);
-      assert.match(get("#validation-meter-note").textContent, /plausible, unverified sector-classification boundary/);
+      assert.match(get("#validation-meter-note").textContent, /principal customer.*non-household accounts/);
       assert.match(JSON.stringify(get("#validation-meter-chart")), /Vaud RegEner · 500\.0/);
     }
-    if (mode === "hp") {
-      assert.match(get("#validation-ekz-metrics").innerHTML, /2\.307 vs 2\.644 \(−12\.8%\).*0\.841 vs 0\.547 \(\+53\.7%\)/);
-      assert.match(get("#validation-ekz-note").textContent, /interval starts.*Meter-equal.*2\.8144.*0\.6933/);
+    if (mode === "eui") {
+      const legend = get("#validation-heating-legend").innerHTML;
+      assert.match(legend, /2024 weather run \(ours\).*2050 simulation \(ours\)/);
+      assert.doesNotMatch(legend, /#6d28d9|#be123c/);
     }
+    if (mode === "peak") {
+      const legend = get("#validation-heating-legend").innerHTML;
+      const chart = get("#validation-heating-chart").children[0];
+      const fills = new Set(chart.children.filter((node) => node.tag === "rect").map((node) => node.attrs.fill));
+      for (const fill of ["#6d28d9", "#be123c", "#f1f0ed"]) assert.ok(fills.has(fill));
+      assert.ok(chart.children.some((node) => node.attrs.stroke === "#334155" && node.attrs["stroke-dasharray"]));
+      assert.match(legend, /Design heating power \(ours, −4\.3°C\).*Cold-day peak \(ours, &lt;2°C\)/);
+      assert.match(legend, /QBuildings median \(42\.8 W\/m²\).*SIA 384\/2 typical range \(25–70 W\/m²\)/);
+    }
+    if (card === "sion") {
+      const legend = get("#validation-sion-legend").innerHTML;
+      assert.match(legend, /#d97706.*Sion 73-home field test.*#0e7490.*Mechanical TRV \(ours\).*#7c3aed.*Ideal thermostat \(ours\)/);
+      assert.match(hover("sion"), /TRV reference \(ours\).*Ideal thermostat cut \(ours\)/);
+      const metrics = get("#validation-sion-metrics").innerHTML;
+      assert.ok(metrics.includes(mode === "fig9_1h_cut_2h_rest"
+        ? "α=0.25: 1.24× · α=1.0: 1.38× · Sion: 1.73×"
+        : "α=0.25: 1.12× · α=1.0: 1.25× · Sion: 1.89×"));
+      assert.match(metrics, /Original-peak shed.*Full event \+ recovery max/);
+    }
+    if (mode === "hp") {
+      assert.match(hover("ekz"), /Single-family heat pumps \(ours\).*Multi-family heat pumps \(ours\)/);
+      assert.match(get("#validation-ekz-metrics").innerHTML, /2\.307 vs 2\.644 \(−12\.8%\).*0\.841 vs 0\.547 \(\+53\.7%\)/);
+      assert.match(get("#validation-ekz-note").textContent, /interval starts.*each EKZ meter equally.*2\.8144.*0\.6933/);
+    } else if (card === "ekz") {
+      const day = get("#validation-ekz-day");
+      for (const value of ["weekday", "weekend", "all"]) {
+        day.value = value;
+        day.events.change();
+        assert.match(hover("ekz"), /apartment electricity \(ours\)/);
+        check();
+      }
+      day.value = "weekday";
+      day.events.change();
+    }
+    checkStageNames();
     check();
   }
 }
+buttons.ekz[0].events.click();
 get("#validation-ekz-day").value = "weekend";
-renderValidation();
-assert.match(get("#validation-sion-metrics").innerHTML, /Original-peak shed.*Full event \+ recovery max/);
+get("#validation-ekz-day").events.change();
 assert.match(get("#validation-ekz-metrics").innerHTML, /31\.1% vs 24\.6%/);
 assert.match(get("#validation-ekz-metrics").innerHTML, /individual-dwelling quantiles.*2024 · 964 \/ 1,165 \/ 1,581 \/ 1,750 \/ 2,801/);
-assert.match(get("#validation-sion-note").textContent, /Transfer diagnostic \(P\).*different, similar reference day/);
+assert.match(get("#validation-sion-note").textContent, /similar weather as the reference.*14 days before the trial/);
 assert.match(get("#validation-pv-note").textContent, /earliest installation date/);
-assert.match(get("#validation-cooling").innerHTML, /Free-running \(no cooling or summer heating\).*0\.000.*0\.0/);
+assert.match(get("#validation-cooling").innerHTML, /Free-running \(no cooling or summer heating\) \(ours\).*0\.000.*0\.0/);
 assert.match(get("#validation-cooling-note").textContent, /55\.4%.*12\.3%/);
+languages[0].events.click();
+assert.match(get("#validation-heating-legend").innerHTML, /模型设计供暖功率（本模型，−4\.3°C 工况）/);
+assert.match(get("#validation-ekz-note").textContent, /16 户试点家庭的 21 天工作日用电曲线循环拼接/);
+assert.match(hover("sion"), /理想温控器停机曲线（本模型）/);
+languages[1].events.click();
+assert.equal(document.documentElement.lang, "en");
+hover("sion");
 check();
 """
     proc = subprocess.run([node, "-e", script, str(dash.ASSETS_DIR / "app.js")],

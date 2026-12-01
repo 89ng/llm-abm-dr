@@ -482,21 +482,31 @@ def load_validation_summary(study_dir: Path) -> dict | None:
     }
 
     protocols = {}
+    displayed_scores = ("evening_recovery_peak_vs_reference_18_20", "recovery_peak_minutes_after_cut",
+                        "evening_event_recovery_peak_vs_reference_daily_peak")
+
+    def peak_shed(event, curves, source):
+        reference = curves[f"{source}_reference_normalized"]
+        test = curves[f"{source}_cut_normalized"]
+        peak = max(event, key=reference.__getitem__)
+        return 1 - test[peak] / reference[peak]
+
     for protocol in sion["protocols"]:
         curves = protocol["curve_96"]
         event = range(72, 72 + protocol["cut_hours"] * 4)
-        original_peak_shed = {}
-        for key, source in (("modeled", "model"), ("observed", "sion")):
-            reference = curves[f"{source}_reference_normalized"]
-            test = curves[f"{source}_cut_normalized"]
-            peak = max(event, key=reference.__getitem__)
-            original_peak_shed[key] = 1 - test[peak] / reference[peak]
-        protocols[protocol["protocol"]] = {
+        summary = {
             **pick(protocol, "curve_96", "thermal_drop", "n_sion_households"),
-            "scores": pick(protocol["scores"], "evening_recovery_peak_vs_reference_18_20",
-                           "recovery_peak_minutes_after_cut", "evening_event_recovery_peak_vs_reference_daily_peak"),
-            "original_peak_shed": original_peak_shed,
+            "scores": pick(protocol["scores"], *displayed_scores),
+            "original_peak_shed": {key: peak_shed(event, curves, source)
+                                   for key, source in (("modeled", "model"), ("observed", "sion"))},
         }
+        if ideal := protocol.get("alpha_1_0"):
+            summary["alpha_1_0"] = {
+                **pick(ideal, "curve_96", "thermal_drop", "warmup_days"),
+                "scores": pick(ideal["scores"], *displayed_scores),
+                "original_peak_shed": peak_shed(event, ideal["curve_96"], "model"),
+            }
+        protocols[protocol["protocol"]] = summary
 
     ablation_fields = ("stage", "useful_heat_gwh", "eui_kwh_m2", "jun_aug_heat_gwh", "win_cool_mwh_e",
                        "max_15min_heat_ramp_mw_th", "winter_2h_sync_cold19_dwkh", "summer_base_hot28_dwkh")

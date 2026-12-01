@@ -776,7 +776,8 @@ def check_heating(hindcast, production, research, snapshot):
     flags = sum(row["grouping"] == "vintage" and row["status"] == "investigate" for row in distributions)
     return check(2, "Heating intensity, renovation and peak loads", ["S", "C", "P"],
                  "investigate" if flags or overall["status"] == "investigate" else "diagnostic",
-                 f"{flags} year–vintage cohorts outside ±20% of paired RegEner. 2050 A3 versus REAL {overall['signed_error_pct']:+.1f}%.",
+                 f"{flags} year–vintage cohorts outside ±20% of paired RegEner. "
+                 f"2050 simulation (ours) versus REAL {overall['signed_error_pct']:+.1f}%.",
                  dict(distributions=distributions, real_2050=overall, matched_qbuildings=q_refs,
                       pongelli_geak=geak, sizing=sizing,
                       cold_peak_definition=evidence("P", boundary="Maximum delivered quarter-hour load "
@@ -1378,60 +1379,88 @@ def check_sion(run, replay, calendar, cut_at, temp, staged, research):
     stop = cut_at + 96
     inputs = replay.inputs(cut_at, stop)
     slots = calendar.slot[cut_at:stop]
-    snapshot = run.cut_snapshot
-    untreated = a3.simulate(stock, replay.weather, inputs, cut_at, snapshot, civil_slots=slots)
+    warm_start = cut_at - WARMUP
+    n = len(stock.rows)
+    initial = a3.ThermalState(np.full(n, 20.0), np.full(n, 20.0), np.zeros(n, dtype=bool))
+    ideal_snapshot = a3.simulate(
+        stock, replay.weather, replay.inputs(warm_start, cut_at), warm_start, initial,
+        alpha=1.0, civil_slots=calendar.slot[warm_start:cut_at],
+    ).final
+    snapshots = {a3.ALPHA: run.cut_snapshot, 1.0: ideal_snapshot}
     den = stock.dw_weight[stock.hp].sum()
-    reference = weighted_sum(untreated.hp, stock.weight) / den / 1000
-    results, chart = [], []
-    for protocol, (cut, rest) in PROTOCOLS.items():
-        field = staged[protocol]
-        mask = cut_protocol(slots, cut, rest)
-        treated = a3.simulate(stock, replay.weather, inputs, cut_at, snapshot, civil_slots=slots, hp_cut=mask)
+    references = {
+        alpha: a3.simulate(stock, replay.weather, inputs, cut_at, snapshot, alpha=alpha, civil_slots=slots)
+        for alpha, snapshot in snapshots.items()
+    }
+
+    def model_result(alpha, mask, cut, rest, observed):
+        untreated = references[alpha]
+        treated = a3.simulate(stock, replay.weather, inputs, cut_at, snapshots[alpha],
+                              alpha=alpha, civil_slots=slots, hp_cut=mask)
+        reference = weighted_sum(untreated.hp, stock.weight) / den / 1000
         test = weighted_sum(treated.hp, stock.weight) / den / 1000
-        ref_field = np.asarray(field["reference_kw_per_hh"])
-        test_field = np.asarray(field["test_kw_per_hh"])
-        model = cut_metrics(reference, test, cut, rest)
-        observed = cut_metrics(ref_field, test_field, cut, rest)
-        observed["evening_recovery_peak_vs_reference_18_20"] = field["evening_rebound_ratio_vs_ref_18_20"]
         scores = {key: compare(
             "P", value, observed[key],
             pct=20 if key == "evening_recovery_peak_vs_reference_18_20" else None,
             absolute=1 if key == "evening_recovery_peak_slot" else None,
-        ) for key, value in model.items()}
+        ) for key, value in cut_metrics(reference, test, cut, rest).items()}
         hp = stock.hp
         drop = np.maximum((untreated.air[:, hp] - treated.air[:, hp]).max(axis=0), 0)
         thermal = evidence("P", **distribution(drop, stock.dw_weight[hp]),
                            p90=a3.weighted_quantile(drop, stock.dw_weight[hp], 0.90), max=drop.max(),
                            boundary="Maximum 24h indoor air drop vs paired reference per HP building, "
                                     "weighted by represented HP dwellings.")
-        curve = dict(model_reference_kW_dw=reference, model_cut_kW_dw=test, sion_reference_kW_dw=ref_field,
-                     sion_cut_kW_dw=test_field, model_reference_normalized=reference / reference.mean(),
-                     model_cut_normalized=test / reference.mean(), sion_reference_normalized=ref_field / ref_field.mean(),
+        curve = dict(model_reference_kW_dw=reference, model_cut_kW_dw=test,
+                     model_reference_normalized=reference / reference.mean(),
+                     model_cut_normalized=test / reference.mean())
+        return scores, thermal, curve
+
+    results, chart = [], []
+    for protocol, (cut, rest) in PROTOCOLS.items():
+        field = staged[protocol]
+        mask = cut_protocol(slots, cut, rest)
+        ref_field = np.asarray(field["reference_kw_per_hh"])
+        test_field = np.asarray(field["test_kw_per_hh"])
+        observed = cut_metrics(ref_field, test_field, cut, rest)
+        observed["evening_recovery_peak_vs_reference_18_20"] = field["evening_rebound_ratio_vs_ref_18_20"]
+        scores, thermal, model_curve = model_result(a3.ALPHA, mask, cut, rest, observed)
+        ideal_scores, ideal_thermal, ideal_curve = model_result(1.0, mask, cut, rest, observed)
+        curve = dict(**model_curve, sion_reference_kW_dw=ref_field, sion_cut_kW_dw=test_field,
+                     sion_reference_normalized=ref_field / ref_field.mean(),
                      sion_cut_normalized=test_field / ref_field.mean())
+        csv_curve = {**curve, **{f"alpha_1_0_{key}": values for key, values in ideal_curve.items()}}
         curve_rows = [evidence("P", protocol=protocol, slot=int(slot), hour=slot / 4,
-                               cut_active=bool(mask[slot]), **{k: v[slot] for k, v in curve.items()}) for slot in slots]
+                               cut_active=bool(mask[slot]), **{k: v[slot] for k, v in csv_curve.items()}) for slot in slots]
         chart.extend(curve_rows)
         results.append(evidence("P", protocol=protocol, cut_hours=cut, rest_hours=rest,
                                 n_sion_households=73, weather_mean_C=temp,
                                 modeled_date=calendar.stamps[cut_at].date().isoformat(),
                                 first_recovery_peak_search_minutes=60,
                                 scores=scores, thermal_drop=thermal, curve_96=evidence("P", **curve, cut_active=mask),
+                                alpha_1_0=evidence("P", scores=ideal_scores, thermal_drop=ideal_thermal,
+                                                   curve_96=evidence("P", **ideal_curve),
+                                                   warmup_days=WARMUP // a3.STEPS_DAY),
                                 field_source_image=field["source_image"]))
     screen = [r["scores"][key]["status"] for r in results
               for key in ("evening_recovery_peak_vs_reference_18_20", "evening_recovery_peak_slot")]
     ratios = [r["scores"]["evening_recovery_peak_vs_reference_18_20"] for r in results]
-    timing_difference = max(abs(r["scores"]["recovery_peak_minutes_after_cut"]["signed_error"])
-                            for r in results)
+    ideal_ratios = [r["alpha_1_0"]["scores"]["evening_recovery_peak_vs_reference_18_20"] for r in results]
+    timing_difference = max(abs(scores["recovery_peak_minutes_after_cut"]["signed_error"])
+                            for r in results for scores in (r["scores"], r["alpha_1_0"]["scores"]))
     return check(6, "Sion controlled interruption, rebound and free cool-down", ["P"],
                  "investigate" if "investigate" in screen else "pass",
-                 f"Transfer diagnostic. Rebound {ratios[0]['modeled']:.2f}× vs {ratios[0]['observed']:.3f}× and "
-                 f"{ratios[1]['modeled']:.2f}× vs {ratios[1]['observed']:.3f}×. Peak timing within {timing_difference:g} min.",
+                 "Transfer diagnostic. Rebound (α=0.25 / α=1.0 / Sion): "
+                 + "; ".join(f"{cut}h cut {base['modeled']:.3f}× / {ideal['modeled']:.3f}× / {base['observed']:.3f}×"
+                             for cut, base, ideal in zip((1, 2), ratios, ideal_ratios))
+                 + f". Peak timing within {timing_difference:g} min.",
                  dict(protocols=results, sion_cut_rebound_96=chart, cooldown=free_cooldown(stock, research),
                       transfer=evidence("P", boundary="The 73-home Sion study used a different, similar reference "
                                         "day and the field curves include on/off heat pumps and domestic hot-water "
-                                        f"tanks. The A3 simulation measures proportional WCC space-heating compressor "
-                                        f"load at α={a3.ALPHA:g}. Both simulation arms share weather, donors and initial "
-                                        "states. Field curves are digitized at quarter-hour resolution.",
+                                        "tanks. The model measures space-heating compressor loads with a mechanical "
+                                        "TRV (α=0.25) and an ideal thermostat (α=1.0). Each cut and its paired reference "
+                                        "share weather, appliance profiles and starting states. The ideal thermostat "
+                                        "is warmed up for 14 days before the trial. Field curves are digitized at "
+                                        "quarter-hour resolution.",
                                         source="https://pmc.ncbi.nlm.nih.gov/articles/PMC7592190/")))
 
 

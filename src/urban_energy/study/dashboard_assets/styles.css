@@ -65,7 +65,7 @@ button, select, input { font: inherit; color: inherit; }
 .tab-btn:hover, .tab-btn.active { color: var(--teal); }
 .tab-btn.active { border-bottom-color: var(--teal); }
 .setup-drawer { color: var(--ink-muted); }
-.setup-drawer summary {
+.setup-drawer summary, .v1-drawer summary {
   border-top: 1px solid var(--line);
   cursor: pointer;
   padding-block: 9px;
@@ -485,6 +485,7 @@ tbody tr.clickable { cursor: pointer; }
 .validation-evidence strong { margin-inline-end: 3px; color: var(--ink); }
 .validation-scorecard table { min-width: 680px; }
 .validation-scorecard td:nth-child(3), .validation-status { white-space: nowrap; }
+.validation-sources a { color: #1d4ed8; text-decoration: underline; text-underline-offset: 2px; }
 .validation-status { display: inline-block; padding: 2px 6px; border-radius: 4px; font-size: 12px; }
 .validation-status.status-pass { background: #e9f1ed; color: #305849; }
 .validation-status.status-investigate { background: #f4eee3; color: #74531f; }
@@ -494,8 +495,8 @@ tbody tr.clickable { cursor: pointer; }
 .validation-chart { margin-top: 8px; }
 #validation-heating-chart, #validation-meter-chart { overflow-x: auto; }
 #validation-heating-chart svg { min-width: 445px; }
-#validation-heating-chart svg text { font-size: 11px; }
-#validation-meter-chart svg { min-width: 348px; }
+#validation-heating-chart svg text, #validation-meter-chart svg text { font-size: 11px; }
+#validation-meter-chart svg { min-width: 268px; }
 .validation-chart + .legend-row { margin: 0 0 8px; }
 .validation-metrics {
   display: grid;
@@ -509,7 +510,17 @@ tbody tr.clickable { cursor: pointer; }
 .validation-metrics > div { min-width: 0; padding: 7px 8px 7px 0; }
 .validation-metrics dt { color: var(--ink-soft); }
 .validation-metrics dd { margin: 3px 0 0; font-weight: 650; }
+#validation-sion-metrics > :first-child {
+  grid-column: 1 / -1;
+  padding: 8px 10px;
+  background: var(--surface-alt);
+  border-bottom: 1px solid var(--line);
+}
+#validation-sion-metrics > :first-child dd { font-size: 15px; }
 .validation-footer { border-top: 1px solid var(--line); margin-top: 10px; padding-top: 8px; }
+.v1-drawer { min-width: 0; color: var(--ink-muted); }
+.v1-drawer[open] { padding-bottom: 8px; }
+.v1-drawer #validation-ablation { color: var(--ink); }
 #validation-ablation table { min-width: 820px; font-variant-numeric: tabular-nums; }
 #validation-ablation td { text-align: right; }
 #validation-ablation .validation-production > * { background: #eaf1ee; }

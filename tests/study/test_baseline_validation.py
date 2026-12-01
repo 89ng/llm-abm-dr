@@ -270,6 +270,61 @@ def test_sion_timing_and_scoring(hours, rest, starts, resume):
     assert score["daily_energy_avoided_kWh_dw"] == pytest.approx(len(expected) * 0.8 * a3.DT_H)
 
 
+def test_sion_warms_ideal_thermostat_and_pairs_each_cut_with_its_own_reference(monkeypatch):
+    cut_at = 15 * a3.STEPS_DAY
+    start = datetime(2024, 3, 1)
+    clock = validation.Calendar.from_stamps(tuple(
+        start + timedelta(minutes=15 * slot) for slot in range(cut_at + a3.STEPS_DAY)
+    ))
+    stock = SimpleNamespace(rows=[{}], hp=np.array([True]), weight=np.ones(1), dw_weight=np.ones(1))
+    mechanical_snapshot, ideal_snapshot = object(), object()
+    run = SimpleNamespace(stock=stock, cut_snapshot=mechanical_snapshot)
+    replay = SimpleNamespace(weather=object(), inputs=lambda start, stop: (start, stop))
+    calls = []
+
+    def simulate(stock, weather, inputs, start, initial, *, alpha, civil_slots, hp_cut=None):
+        calls.append((alpha, start, hp_cut is not None))
+        assert weather is replay.weather
+        assert inputs[0] == start
+        np.testing.assert_array_equal(civil_slots, clock.slot[slice(*inputs)])
+        if start < cut_at:
+            assert (alpha, start, inputs[1]) == (1.0, cut_at - 14 * a3.STEPS_DAY, cut_at)
+            return SimpleNamespace(final=ideal_snapshot)
+        assert initial is (ideal_snapshot if alpha == 1.0 else mechanical_snapshot)
+        power = np.full((96, 1), 2000.0 if alpha == 1.0 else 1000.0)
+        air = np.full((96, 1), 20.0)
+        if hp_cut is not None:
+            power[hp_cut] = 0
+            resume = 72 + hp_cut[72:84].sum()
+            power[resume] = 2800 if alpha == 1.0 else 1200
+            air[hp_cut] -= 0.8 if alpha == 1.0 else 1.2
+        return SimpleNamespace(hp=power, air=air)
+
+    monkeypatch.setattr(a3, "simulate", simulate)
+    monkeypatch.setattr(validation, "free_cooldown", lambda *args: {})
+    field = {key: dict(reference_kw_per_hh=np.ones(96), test_kw_per_hh=np.ones(96),
+                       evening_rebound_ratio_vs_ref_18_20=1.7, source_image="Sion")
+             for key in validation.PROTOCOLS}
+    report = validation.check_sion(run, replay, clock, cut_at, 6, field, None)["metrics"]
+    assert calls == [(1.0, cut_at - 14 * a3.STEPS_DAY, False), (0.25, cut_at, False), (1.0, cut_at, False),
+                     (0.25, cut_at, True), (1.0, cut_at, True), (0.25, cut_at, True), (1.0, cut_at, True)]
+    rebound = "evening_recovery_peak_vs_reference_18_20"
+    for protocol in report["protocols"]:
+        ideal = protocol["alpha_1_0"]
+        assert ideal["warmup_days"] == 14
+        assert protocol["scores"][rebound]["modeled"] == pytest.approx(1.2)
+        assert ideal["scores"][rebound]["modeled"] == pytest.approx(1.4)
+        assert ideal["thermal_drop"]["p90"] == pytest.approx(0.8)
+        np.testing.assert_allclose(ideal["curve_96"]["model_reference_kW_dw"], 2.0)
+        np.testing.assert_allclose(ideal["curve_96"]["model_reference_normalized"], 1.0)
+        mask = protocol["curve_96"]["cut_active"]
+        np.testing.assert_allclose(ideal["curve_96"]["model_cut_kW_dw"][mask], 0)
+        np.testing.assert_allclose(ideal["curve_96"]["model_cut_normalized"], ideal["curve_96"]["model_cut_kW_dw"] / 2)
+        rows = [row for row in report["sion_cut_rebound_96"] if row["protocol"] == protocol["protocol"]]
+        for key in ("model_reference_kW_dw", "model_cut_kW_dw", "model_reference_normalized", "model_cut_normalized"):
+            np.testing.assert_allclose([row[f"alpha_1_0_{key}"] for row in rows], ideal["curve_96"][key])
+
+
 def test_a3_civil_evening_airing_and_hp_only_interruption(tmp_path):
     path = tmp_path / "inventory.csv"
     write_csv(path, [inventory_row(1, heating_device="heat_pump"), inventory_row(2)])
