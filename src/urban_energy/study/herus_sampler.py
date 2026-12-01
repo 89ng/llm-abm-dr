@@ -10,6 +10,7 @@ import random
 from collections import Counter, defaultdict
 from functools import lru_cache
 from pathlib import Path
+from statistics import median
 from typing import Any, Sequence
 
 from ..parameters.thermal.r2c2_iso import build_iso_2r2c_params
@@ -36,10 +37,12 @@ _ROOF_SOLAR = ("area_roof_solar_m2", "roof_solar_m2")
 _INSTALLED_PV_KW = ("installed_capacity_kW", "installed_pv_kw")
 _SECTOR = ("sector", "Sector")
 _CITY = ("id_city", "GGDENR")
+_INVENTORY_FIELDS = ("num_floors", "area_footprint_m2", "period", "class",
+                     "beginning_of_pv_installation", "REN_LE_AN", "REN_LD_AN", "energy_heating_kWh_y")
 _BUILDING_COLUMNS = set(
     _X + _Y + _YEAR + _NEW + _DWELLINGS + _AREA_ERA + _ROOF_SOLAR
-    + _INSTALLED_PV_KW + _SECTOR + _CITY
-    + ("heatingSystem", "pvAdopted", "renovationState", "energy_heating_kWh_y", "solar_potential_kWh")
+    + _INSTALLED_PV_KW + _SECTOR + _CITY + _INVENTORY_FIELDS
+    + ("heatingSystem", "pvAdopted", "renovationState")
 )
 
 
@@ -177,6 +180,11 @@ def load_herus_population(
         sector = _value(metadata, _SECTOR) or _value(row, _SECTOR) or ""
         id_city = _value(metadata, _CITY) or _value(row, _CITY) or ""
         renovation_state = row.get("renovationState", "").strip() or "NotRenovated"
+        inventory_fields = {key: _value(metadata, (key,)) or _value(row, (key,)) or None
+                            for key in _INVENTORY_FIELDS}
+        for key in ("num_floors", "area_footprint_m2", "energy_heating_kWh_y"):
+            if inventory_fields[key] is not None:
+                inventory_fields[key] = float(inventory_fields[key])
         population.append({
             "egid": egid,
             "x": x, "y": y,
@@ -196,6 +204,7 @@ def load_herus_population(
             "area_era_m2_observed": float(area_era_raw) if area_era_raw else None,
             "area_roof_solar_m2_observed": float(roof_solar_raw) if roof_solar_raw else None,
             "installed_capacity_kW_observed": float(installed_pv_raw) if installed_pv_raw else None,
+            **inventory_fields,
         })
     return population
 
@@ -262,9 +271,35 @@ def _mass_priors() -> dict:
     return geak_priors()
 
 
-def assign_proxy_thermal_parameters(building: dict, *, thermal_seed: int = 0) -> dict:
-    """Assign a QBuildings era loss proxy and a GEAK2009 mass draw per building."""
+def era_per_dwelling_medians(population: Sequence[dict]) -> dict[tuple[str, ...], float]:
+    """Median normal ERA per dwelling, by inventory class and period, then class."""
+    groups = defaultdict(list)
+    for row in population:
+        area = row.get("area_era_m2_observed")
+        kind = row.get("class")
+        if area is None or not math.isfinite(area) or not kind:
+            continue
+        per_dwelling = area / row["dwelling_count"]
+        if per_dwelling >= 25.0:
+            groups[kind,].append(per_dwelling)
+            if row.get("period"):
+                groups[kind, row["period"]].append(per_dwelling)
+    return {key: median(values) for key, values in groups.items()}
+
+
+def effective_h_spec(raw_h_W_m2K: float, renovation_state: str) -> float:
+    """Reduce excess specific heat loss above the modern envelope floor."""
+    retained = {"LR": 0.80, "HR": 0.35}.get(renovation_state)
+    if retained is None:
+        return raw_h_W_m2K
+    return 0.83 + retained * max(raw_h_W_m2K - 0.83, 0.0)
+
+
+def assign_proxy_thermal_parameters(building: dict, *, thermal_seed: int = 0,
+                                    era_per_dw_medians: dict[tuple[str, ...], float] | None = None) -> dict:
+    """Assign a renovation-adjusted QBuildings loss proxy and a GEAK2009 mass draw."""
     kind = building["dwelling_class"]
+    dwellings = building["dwelling_count"]
     year = building["construction_year"]
     proxy_year = year if year is not None else (2025 if building["is_new_build"] else 1985)
     raw_period = next(period for period, end in zip(
@@ -278,11 +313,25 @@ def assign_proxy_thermal_parameters(building: dict, *, thermal_seed: int = 0) ->
         canonical_building=building["egid"],
     )
     obs_area = building.get("area_era_m2_observed")
-    if obs_area is not None and math.isfinite(float(obs_area)) and float(obs_area) > 0.0:
-        area = float(obs_area)
+    obs_area = float(obs_area) if obs_area not in (None, "") else None
+    if obs_area is not None and math.isfinite(obs_area):
+        area = obs_area
         area_source = "building_inventory_era"
+        if obs_area / dwellings < 20.0:
+            floors = float(building.get("num_floors") or 0.0)
+            footprint = float(building.get("area_footprint_m2") or 0.0)
+            geom_est = 0.85 * floors * footprint
+            if floors > 0 and footprint > 0 and math.isfinite(geom_est) and geom_est / dwellings >= 25.0:
+                area = geom_est
+                area_source = "building_inventory_era_repaired_geom"
+            else:
+                medians = era_per_dw_medians or {}
+                inventory_class = building.get("class")
+                area = dwellings * medians.get((inventory_class, building.get("period")),
+                                              medians.get((inventory_class,), _AREA_PER_DWELLING_M2[kind]))
+                area_source = "building_inventory_era_repaired_dwellings"
     else:
-        area = _AREA_PER_DWELLING_M2[kind] * building["dwelling_count"]
+        area = _AREA_PER_DWELLING_M2[kind] * dwellings
         area_source = "dwelling_class_proxy"
     obs_roof = building.get("area_roof_solar_m2_observed")
     obs_kw = building.get("installed_capacity_kW_observed")
@@ -298,23 +347,25 @@ def assign_proxy_thermal_parameters(building: dict, *, thermal_seed: int = 0) ->
         roof_solar_m2 = float(obs_roof)
         roof_source = "building_inventory_sonnendach"
     else:
-        roof_solar_m2 = _ROOF_SOLAR_PER_DWELLING_M2[kind] * building["dwelling_count"]
+        roof_solar_m2 = _ROOF_SOLAR_PER_DWELLING_M2[kind] * dwellings
         roof_source = "dwelling_class_proxy"
-    ua = 1000.0 * QB_ERA_H_SIGNATURE_KW_M2_K[raw_period] * area
+    h_raw = 1000.0 * QB_ERA_H_SIGNATURE_KW_M2_K[raw_period]
+    h_eff = effective_h_spec(h_raw, building.get("renovationState", "NotRenovated"))
+    ua = h_eff * area
     capacity = specific_capacity(mass_class, "geak2009") * area
     emitter = "underfloor" if building["is_new_build"] else "radiator"
     split = build_iso_2r2c_params(area, ua, capacity, emitter_kind=emitter)
     reversible = building["heatingSystem"] == "HeatPump"
     thermal_src = (
         "herus_inventory_era_qbuildings_geak2009"
-        if area_source == "building_inventory_era"
+        if area_source.startswith("building_inventory_era")
         else "herus_proxy_qbuildings_geak2009"
     )
     return dict(
         building,
-        area_m2=area, area_source=area_source,
+        area_m2=area, area_source=area_source, area_era_m2_raw=obs_area,
         area_roof_solar_m2=roof_solar_m2, roof_solar_source=roof_source,
-        ua_W_K=ua, c_J_K=capacity,
+        ua_W_K=ua, ua_W_K_unrenovated=h_raw * area, h_spec_W_m2K=h_eff, c_J_K=capacity,
         construction_era=raw_period, construction_year_proxy=proxy_year,
         mass_class=mass_class, emitter_kind=emitter,
         cooling_enabled=reversible,
@@ -384,7 +435,9 @@ def main(argv: Sequence[str] | None = None) -> None:
         population, args.n, seed=args.seed, hp_oversampling=args.hp_oversampling,
         min_per_stratum=args.min_per_stratum,
     )
-    sample = [assign_proxy_thermal_parameters(row, thermal_seed=args.thermal_seed) for row in draw]
+    medians = era_per_dwelling_medians(population)
+    sample = [assign_proxy_thermal_parameters(row, thermal_seed=args.thermal_seed,
+                                              era_per_dw_medians=medians) for row in draw]
     validation = validate_sample(population, sample)
     validation["design"] = {
         "growth": args.growth, "scenario": args.scenario, "herus_seed": args.herus_seed,

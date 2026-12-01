@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
+import re
 import shutil
 import subprocess
 from html.parser import HTMLParser
@@ -12,6 +13,15 @@ import pytest
 
 from urban_energy.study import regional_dashboard as dash
 from urban_energy.study.regional_480 import ARMS, PRIORS, STEPS_DAY
+
+
+@pytest.fixture
+def validation_report_paths():
+    study = dash.REPO_ROOT / dash.DEFAULT_INPUT.parent
+    paths = [study / filename for filename in ("validation_report.json", "baseline_ablation.json")]
+    if not all(path.is_file() for path in paths):
+        pytest.skip("The Lausanne validation and ablation outputs have not been generated")
+    return paths
 
 
 def write_csv(path, rows):
@@ -85,7 +95,8 @@ def _demo_weeks():
     }
 
 
-def test_build_dashboard_splits_core_and_inspectors(tmp_path, method_sources):
+@pytest.mark.parametrize("with_validation", (False, True))
+def test_build_dashboard_splits_core_and_inspectors(tmp_path, method_sources, with_validation, request):
     sample_bundle = {
         "meta": {"schema_version": 1, "scenario": "test", "population_buildings": 100, "provenance": method_sources},
         "annual_baseline": {"monthly": {}, "seasonal": {}, "total": {}},
@@ -132,6 +143,9 @@ def test_build_dashboard_splits_core_and_inspectors(tmp_path, method_sources):
     src = tmp_path / "dashboard_data.json"
     src.write_text(json.dumps(sample_bundle), encoding="utf-8")
     out = tmp_path / "dashboard"
+    if with_validation:
+        for path in request.getfixturevalue("validation_report_paths"):
+            shutil.copy2(path, tmp_path)
 
     thermal = tmp_path / "thermal.json"
     first = {"lat": 46.525, "lon": 6.625, "h_over_a_w_m2k": 2, "c_original_wh_m2k": 120, "c_geak_wh_m2k": 30}
@@ -152,6 +166,51 @@ def test_build_dashboard_splits_core_and_inspectors(tmp_path, method_sources):
     assert (out / "app.js").exists()
 
     core = json.loads((out / "data" / "core.json").read_text(encoding="utf-8"))
+    if with_validation:
+        summary = core["validation_summary"]
+        assert summary == dash.load_validation_summary(tmp_path)
+        assert 120_000 <= stats["validation_bytes"] <= 250_000
+        assert stats["validation_bytes"] < (tmp_path / "validation_report.json").stat().st_size / 10
+        assert "checks" not in summary and "provenance" not in summary
+        assert [row["check"] for row in summary["scorecard"]] == list(range(1, 9))
+        assert len(summary["ablation"]) == 5
+        assert summary["vaud"]["electricity"]["estimates"]["central"]["bridged_total"] == pytest.approx(119.94805)
+        assert summary["vaud"]["gas"]["estimates"]["central"]["gkat1020_purchased_GWh_fuel"] == pytest.approx(429.79786)
+        assert summary["vaud"]["electricity"]["scenario_error_pct"] == pytest.approx(
+            {"low": 2.871166, "central": 10.330538, "high": 20.364114})
+        assert summary["vaud"]["gas"]["scenario_error_pct"] == pytest.approx(
+            {"low": 118.776456, "central": 153.711841, "high": 179.991164})
+        assert summary["vaud"]["gas"]["regener_gkat1020_GWh_fuel"] == pytest.approx(500.00981)
+        assert summary["vaud"]["gas"]["n_communes"] == 26
+        assert summary["stock"]["coverage"]["audited_non_existing_buildings"] == 575
+        assert summary["stock"]["post_2024_heating_updates"] == 3664
+        assert {row["group"] for row in summary["heating"]["vintage"]} >= {"2006–2010", "2011–2024", "2025–2050"}
+        matched = [row for row in summary["heating"]["vintage"]
+                   if row["metric"] == "paired_regener_GWh_th" and row["n_sample"] > 0]
+        assert all(row["paired_era_m2"] > 0 for row in matched)
+        for season in summary["ekz"]["mfh_profiles"]["2024"].values():
+            for day in ("weekday", "weekend"):
+                assert len(season[day]["reference_P_over_mean_96"]) == 96
+                assert len(season[day]["modeled_kW_dw_96"]) == 96
+        assert len(summary["ekz"]["hp"]["temperature_bins"]) == 16
+        apartment = summary["ekz"]["annual_mfh"]["2024"]
+        assert apartment["modeled_kWh_dw"]["q25"] == pytest.approx(1164.95, abs=0.01)
+        assert apartment["modeled_kWh_dw"]["q75"] == pytest.approx(1749.93, abs=0.01)
+        assert apartment["modeled_kWh_dw"]["n_sample"] > apartment["building_mean_quantiles"]["n_sample"]
+        hp = {row["dwelling_type"]: row for row in summary["ekz"]["hp"]["groups"]}
+        assert hp["SFH"]["cold_p95_kW_e_dw"]["observed"] == pytest.approx(2.6444)
+        assert hp["MFH"]["cold_p95_kW_e_dw"]["observed"] == pytest.approx(0.5470)
+        assert hp["MFH"]["cold_p95_kW_e_dw_meter_equal"]["observed"] == pytest.approx(0.6933)
+        assert summary["scorecard"][5]["classes"] == ["P"]
+        for protocol in summary["sion"]["protocols"].values():
+            assert all(len(values) == 96 for values in protocol["curve_96"].values() if isinstance(values, list))
+            assert protocol["original_peak_shed"]["modeled"] == 1
+        passive = summary["cooling"]["passive"]
+        assert passive["jja_heating_GWh_th"] == passive["jja_cooling_GWh_e"] == 0.0
+        assert passive["above_28_occupied_dwelling_K_h"] == pytest.approx(5_098_247.69, abs=0.02)
+    else:
+        assert core["validation_summary"] is None
+        assert stats["validation_bytes"] == 0
     assert "inspector_buildings" not in core
     assert len(core["inspector_index"]) == 1
     assert core["inspector_index"][0]["egid"] == "EG1"
@@ -319,12 +378,16 @@ def test_extract_map_boundaries(tmp_path):
     assert [item["name"] for item in untagged["context_communes"]] == ["Lausanne", "Prilly"]
 
 
-def test_dashboard_js_syntax_valid_if_node_available():
-    js_path = dash.ASSETS_DIR / "app.js"
-    assert js_path.exists()
+@pytest.fixture
+def node():
     node = shutil.which("node")
     if not node:
         pytest.skip("Node.js is unavailable")
+    return node
+
+
+def test_dashboard_js_syntax_valid_if_node_available(node):
+    js_path = dash.ASSETS_DIR / "app.js"
     proc = subprocess.run([node, "--check", str(js_path)], capture_output=True, text=True)
     assert proc.returncode == 0, proc.stderr
 
@@ -334,10 +397,24 @@ def test_bilingual_dashboard_assets():
         def __init__(self):
             super().__init__()
             self.tags = []
+            self.stack = []
+            self.untranslated = []
 
         def handle_starttag(self, tag, attrs):
-            self.tags.append((tag, dict(attrs)))
+            attrs = dict(attrs)
+            self.tags.append((tag, attrs))
+            if tag not in {"meta", "link", "input", "br", "hr", "img"}:
+                self.stack.append((tag, attrs))
 
+        def handle_endtag(self, tag):
+            assert self.stack.pop()[0] == tag
+
+        def handle_data(self, data):
+            if han.search(data) and not any("data-i18n" in attrs or "data-i18n-html" in attrs
+                                            for _, attrs in self.stack):
+                self.untranslated.append(data)
+
+    han = re.compile(r"[\u3400-\u9fff\U00020000-\U000323af]")
     assets = Assets()
     assets.feed((dash.ASSETS_DIR / "index.html").read_text(encoding="utf-8"))
     tabs = [attrs for _, attrs in assets.tags if attrs.get("role") == "tab"]
@@ -345,12 +422,131 @@ def test_bilingual_dashboard_assets():
         ("overview", "01 Overview"), ("spatial", "02 Spatial Map"),
         ("temporal", "03 Profiles & Equity"), ("inspector", "04 Building Inspector"),
         ("method-thermal", "M1 Thermal Physics"), ("method-nonhvac", "M2 Non-HVAC Simulator"),
-        ("method-dr", "M3 Framework & DR"),
+        ("method-dr", "M3 Framework & DR"), ("validation", "V1 Validation"),
+    ]
+    assert [attrs["data-i18n-aria"] for _, attrs in assets.tags if attrs.get("role") == "tablist"] == [
+        "Results", "Methods & Validation",
     ]
     assert [attrs["data-lang"] for _, attrs in assets.tags if "data-lang" in attrs] == ["zh", "en"]
     by_id = {attrs["id"]: attrs for _, attrs in assets.tags if "id" in attrs}
     assert by_id["flt-search"]["data-i18n-placeholder"] == "Search EGID / era…"
     assert by_id["thermal-canvas"]["data-i18n-aria"] == "Thermal parameter map"
+    assert by_id["layer-validation"]["role"] == "tabpanel"
+    assert {f"validation-{name}" for name in ("scorecard", "meter-chart", "heating-chart", "ekz-chart",
+                                                 "sion-chart", "ablation", "pv", "cooling")} <= by_id.keys()
+    assert not assets.untranslated
+    translated_attrs = {"aria-label": "data-i18n-aria", "placeholder": "data-i18n-placeholder"}
+    for _, attrs in assets.tags:
+        for name, value in attrs.items():
+            if name.startswith("data-i18n"):
+                assert value and not han.search(value)
+            elif value and han.search(value):
+                assert translated_attrs.get(name) in attrs, (name, value)
     assert any(attrs.get("data-i18n-html") for _, attrs in assets.tags)
     assert all(not attrs.get(attr, "").startswith(("https:", "http:", "//"))
                for _, attrs in assets.tags for attr in ("src", "href"))
+
+
+def test_validation_renders_every_english_view_without_chinese(node, validation_report_paths):
+    summary = dash.load_validation_summary(validation_report_paths[0].parent)
+    # Run the actual language and chart renderers. The small DOM stub records generated
+    # SVG, table markup, text, attributes and hover content for inspection.
+    script = r"""
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
+const summary = JSON.parse(fs.readFileSync(0, "utf8"));
+const source = fs.readFileSync(process.argv[1], "utf8").replace(
+  /\binit\(\);\s*\}\)\(\);\s*$/,
+  "globalThis.view = { state, setupLanguage, renderValidation };\n})();"
+);
+class Element {
+  constructor(tag) {
+    this.tag = tag;
+    this.children = [];
+    this.attrs = {};
+    this.style = {};
+    this.events = {};
+    this.clientWidth = 640;
+    this.clientHeight = 244;
+  }
+  setAttribute(key, value) { this.attrs[key] = value; }
+  append(...nodes) { this.children.push(...nodes); }
+  appendChild(node) { this.append(node); }
+  replaceChildren(...nodes) { this.children = nodes; }
+  querySelector(selector) { return this.children.find((child) => "." + child.className === selector); }
+  addEventListener(name, callback) { this.events[name] = callback; }
+  getBoundingClientRect() { return {left: 0, top: 0, width: this.clientWidth, height: this.clientHeight}; }
+}
+const nodes = new Map();
+const get = (id) => {
+  if (!nodes.has(id)) nodes.set(id, new Element(id));
+  return nodes.get(id);
+};
+get("#validation-ekz-day").value = "weekday";
+const document = {
+  documentElement: get("html"), querySelector: get, querySelectorAll: () => [],
+  createElement: (tag) => new Element(tag), createElementNS: (_, tag) => new Element(tag),
+};
+const sandbox = {document, URL, window: {location: {href: "http://localhost/?lang=en"}}};
+vm.runInNewContext(source, sandbox);
+const { state, setupLanguage, renderValidation } = sandbox.view;
+setupLanguage();
+state.core = {validation_summary: summary};
+assert.equal(document.documentElement.lang, "en");
+const check = () => assert.doesNotMatch(JSON.stringify([...nodes.values()]), /\p{Script=Han}/u);
+const hover = (id) => {
+  const box = get("#validation-" + id + "-chart");
+  const hit = box.children[0].children.find((node) => node.events.pointermove);
+  hit.events.pointermove({clientX: 120, clientY: 50});
+  const tooltip = box.querySelector(".chart-tooltip");
+  assert.ok(tooltip.innerHTML.includes("tt-row"));
+  return tooltip.innerHTML;
+};
+renderValidation();
+assert.equal((get("#validation-scorecard").innerHTML.match(/<th scope="row">/g) || []).length, 8);
+for (const status of ["Pass", "Investigate", "Diagnostic"]) {
+  assert.ok(get("#validation-scorecard").innerHTML.includes(">" + status + "<"));
+}
+assert.match(get("#validation-meter-note").textContent, /119\.9 GWh .*108\.7 GWh/);
+assert.match(get("#validation-meter-note").textContent, /\+2\.87%, \+10\.33% and \+20\.36%/);
+assert.match(get("#validation-scorecard").innerHTML, /25,379 buildings; includes 575 PopSynth imputed-status records and 3,664 post-2024 heating updates/);
+assert.match(get("#validation-scorecard").innerHTML, /1\.23× vs 1\.733×.*1\.12× vs 1\.888×.*15 min/);
+assert.match(hover("ekz"), /kW\/dwelling/);
+assert.match(get("#validation-ablation").innerHTML, /validation-production/);
+check();
+for (const [card, modes] of Object.entries({
+  meter: ["gas", "electricity"], heating: ["peak", "eui"],
+  ekz: ["summer_jja", "hp", "winter_djf"], sion: ["fig10_2h_cut_4h_rest", "fig9_1h_cut_2h_rest"],
+})) {
+  for (const mode of modes) {
+    state.validation[card] = mode;
+    renderValidation();
+    if (card === "ekz" || card === "sion") hover(card);
+    if (mode === "gas") {
+      assert.match(get("#validation-meter-note").textContent, /500\.0 GWh of fuel, excluding Lutry/);
+      assert.match(get("#validation-meter-note").textContent, /\+118\.78%, \+153\.71% and \+179\.99%/);
+      assert.match(get("#validation-meter-note").textContent, /plausible, unverified sector-classification boundary/);
+      assert.match(JSON.stringify(get("#validation-meter-chart")), /Vaud RegEner · 500\.0/);
+    }
+    if (mode === "hp") {
+      assert.match(get("#validation-ekz-metrics").innerHTML, /2\.307 vs 2\.644 \(−12\.8%\).*0\.841 vs 0\.547 \(\+53\.7%\)/);
+      assert.match(get("#validation-ekz-note").textContent, /interval starts.*Meter-equal.*2\.8144.*0\.6933/);
+    }
+    check();
+  }
+}
+get("#validation-ekz-day").value = "weekend";
+renderValidation();
+assert.match(get("#validation-sion-metrics").innerHTML, /Original-peak shed.*Full event \+ recovery max/);
+assert.match(get("#validation-ekz-metrics").innerHTML, /31\.1% vs 24\.6%/);
+assert.match(get("#validation-ekz-metrics").innerHTML, /individual-dwelling quantiles.*2024 · 964 \/ 1,165 \/ 1,581 \/ 1,750 \/ 2,801/);
+assert.match(get("#validation-sion-note").textContent, /Transfer diagnostic \(P\).*different, similar reference day/);
+assert.match(get("#validation-pv-note").textContent, /earliest installation date/);
+assert.match(get("#validation-cooling").innerHTML, /Free-running \(no cooling or summer heating\).*0\.000.*0\.0/);
+assert.match(get("#validation-cooling-note").textContent, /55\.4%.*12\.3%/);
+check();
+"""
+    proc = subprocess.run([node, "-e", script, str(dash.ASSETS_DIR / "app.js")],
+                          input=json.dumps(summary), capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr

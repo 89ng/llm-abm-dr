@@ -9,7 +9,7 @@ import json
 import math
 import shutil
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -42,6 +42,8 @@ ORIENTATIONS = ("south", "sw", "ew")
 WET_DEVICES = ("dishwasher", "washer", "dryer")
 WET_GAIN = 0.5
 ALPHA = 0.25
+HEATING_AVERAGE_STEPS = 2 * STEPS_DAY
+EVENING_VENTILATION_ACH = 0.25
 PRIORS = EngineeringPriors()
 OUTPUT = Path("outputs/lausanne_480_study_2026-11-29")
 APPLIANCE_ROOT = Path("outputs/joint_weeks_2026-11-28/appliance")
@@ -105,6 +107,14 @@ class Weather:
     facade: np.ndarray
     pv_specific: np.ndarray
     weeks: dict[str, int]
+    outdoor_48h: np.ndarray = field(init=False, repr=False)
+
+    def __post_init__(self):
+        # Each mean includes the current interval and the preceding 191.
+        history = np.take(self.outdoor, np.arange(1 - HEATING_AVERAGE_STEPS, 0), mode="wrap")
+        cumulative = np.cumsum(np.r_[0.0, history, self.outdoor])
+        average = (cumulative[HEATING_AVERAGE_STEPS:] - cumulative[:-HEATING_AVERAGE_STEPS])
+        object.__setattr__(self, "outdoor_48h", average / HEATING_AVERAGE_STEPS)
 
     def __len__(self):
         return len(self.starts)
@@ -558,9 +568,11 @@ def verify_propagator(params, h_air, h_mass_out, h_mass, c_air, c_mass):
 
 class Stock:
     """Building geometry, production thermal parameters and HT expansion."""
-    def __init__(self, rows, dwellings, apertures):
+    def __init__(self, rows, dwellings, apertures, *, evening_ventilation_ach=EVENING_VENTILATION_ACH,
+                 damped_heating_season=True):
         self.rows = rows
         self.dwellings = dwellings
+        self.damped_heating_season = damped_heating_season
         self.area = np.array([r["area_m2"] for r in rows])
         self.weight = np.array([r["w_h"] for r in rows])
         self.dw_weight = self.weight * dwellings.count
@@ -578,6 +590,10 @@ class Stock:
         self.cool_capacity = np.array([r["cooling_capacity_W"] if hp else 0.0
                                       for r, hp in zip(rows, self.hp)])
         self.cool_cop = np.array([r["cooling_cop"] for r in rows])
+        ua_m2 = np.array([r["ua_W_K"] / r["area_m2"] for r in rows])
+        base_hg = np.clip(12.5 + (ua_m2 - 0.83) / (2.05 - 0.83) * 3.0, 12.5, 15.5)
+        jitter = np.array([((stable_int("hg", r["egid"]) % 201) / 100.0 - 1.0) * 1.5 for r in rows])
+        self.heating_limit_C = base_hg + jitter
         self.heat_capacity = np.array([r["ua_W_K"] * 24.3 for r in rows])
         self.max_mc = self.heat_capacity / PRIORS.emitter_water_drop_K
         t_supply_design = PRIORS.wcc_supply_ref_C + PRIORS.wcc_slope * (
@@ -601,15 +617,15 @@ class Stock:
             for period, mask in (("day", True), ("evening", ~self.never))
         }
         self.indices = np.arange(len(rows))
-        self._setup_rc(models)
+        self._setup_rc(models, evening_ventilation_ach)
 
-    def _setup_rc(self, models):
+    def _setup_rc(self, models, evening_ventilation_ach):
         h_air, h_mass_out, h_mass, c_air, c_mass = (
             np.array([getattr(model, attr) for model in models]) for attr in
             ("h_out_W_K", "h_out_mass_W_K", "h_mass_W_K", "c_air_J_K", "c_mass_J_K")
         )
         occupied = np.arange(1 + self.dwellings.count.max())[:, None]
-        ventilation = 0.25 * 0.33 * 2.5 * self.area / self.dwellings.count
+        ventilation = evening_ventilation_ach * 0.33 * 2.5 * self.area / self.dwellings.count
         self.rc = vector_propagator(h_air + occupied * ventilation, h_mass_out, h_mass, c_air, c_mass)
         self.base_rc = Propagator(*(value[0] for value in self.rc))
         self.parity = verify_propagator(self.base_rc, h_air, h_mass_out, h_mass, c_air, c_mass)
@@ -623,8 +639,16 @@ class Stock:
         return self.roof_kwp * weather.pv_specific[start:stop, self.orientation] * 1000.0
 
 
-def heat_output(stock, air, outdoor, alpha, target=20.0, offset=0.0):
-    if outdoor >= PRIORS.wcc_outdoor_cutoff_C:
+def heating_status(heating_limit, heating_on, outdoor_48h, outdoor, air):
+    """Return the updated Heizgrenze latch and the interval's heat permissions."""
+    heating_on = np.where(outdoor_48h < heating_limit - 0.5, True,
+                          np.where(outdoor_48h > heating_limit + 0.5, False, heating_on))
+    heating_active = (heating_on & (outdoor < heating_limit + 2.0)) | ((air < 19.3) & (outdoor < 18.0))
+    return heating_on, heating_active
+
+
+def heat_output(stock, air, outdoor, alpha, target=20.0, offset=0.0, active_mask=None):
+    if active_mask is None and outdoor >= PRIORS.wcc_outdoor_cutoff_C:
         return np.zeros_like(air)
     effective = PRIORS.feedback_reference_C + alpha * (air - PRIORS.feedback_reference_C)
     opening = (target + PRIORS.close_offset_K - effective) / PRIORS.proportional_band_K
@@ -633,7 +657,7 @@ def heat_output(stock, air, outdoor, alpha, target=20.0, offset=0.0):
     supply = np.clip(PRIORS.wcc_supply_ref_C + PRIORS.wcc_slope * (PRIORS.wcc_outdoor_ref_C - outdoor)
                      + offset, PRIORS.wcc_supply_min_C, PRIORS.wcc_supply_max_C)
     heat = np.minimum(stock.heat_capacity, mc * -np.expm1(-ratio) * np.maximum(supply - air, 0.0))
-    return heat
+    return heat if active_mask is None else np.where(active_mask, heat, 0.0)
 
 
 def direct_stop(arm, slot, cohort):
@@ -641,6 +665,12 @@ def direct_stop(arm, slot, cohort):
         start = 68 + 2 * cohort
         return (slot >= start) & (slot < start + 8)
     return (68 <= slot < (88 if arm == "direct_5h" else 76))
+
+
+class ThermalState(NamedTuple):
+    air: np.ndarray
+    mass: np.ndarray
+    heating_on: np.ndarray
 
 
 @dataclass(frozen=True)
@@ -652,14 +682,19 @@ class Physics:
     cool: np.ndarray
     blinds: np.ndarray
     called: np.ndarray
-    final: tuple[np.ndarray, np.ndarray]
+    final: ThermalState
 
 
 def simulate(stock, weather, inputs, start, initial, *, arm="baseline", alpha=ALPHA,
-             season=None, reference=None):
-    """Advance interval-start states with quarter-hour held inputs."""
+             season=None, reference=None, civil_slots=None, hp_cut=None):
+    """Advance states with quarter-hour held inputs.
+
+    Optional civil slots and HP heat interruptions align with the input slice.
+    The default clock uses the study's fixed standard-time grid.
+    """
     n, buildings = inputs.meter.shape
-    air, mass = (value.copy() for value in initial)
+    air, mass = (value.copy() for value in initial[:2])
+    heating_on = initial[2].copy() if len(initial) == 3 else np.zeros(buildings, dtype=bool)
     air_series, mass_series, heat_series, hp_series, cool_series = (
         np.empty((n, buildings)) for _ in range(5))
     blinds_series = np.empty((n, buildings), dtype=bool)
@@ -668,7 +703,7 @@ def simulate(stock, weather, inputs, start, initial, *, arm="baseline", alpha=AL
     voluntary = arm == "voluntary_dual"
     for i, (outdoor, facade) in enumerate(zip(weather.outdoor[start:start + n],
                                            weather.facade[start:start + n], strict=True)):
-        slot = (start + i) % STEPS_DAY
+        slot = (start + i) % STEPS_DAY if civil_slots is None else civil_slots[i]
         evening = 68 <= slot < 88
         rc = stock.base_rc
         if evening:
@@ -682,21 +717,32 @@ def simulate(stock, weather, inputs, start, initial, *, arm="baseline", alpha=AL
         air_gain = rc.ac * stock.conv + rc.ar * (1.0 - stock.conv)
         mass_gain = rc.mc * stock.conv + rc.mr * (1.0 - stock.conv)
         supply_offset = 0.0
-        heat = heat_output(stock, air, outdoor, alpha)
+        if stock.damped_heating_season:
+            heating_on, heating_active = heating_status(
+                stock.heating_limit_C, heating_on, weather.outdoor_48h[start + i], outdoor, air)
+            active_mask = heating_active
+        else:
+            heating_on.fill(outdoor < PRIORS.wcc_outdoor_cutoff_C)
+            heating_active = heating_on
+            active_mask = None
+        heat = heat_output(stock, air, outdoor, alpha, active_mask=active_mask)
         cool = np.where(heat == 0.0, np.clip((free_air - 26.0) / air_gain, 0.0, stock.cool_capacity), 0.0)
+        if hp_cut is not None and hp_cut[i]:
+            called |= stock.hp & heating_active
+            heat = np.where(stock.hp, 0.0, heat)
 
         if i < WEEK and arm != "baseline":
             precondition = 52 <= slot < 60
             summer = season == "summer"
-            heating_active = outdoor < PRIORS.wcc_outdoor_cutoff_C
             if direct:
                 if precondition:
                     if summer:
                         heat = np.where(stock.hp, 0.0, heat)
                         cool = np.clip((free_air - 23.0) / air_gain, 0.0, stock.cool_capacity)
-                    elif heating_active:
+                    elif np.any(heating_active):
                         supply_offset = 5.0
-                        heat = heat_output(stock, air, outdoor, alpha, offset=supply_offset)
+                        heat = heat_output(stock, air, outdoor, alpha, offset=supply_offset,
+                                           active_mask=active_mask)
                         cool = np.where(heat == 0.0, cool, 0.0)
                 stop = direct_stop(arm, slot, stock.cohort)
                 if np.any(stop):
@@ -715,14 +761,16 @@ def simulate(stock, weather, inputs, start, initial, *, arm="baseline", alpha=AL
                 cool_change = np.zeros_like(air)
                 for j, limit in enumerate((1.5, 3.0)):
                     if precondition:
-                        h = heat_output(stock, air, outdoor, alpha, target=20.0 + limit)
+                        h = heat_output(stock, air, outdoor, alpha, target=20.0 + limit,
+                                        active_mask=active_mask)
                         c = np.clip((free_air - (26.0 - limit)) / air_gain, 0.0, stock.cool_capacity)
                     else:
-                        h = heat_output(stock, air, outdoor, alpha, target=20.0 - limit)
+                        h = heat_output(stock, air, outdoor, alpha, target=20.0 - limit,
+                                        active_mask=active_mask)
                         c = np.clip((free_air - (26.0 + limit)) / air_gain, 0.0, stock.cool_capacity)
                     if summer:
                         h = heat
-                    c = np.where((h == 0.0) & (summer or not heating_active), c, cool)
+                    c = np.where((h == 0.0) & (summer | ~heating_active), c, cool)
                     thermal_change = (h - heat - c + cool) * air_gain
                     lower = np.minimum(0.0, np.maximum(19.0, paired - limit) - unacted_air)
                     upper = np.maximum(0.0, np.minimum(26.0, paired + limit) - unacted_air)
@@ -745,7 +793,7 @@ def simulate(stock, weather, inputs, start, initial, *, arm="baseline", alpha=AL
         hp_series[i] = np.where(stock.hp, heat / COP.cop_at(outdoor, supply), 0.0)
         cool_series[i], blinds_series[i] = cool / stock.cool_cop, blinds
     return Physics(air_series, mass_series, heat_series, hp_series, cool_series, blinds_series,
-                   called, (air, mass))
+                   called, ThermalState(air, mass, heating_on))
 
 
 def regional_pv_absorption(generation, load):
@@ -835,6 +883,7 @@ def energy_totals(stock, physics, inputs):
     heat, hp, cool = physics.heat, physics.hp, physics.cool
     sum_energy = lambda watts, mask=1: float(watts.sum(axis=0) @ (stock.weight * mask) * WH_MWH)
     return dict(
+        useful_heat_mwh_th=sum_energy(heat),
         hp_heating_mwh_e=sum_energy(hp),
         hp_cooling_mwh_e=sum_energy(cool),
         non_hvac_mwh_e=sum_energy(inputs.meter),
@@ -891,12 +940,13 @@ def format_period(stock, values):
 
 def warm_state(stock, replay, alpha=ALPHA):
     start = len(replay.weather) - 14 * STEPS_DAY
-    state = tuple(np.full(len(stock.rows), 20.0) for _ in range(2))
+    n = len(stock.rows)
+    state = ThermalState(np.full(n, 20.0), np.full(n, 20.0), np.zeros(n, dtype=bool))
     return simulate(stock, replay.weather, replay.inputs(start, len(replay.weather)),
                     start, state, alpha=alpha).final
 
 
-def annual_baseline(stock, replay):
+def annual_baseline(stock, replay, *, observe_heat=None):
     weather = replay.weather
     state = warm_state(stock, replay)
     ends = {start + WEEK + RECOVERY for start in weather.weeks.values()}
@@ -911,6 +961,8 @@ def annual_baseline(stock, replay):
             snapshots[start] = state
         inputs = replay.inputs(start, stop)
         result = simulate(stock, weather, inputs, start, state)
+        if observe_heat is not None:
+            observe_heat(result.heat)
         state = result.final
         pv = stock.pv(weather, start, stop)
         annual_pv += pv.sum(axis=0) * COVERAGES["pv_50"] * WH_MWH
@@ -927,6 +979,13 @@ def annual_baseline(stock, replay):
     annual = dict(monthly={str(m): format_period(stock, period) for m, period in months.items()},
                   seasonal={s: periods[s] for s in seasons}, total=periods["year"])
     return annual, snapshots, annual_pv
+
+
+def baseline_replay_error(actual: ThermalState, expected: ThermalState) -> float:
+    if not np.array_equal(actual.heating_on, expected.heating_on):
+        raise AssertionError("weekly baseline did not replay the annual heating-season latch")
+    return float(max(np.max(np.abs(actual.air - expected.air)),
+                     np.max(np.abs(actual.mass - expected.mass))))
 
 
 @dataclass(frozen=True)
@@ -1439,8 +1498,9 @@ def inspector_records(stock, table, metrics, weeks, snapshots, weather):
                     occupied=sequence.occupied[:WEEK, i].tolist(),
                     blinds_on=p.blinds[:WEEK, i].astype(np.uint8).tolist(),
                 )
-            data[week] = dict(initial_t_air_C=snapshots[start][0][i],
-                              initial_t_mass_C=snapshots[start][1][i], arms=arms)
+            initial = snapshots[start]
+            data[week] = dict(initial_t_air_C=initial.air[i], initial_t_mass_C=initial.mass[i],
+                              initial_heating_on=bool(initial.heating_on[i]), arms=arms)
         output[table[i]["egid"]] = dict(
             {field: table[i][field] for field in building_fields}, selection=reasons, weeks=data)
     egids = list(output)
@@ -1484,7 +1544,7 @@ def run_study(args):
     for week, start in weather.weeks.items():
         branches, pv = run_week(stock, replay, week, snapshots[start])
         expected = snapshots[start + WEEK + RECOVERY]
-        replay_error = max(np.max(np.abs(a - b)) for a, b in zip(branches["baseline"].physics.final, expected))
+        replay_error = baseline_replay_error(branches["baseline"].physics.final, expected)
         if replay_error >= 1e-9:
             raise AssertionError(f"{week} baseline did not replay the annual states")
         max_replay_error = max(max_replay_error, replay_error)
@@ -1558,14 +1618,26 @@ def run_study(args):
             thermal="ISO 13790 split-loss 2R2C, one thermal zone per building",
             equipment=PRIORS.version,
             heating="WCC proportional terminal, 20 C room target and 24.3 K times UA capacity",
+            era_outlier_repair="Observed ERA below 20 m²/dwelling uses 0.85 × floors × footprint when the "
+                               "estimate is at least 25 m²/dwelling. Otherwise use the inventory class × period "
+                               "median among buildings with at least 25 m²/dwelling, then class median or "
+                               "dwelling-class proxy. Dwelling counts are preserved.",
+            renovation_coupling="REAL LR and HR reduce excess specific heat loss above 0.83 W/(m²·K) "
+                                "by 20% and 65%, respectively. NotRenovated uses the raw era loss.",
+            heating_season="Causal circular 48 h outdoor mean with an effective H/A-based per-building "
+                           "Heizgrenze (12.5–15.5°C base, ±1.5°C EGID spread, ±0.5 K hysteresis). "
+                           "Heating is permitted when latched on and outdoor temperature is below Heizgrenze + 2 K, "
+                           "or when the room is below 19.3°C and outdoors is below 18°C.",
             cop_model=COP.cop_model, cop_calibration={"outdoor_C": 2, "supply_C": 45, "cop": 3},
             heating_cop_bounds=[1.8, 5.5],
             cooling="HeatPump only, production cooling-node split, sampled capacity and cooling COP, 26 C baseline",
             solar_aperture={"unshaded_ERA_fractions": apertures, "urban_transmission": DEFAULT_SHADING_FACTORS["Urban"],
                             "irradiance_column": "facade_mean_w_m2"},
             blinds={"indoor_above_C": 24, "facade_above_W_m2": 200, "transmission": 0.30},
-            ventilation={"full_occupancy_ACH": 0.25, "ceiling_m": 2.5, "loss_Wh_m3_K": 0.33,
-                         "hours": "17:00–22:00", "node": "air"},
+            ventilation={"full_occupancy_ACH": EVENING_VENTILATION_ACH, "ceiling_m": 2.5,
+                         "loss_Wh_m3_K": 0.33, "hours": "17:00–22:00", "node": "air",
+                         "description": "Incremental occupied-evening airing, scaled by occupied dwelling "
+                                        "fraction and retained in production after the paired ablation."},
             weather_clock="EPW local standard time, hourly weather and solar held for four intervals",
             behavior_clock="Civil clock labels and weekdays projected onto the EPW standard-time grid",
             year_replay="21-day weekday-preserving blocks, winter Nov–Mar and spring Apr–Oct. "
@@ -1584,8 +1656,10 @@ def run_study(args):
                         "absolute indoor departure from the paired baseline during the seven-day week.",
             comfort="End-of-step indoor temperature times the number of occupied dwellings at interval start. "
                     "Cold below 19 C and hot above 26 C.",
-            pv_sizing="Adopted only. Solar roof area times 0.20 kWp/m² times 0.50 or 0.70 coverage. "
-                      "Orientation assigned by EGID SHA-256. Coverage changes accounting, with schedules fixed.",
+            pv_sizing="Adopted only. PV50 uses suitable solar roof area × 0.10 kWp/m² and PV70 uses "
+                      "× 0.14 kWp/m². Three EGID-hashed orientations (south, southwest and east-west) "
+                      "proxy roof orientation because the regional roof summary omits tilt and azimuth. "
+                      "Coverage changes accounting, with schedules fixed.",
             pv_private="Sum of per-building coincident PV and electric load. Self-sufficiency uses PV-owner load.",
             pv_regional="Min of HT-expanded PV and HT-expanded total electric load at each interval. "
                         "Delta relative to the matched no-DR arm. Net import is the positive regional deficit.",
@@ -1681,10 +1755,8 @@ def write_bundle_csvs(bundle, out):
     write_csv(out / "equity.csv", bundle["equity"])
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+def add_study_input_arguments(parser):
     parser.add_argument("--sample-csv", type=Path, default=OUTPUT / "herus_480_sample.csv")
-    parser.add_argument("--herus-root", type=Path, default=Path("HERUS_ABM_data"))
     parser.add_argument("--epw", type=Path, default=EPW)
     parser.add_argument("--solar-csv", type=Path, default=OUTPUT / "lausanne_solar_8760h.csv")
     parser.add_argument("--appliance-root", type=Path, default=APPLIANCE_ROOT)
@@ -1694,6 +1766,12 @@ def main(argv=None):
     parser.add_argument("--output-dir", type=Path, default=OUTPUT)
     parser.add_argument("--limit", type=int, help="optional smaller stratified subset for smoke runs")
     parser.add_argument("--weekend-enabled", action=argparse.BooleanOptionalAction, default=True)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    add_study_input_arguments(parser)
+    parser.add_argument("--herus-root", type=Path, default=Path("HERUS_ABM_data"))
     args = parser.parse_args(argv)
     if args.limit is not None and args.limit < 1:
         parser.error("--limit must be positive")

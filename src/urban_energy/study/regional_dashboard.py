@@ -303,15 +303,17 @@ def _method_flowcharts():
     return {
         "thermal": layout(("建筑热参数采样与双节点模型", "Thermal parameters and the two-node model"), [
             ("stock", 0, 0, ("HERUS 建筑底表", "HERUS building stock"),
-             ("area_era_m2 · 年代 · 户数", "ERA, era, dwellings"), ("缺失面积按住宅类型估算", "Estimate missing ERA by type")),
+             ("area_era_m2 · 年代 · 户数", "ERA, era, dwellings"),
+             ("修复每户低于 20 m² 的面积", "Repair ERA below 20 m²/dwelling")),
             ("loss", 1, 0, ("QBuildings 比热损 H/A", "QBuildings heat loss H/A"),
-             ("按建造年代赋值", "Assign by construction period")),
+             ("按建造年代赋值，按 LR/HR 修正", "Assign by era, adjust for LR/HR")),
             ("mass", 1, 1, ("GEAK / CECB 2009 热容 C/A", "GEAK / CECB 2009 C/A"),
              ("按住宅类型与建造年代抽样", "Sample by housing type and era")),
             ("rc", 2, 0, ("ISO 13790 · 2R2C", "ISO 13790 · 2R2C"),
              ("空气与蓄热体双节点", "Air and thermal mass nodes"), ("拆分热容、围护损失与得热", "Split capacity, loss and gains")),
             ("loads", 3, 0, ("运行与得热", "Operation and heat gains"),
-             ("供暖 · 热泵可逆制冷", "Heating · reversible heat pumps"), ("立面太阳得热 · 外遮阳", "Façade solar gains · blinds")),
+             ("48 小时均温供暖阈值", "48-hour mean heating limit"),
+             ("可逆制冷 · 立面得热 · 外遮阳", "Reversible cooling · solar gains · blinds")),
         ], [
             ("stock", "loss", "right", "left"), ("stock", "mass", "bottom", "left"),
             ("loss", "rc", "right", "left"), ("mass", "rc", "right", "bottom"),
@@ -444,6 +446,116 @@ def load_map_boundaries(boundary_path: Path, communes_path: Path) -> dict:
     return result
 
 
+def load_validation_summary(study_dir: Path) -> dict | None:
+    """Select the records used by V1 from the two study reports."""
+    report_path = study_dir / "validation_report.json"
+    ablation_path = study_dir / "baseline_ablation.json"
+    if not report_path.is_file() or not ablation_path.is_file():
+        return None
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    ablation = json.loads(ablation_path.read_text(encoding="utf-8"))
+    checks = {row["check"]: row["metrics"] for row in report["checks"]}
+    stock, heating, meters, appliances, hp, sion, pv, cooling = (checks[i] for i in range(1, 9))
+
+    def select(rows, **fields):
+        return next(row for row in rows if all(row[key] == value for key, value in fields.items()))
+
+    def pick(row, *keys):
+        return {key: row[key] for key in keys}
+
+    electricity = select(meters["electricity"], year=2024, scope="clean")
+    gas = select(meters["gas"], year=2024)
+
+    apartments = {year: select(appliances["groups"], year=year, dwelling_type="MFH") for year in (2024, 2050)}
+    profile_fields = ("modeled_P_over_mean_96", "reference_P_over_mean_96",
+                      "modeled_kW_dw_96", "reference_kW_dw_96", "evening_17_21_pct")
+    profiles = {
+        str(year): {
+            season: {
+                **{day: pick(group["profiles"][season][day], *profile_fields)
+                   for day in ("weekday", "weekend", "all")},
+                "weekly_peak_mean": group["profiles"][season]["weekly_peak_mean"],
+            }
+            for season in ("winter_djf", "summer_jja")
+        }
+        for year, group in apartments.items()
+    }
+
+    protocols = {}
+    for protocol in sion["protocols"]:
+        curves = protocol["curve_96"]
+        event = range(72, 72 + protocol["cut_hours"] * 4)
+        original_peak_shed = {}
+        for key, source in (("modeled", "model"), ("observed", "sion")):
+            reference = curves[f"{source}_reference_normalized"]
+            test = curves[f"{source}_cut_normalized"]
+            peak = max(event, key=reference.__getitem__)
+            original_peak_shed[key] = 1 - test[peak] / reference[peak]
+        protocols[protocol["protocol"]] = {
+            **pick(protocol, "curve_96", "thermal_drop", "n_sion_households"),
+            "scores": pick(protocol["scores"], "evening_recovery_peak_vs_reference_18_20",
+                           "recovery_peak_minutes_after_cut", "evening_event_recovery_peak_vs_reference_daily_peak"),
+            "original_peak_shed": original_peak_shed,
+        }
+
+    ablation_fields = ("stage", "useful_heat_gwh", "eui_kwh_m2", "jun_aug_heat_gwh", "win_cool_mwh_e",
+                       "max_15min_heat_ramp_mw_th", "winter_2h_sync_cold19_dwkh", "summer_base_hot28_dwkh")
+    return {
+        "scorecard": [pick(row, "check", "classes", "status") for row in report["scorecard"]],
+        "stock": {
+            "coverage": pick(stock["coverage"], "buildings", "existing_dwellings_GKAT1020",
+                             "existing_dwellings_all_residential", "existing_gkat1020_share",
+                             "audited_non_existing_buildings", "label"),
+            "post_2024_heating_updates": stock["heating"]["post_2024_updates"],
+            "steps": stock["weather"]["civil_year_steps"],
+            "max_closure_error_MWh": stock["closure"]["max_error_MWh"],
+            "communes": select(meters["electricity"], year=2024, scope="all")["domain"]["n_communes"],
+        },
+        "heating": {
+            **pick(heating, "matched_qbuildings", "sizing", "real_2050", "cozza"),
+            "vintage": [row for row in heating["distributions"] if row["grouping"] == "vintage"],
+        },
+        "vaud": {
+            "electricity": {
+                "n_communes": electricity["domain"]["n_communes"],
+                "estimates": electricity["bridge"]["estimates_GWh_e"],
+                "deliveries": electricity["deliveries"],
+                "error_pct": electricity["absolute_GWh"]["signed_error_pct"],
+                "scenario_error_pct": {row["scenario"]: row["signed_error_pct"] for row in meters["table"]
+                                       if row["year"] == 2024 and row["scope"] == "clean"
+                                       and row["metric"] == "2024-model electricity bridge"},
+            },
+            "gas": {
+                "n_communes": gas["domain"]["n_communes"],
+                "estimates": gas["bridge"]["estimates"],
+                "deliveries": gas["deliveries_26"],
+                "error_pct": gas["comparison"]["signed_error_pct"],
+                "scenario_error_pct": {row["scenario"]: row["signed_error_pct"] for row in meters["table"]
+                                       if row["year"] == 2024 and row["metric"] == "2024-model gas bridge"},
+                "regener_gkat1020_GWh_fuel": gas["regener_gkat1020"]["GWh_fuel"],
+            },
+        },
+        "ekz": {
+            "annual_mfh": {str(year): group["annual"] for year, group in apartments.items()},
+            "mfh_profiles": profiles,
+            "replay": select(appliances["replay_diagnostic"], year=2024),
+            "hp": {
+                "groups": [pick(row, "dwelling_type", "annual", "cold_p95_kW_e_dw",
+                                "cold_p95_kW_e_dw_meter_equal") for row in hp["groups"]],
+                **pick(hp, "temperature_bins", "scop"),
+            },
+        },
+        "sion": {"protocols": protocols, "cooldown": sion["cooldown"]},
+        "ablation": [pick(stage, *ablation_fields) for stage in ablation["stages"]],
+        "pv": {
+            **pick(pv, "hindcast", "production_PV50", "comparisons", "walch"),
+            "vaud": pv["vaud_all_sectors"]["2024"],
+            "orientations": stock["orientation_yield"]["kWh_per_kWp"],
+        },
+        "cooling": pick(cooling, "passive", "full_reversible_HP", "legacy_A0"),
+    }
+
+
 def build_dashboard(
     data_path: Path,
     output_dir: Path,
@@ -457,6 +569,7 @@ def build_dashboard(
     bundle = json.loads(data_path.read_text(encoding="utf-8"))
     map_boundaries = load_map_boundaries(boundary_geojson, communes_csv)
     method_reference = load_method_reference(bundle, thermal_map_json)
+    validation_summary = load_validation_summary(data_path.parent)
 
     output_dir.mkdir(parents=True, exist_ok=True)
     data_dir = output_dir / "data"
@@ -515,6 +628,7 @@ def build_dashboard(
         "buildings_table": bundle["buildings_table"],
         "inspector_index": inspector_index,
         "method_reference": method_reference,
+        "validation_summary": validation_summary,
     }
     core_path = data_dir / "core.json"
     core_text = json.dumps(core, allow_nan=False, ensure_ascii=False, separators=(",", ":"))
@@ -539,6 +653,8 @@ def build_dashboard(
 
     return {
         "core_bytes": core_path.stat().st_size,
+        "validation_bytes": len(json.dumps(validation_summary, ensure_ascii=False, separators=(",", ":")).encode())
+        if validation_summary is not None else 0,
         "inspector_count": len(inspector_index),
         "grid_count": len(core["spatial_grids"]),
         "building_count": len(core["buildings_table"]),
@@ -568,7 +684,8 @@ def main(argv: list[str] | None = None) -> None:
     stats = build_dashboard(args.input_json, args.output_dir, args.boundary_geojson, args.communes_csv,
                             args.thermal_map_json)
     print(
-        f"Built dashboard in {args.output_dir}: core.json={stats['core_bytes'] / 1e6:.2f} MB, "
+        f"Built dashboard in {args.output_dir}: core.json={stats['core_bytes'] / 1e6:.2f} MB "
+        f"(validation summary {stats['validation_bytes'] / 1000:.1f} kB), "
         f"{stats['building_count']} buildings, {stats['grid_count']} spatial grids, "
         f"{stats['inspector_count']} deep inspectors.",
         flush=True,

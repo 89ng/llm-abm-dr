@@ -98,6 +98,51 @@ def test_wcc_emitter_and_cop_match_production():
     assert study.COP.cop_at(19.0, 24.0) == 5.5
 
 
+def test_weather_48h_mean_is_causal_and_wraps_year_boundary():
+    outdoor = np.arange(240, dtype=float)
+    weather = study.Weather((), outdoor, np.zeros(240), np.zeros((240, 3)), {})
+    expected = [np.mean(outdoor[(i - np.arange(192)) % len(outdoor)]) for i in range(len(outdoor))]
+    np.testing.assert_allclose(weather.outdoor_48h, expected, rtol=0, atol=1e-12)
+
+
+def test_heating_season_hysteresis_room_guard_and_output_mask():
+    limits = np.array([13., 13., 13., 14.])
+    air = np.array([19.29, 20.0, 19.3, 20.0])
+    on, active = study.heating_status(limits, np.array([False, True, False, False]), 13.0, 15.0, air)
+    np.testing.assert_array_equal(on, [False, True, False, True])
+    np.testing.assert_array_equal(active, [True, False, False, True])
+    on, active = study.heating_status(limits, on, 14.6, 18.0, air)
+    assert not on.any() and not active.any()
+    on, active = study.heating_status(limits, on, 12.4, 13.0, air)
+    assert on.all() and active.all()
+
+    stock = make_stock(4)
+    jitter = np.array([((study.stable_int("hg", row["egid"]) % 201) / 100 - 1) * 1.5
+                       for row in stock.rows])
+    np.testing.assert_allclose(stock.heating_limit_C, 15.5 + jitter, rtol=0, atol=0)
+    heat = study.heat_output(stock, air, 17.0, study.ALPHA, active_mask=np.array([True, False, False, True]))
+    assert np.all(heat[[0, 3]] > 0.0)
+    np.testing.assert_array_equal(heat[[1, 2]], 0.0)
+    np.testing.assert_array_equal(study.heat_output(stock, air, 17.0, study.ALPHA), 0.0)
+
+
+def test_heating_latch_replays_across_a_boundary_inside_hysteresis_band():
+    stock = make_stock(1)
+    outdoor = np.full(12, stock.heating_limit_C[0])
+    weather = study.Weather((), outdoor, np.zeros(12), np.zeros((12, 3)), {})
+    initial = study.ThermalState(np.full(1, 20.0), np.full(1, 20.0), np.ones(1, dtype=bool))
+    zeros = np.zeros((12, 1))
+    inputs = (zeros, zeros, zeros, np.ones((12, 1), dtype=int))
+    whole = study.simulate(stock, weather, study.Inputs(*inputs), 0, initial)
+    prefix = study.simulate(stock, weather, study.Inputs(*(value[:5] for value in inputs)), 0, initial)
+    suffix_inputs = study.Inputs(*(value[5:] for value in inputs))
+    suffix = study.simulate(stock, weather, suffix_inputs, 5, prefix.final)
+    assert prefix.final.heating_on[0]
+    assert study.baseline_replay_error(suffix.final, whole.final) < 1e-9
+    reset = study.simulate(stock, weather, suffix_inputs, 5, (prefix.final.air, prefix.final.mass))
+    assert reset.heat[0, 0] == 0.0 < suffix.heat[0, 0]
+
+
 def test_staggered_2h_restart_peak_is_lower_than_synchronized():
     n = 12
     stock = make_stock(n)
@@ -193,9 +238,11 @@ def test_24_building_dashboard_smoke(tmp_path, monkeypatch):
     assert data["meta"]["appliance_trajectories_per_season"] == {"winter": 160, "spring": 160}
     assert data["meta"]["annual_steps"] == 35040
     assert data["meta"]["annual_week_final_replay_max_error_K"] < 1e-9
+    assert max(data["meta"]["propagator_parity"].values()) < 1e-9
     annual = data["annual_baseline"]
     assert set(annual["monthly"]) == {str(m) for m in range(1, 13)}
     assert set(annual["seasonal"]) == {"winter", "spring", "summer", "autumn"}
+    assert annual["seasonal"]["winter"]["hp_cooling_mwh_e"] == 0.0
     assert sum(m["steps"] for m in annual["monthly"].values()) == 35040
     assert annual["total"]["pv_70"]["generation_mwh"] == pytest.approx(
         annual["total"]["pv_50"]["generation_mwh"] * 1.4)
@@ -237,6 +284,7 @@ def test_24_building_dashboard_smoke(tmp_path, monkeypatch):
     for record in inspector["weeks"].values():
         assert math.isfinite(record["initial_t_air_C"])
         assert math.isfinite(record["initial_t_mass_C"])
+        assert isinstance(record["initial_heating_on"], bool)
         for curves in record["arms"].values():
             assert {"t_air_C", "t_mass_C", "hp_elec_kw", "dh_th_kw", "non_hvac_kw",
                     "wet_kw", "pv_50_kw", "pv_70_kw", "occupied", "blinds_on"} <= curves.keys()

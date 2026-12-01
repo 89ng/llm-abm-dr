@@ -4,13 +4,14 @@ import csv
 import json
 import math
 from collections import Counter
+from pathlib import Path
 from statistics import mean, stdev
 
 import pytest
 
 from urban_energy.study.herus_sampler import (
-    STRATUM_FIELDS, assign_proxy_thermal_parameters, load_herus_population,
-    main, stratified_sample, validate_sample,
+    STRATUM_FIELDS, assign_proxy_thermal_parameters, effective_h_spec, era_per_dwelling_medians,
+    load_herus_population, main, stratified_sample, validate_sample,
 )
 
 
@@ -77,6 +78,54 @@ def test_proxy_thermal_parameters_are_complete_and_repeatable(population):
         assert row["cooling_enabled"] == (row["heatingSystem"] == "HeatPump")
         assert (row["cooling_capacity_W"] > 0) == row["cooling_enabled"]
         assert assign_proxy_thermal_parameters(row) == row
+
+
+@pytest.mark.parametrize(("raw", "state", "expected"), [
+    (2.05, "NotRenovated", 2.05), (2.05, "LR", 1.806), (2.05, "HR", 1.257),
+    (0.83, "LR", 0.83), (0.83, "HR", 0.83), (0.70, "HR", 0.83),
+    (0.70, "NotRenovated", 0.70),
+])
+def test_effective_h_spec(raw, state, expected):
+    assert effective_h_spec(raw, state) == pytest.approx(expected)
+
+
+def test_era_repair_uses_geometry_then_normal_inventory_medians(population):
+    building = dict(population[1], dwelling_count=2, heatingSystem="HeatPump", period="1961-1970",
+                    area_era_m2_observed=30.0, num_floors=2, area_footprint_m2=60.0,
+                    renovationState="HR", **{"class": "MFH"})
+    normal = [dict(building, period=period, area_era_m2_observed=area) for period, area in (
+        ("1961-1970", 100.0), ("1961-1970", 200.0), ("1961-1970", 42.0), ("1981-1985", 300.0),
+    )]
+    medians = era_per_dwelling_medians([building, *normal])
+    assert medians == {("MFH",): 100.0, ("MFH", "1961-1970"): 75.0, ("MFH", "1981-1985"): 150.0}
+    args = {"era_per_dw_medians": medians}
+    geom = assign_proxy_thermal_parameters(building, **args)
+    matched = assign_proxy_thermal_parameters(dict(building, num_floors=0), **args)
+    fallback = assign_proxy_thermal_parameters(dict(building, num_floors=0, period="unknown"), **args)
+    proxy = assign_proxy_thermal_parameters(dict(building, num_floors=0))
+    for repaired, expected_area, source in (
+        (geom, 102.0, "geom"), (matched, 150.0, "dwellings"),
+        (fallback, 200.0, "dwellings"), (proxy, 200.0, "dwellings"),
+    ):
+        assert repaired["area_source"] == f"building_inventory_era_repaired_{source}"
+        assert repaired["area_m2"] == pytest.approx(expected_area)
+        assert repaired["area_era_m2_raw"] == 30.0
+        assert repaired["dwelling_count"] == 2
+        assert repaired["cooling_capacity_W"] == pytest.approx(30.0 * expected_area)
+        raw_h = repaired["ua_W_K_unrenovated"] / repaired["area_m2"]
+        assert repaired["h_spec_W_m2K"] == effective_h_spec(raw_h, "HR")
+        assert repaired["h_out_W_K"] + repaired["h_out_mass_W_K"] == repaired["ua_W_K"]
+
+
+def test_regional_era_anomaly_preserves_all_28_dwellings():
+    root = Path(__file__).resolve().parents[2] / "HERUS_ABM_data"
+    population = load_herus_population(root)
+    row = next(row for row in population if row["egid"] == "SYNB_2041_WE_0004144")
+    repaired = assign_proxy_thermal_parameters(row, era_per_dw_medians=era_per_dwelling_medians(population))
+    assert repaired["dwelling_count"] == 28
+    assert repaired["area_era_m2_raw"] == pytest.approx(282.89342589256665)
+    assert repaired["area_m2"] == 3080.0
+    assert repaired["area_source"] == "building_inventory_era_repaired_dwellings"
 
 
 def test_cli_joins_one_snapshot_and_accepts_inventory_or_snapshot_override(tmp_path):
