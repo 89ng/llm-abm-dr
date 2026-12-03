@@ -73,6 +73,7 @@
     method: {
       housing: "MFH", setpoint: 20, season: "winter", wetHousing: "MFH",
       thermalLayer: "h_mean", tauGroup: "region_42k",
+      wetBasis: "stacked", wetMode: "direct", hvacMode: "direct_2h_staggered",
     },
   };
 
@@ -285,6 +286,9 @@
       ["method-wcc-tabs", "setpoint", renderWcc],
       ["method-tau-tabs", "tauGroup", renderTauComparison],
       ["method-day-tabs", "season", renderDrDay],
+      ["method-day-mode-tabs", "hvacMode", renderDrDay],
+      ["method-nonhvac-basis-tabs", "wetBasis", renderWetDay],
+      ["method-nonhvac-mode-tabs", "wetMode", renderWetDay],
       ["method-wet-tabs", "wetHousing", renderWetSurvey],
     ].forEach(([id, key, render]) => {
       const buttons = $$(`#${id} .seg-btn`);
@@ -314,19 +318,22 @@
     });
     $("#validation-ekz-day").addEventListener("change", () => renderValidationEkz(state.core.validation_summary));
 
-    // Layer 1 seg controls
-    $$("#tradeoff-metric-tabs .seg-btn").forEach((b) => b.addEventListener("click", () => {
-      $$("#tradeoff-metric-tabs .seg-btn").forEach((x) => x.classList.remove("active"));
-      b.classList.add("active");
-      state.tradeoffMode = b.dataset.mode;
-      renderOverviewTradeoff();
-    }));
-    $$("#sens-tabs .seg-btn").forEach((b) => b.addEventListener("click", () => {
-      $$("#sens-tabs .seg-btn").forEach((x) => x.classList.remove("active"));
-      b.classList.add("active");
-      state.sensMode = b.dataset.sens;
-      renderOverviewSensitivity();
-    }));
+    [
+      ["tradeoff-metric-tabs", "mode", "tradeoffMode", renderOverviewTradeoff],
+      ["sens-tabs", "sens", "sensMode", renderOverviewSensitivity],
+    ].forEach(([id, dataKey, stateKey, render]) => {
+      const buttons = $$(`#${id} .seg-btn`);
+      for (const button of buttons) {
+        button.addEventListener("click", () => {
+          state[stateKey] = button.dataset[dataKey];
+          for (const other of buttons) {
+            other.classList.toggle("active", other === button);
+            other.setAttribute("aria-pressed", String(other === button));
+          }
+          render();
+        });
+      }
+    });
 
     // Layer 2 spatial controls
     $("#ctrl-spatial-layer").addEventListener("change", (e) => {
@@ -439,7 +446,8 @@
     const rampComparison = state.arm === "direct_2h_staggered" && syncRamp > 0
       ? t(" · 较同步 2h {0}%", " · {0}% vs. direct 2h sync", fmtSign((ramp / syncRamp - 1) * 100, 0)) : "";
 
-    const comfort = cur.comfort.all;
+    const comfort = cur.comfort?.all ?? {};
+    const baselineComfort = base.comfort?.all ?? {};
     const coldAll = comfort.occupied_cold_dwelling_K_h_per_dwelling_day;
     const viol = cur.willingness_violations.share_any_violation;
 
@@ -464,8 +472,8 @@
         <div class="kpi-val">${fmt(isSummer ? comfort[HOT28] : coldAll, 2)}<small>${t("K·h/户·日", "K·h/dw·d")}</small></div>
         <div class="kpi-sub">${
           isSummer
-            ? `${t("全城最高室温", "Highest indoor temperature")} <strong>${fmt(comfort.maximum_t_air_C, 1)}°C</strong>${t("（基准 {0}°C）", " (baseline {0}°C)", fmt(base.comfort.all.maximum_t_air_C, 1))}`
-            : `${t("全城最低室温", "Lowest indoor temperature")} <strong>${fmt(cur.comfort.all.minimum_t_air_C, 1)}°C</strong>${t("（基准 {0}°C）", " (baseline {0}°C)", fmt(base.comfort.all.minimum_t_air_C, 1))}<br>${t("在室均温 {0}°C", "Mean while occupied {0}°C", fmt(cur.comfort.all.occupied_mean_t_air_C, 2))}`
+            ? `${t("全城最高室温", "Highest indoor temperature")} <strong>${fmt(comfort.maximum_t_air_C, 1)}°C</strong>${t("（基准 {0}°C）", " (baseline {0}°C)", fmt(baselineComfort.maximum_t_air_C, 1))}`
+            : `${t("全城最低室温", "Lowest indoor temperature")} <strong>${fmt(comfort.minimum_t_air_C, 1)}°C</strong>${t("（基准 {0}°C）", " (baseline {0}°C)", fmt(baselineComfort.minimum_t_air_C, 1))}<br>${t("在室均温 {0}°C", "Mean while occupied {0}°C", fmt(comfort.occupied_mean_t_air_C, 2))}`
         }</div>
       </div>
       <div class="kpi-card">
@@ -480,158 +488,118 @@
     renderOverviewScorecard();
   }
 
+  const COLD19 = "occupied_cold_dwelling_K_h_per_dwelling_day";
+  const powerTitle = () => t("功率 (MWₑ)", "Power (MWₑ)");
+  const energyTitle = () => t("电量 (MWh)", "Energy (MWh)");
+  const coldTitle = () => t("冷暴露 (K·h/户·日)", "Cold exposure (K·h/dw·d)");
+  const toUnits = (value, factor) => Number.isFinite(value) ? value * factor : NaN;
+  const barSeries = (id, name, color, unit, get, { axis = "left", comfort = false } = {}) =>
+    barMark({ id, name, color, unit, get, axis, comfort, format: (v) => fmt(v, comfort ? 2 : 1) });
+
   function renderOverviewTradeoff() {
     const box = $("#chart-overview-tradeoff");
-    const wk = state.core.weeks[state.week];
     const mode = state.tradeoffMode;
+    const summer = state.week === "summer";
+    const kpis = (week, arm) => state.core.weeks[week].arms[arm].kpis;
+    const power = (id, name, color, field) =>
+      barSeries(id, name, color, "MWₑ", (arm, week) => kpis(week, arm).HeatPump[field]);
+    const pvShare = (id, name, color, field) =>
+      barSeries(id, name, color, "%", (arm, week) => toUnits(kpis(week, arm).pv_50[field], 100));
+    const exposureName = summer ? t("过热 >28°C", "Overheating >28°C") : t("冷暴露 <19°C", "Cold exposure <19°C");
+    const conflictName = t("意愿/容忍度违背率", "Willingness / tolerance conflicts");
 
-    let series = [];
+    let series, left, right;
     if (mode === "grid") {
+      left = { title: powerTitle() };
       series = [
-        { key: "evPk",  name: t("晚高峰热泵峰值 (17–22h)", "Heat pump evening peak (17–22h)"), color: "#0b6e72", get: (a) => wk.arms[a].kpis.HeatPump.evening_peak_mw_e },
-        { key: "rstPk", name: t("重启窗口峰值 (MWₑ)", "Peak at restart (MWₑ)"),      color: "#b87a1c", get: (a) => wk.arms[a].kpis.HeatPump.restart_peak_mw_e },
-        { key: "ramp",  name: t("最大 15min 爬坡冲击", "Largest 15-minute ramp"),     color: "#b54826", get: (a) => wk.arms[a].kpis.HeatPump.restart_max_15min_ramp_mw_e },
+        power("evPk", t("晚高峰热泵峰值 (17–22h)", "Heat pump evening peak (17–22h)"), "#0b6e72", "evening_peak_mw_e"),
+        power("rstPk", t("重启窗口峰值", "Peak at restart"), "#b87a1c", "restart_peak_mw_e"),
+        power("ramp", t("最大 15min 爬坡冲击", "Largest 15-minute ramp"), "#b54826", "restart_max_15min_ramp_mw_e"),
       ];
     } else if (mode === "pv") {
+      left = { title: t("光伏消纳率 (%)", "PV share (%)"), max: 100 };
+      right = { title: t("新增消纳 ΔE (MWh)", "Added PV ΔE (MWh)"), color: "#b87a1c" };
       series = [
-        { key: "privSc", name: t("单体光伏自用率 (%)", "Building PV self-consumption (%)"), color: "#5a6f72", get: (a) => wk.arms[a].kpis.pv_50.private_self_consumption * 100 },
-        { key: "regSc",  name: t("区域光伏消纳率 (%)", "Regional PV use (%)"), color: "#0b6e72", get: (a) => wk.arms[a].kpis.pv_50.regional_self_consumption * 100 },
-        { key: "dE",     name: t("区域新增消纳 ΔE (×0.2 MWh)", "Added regional PV use ΔE (×0.2 MWh)"), color: "#b87a1c", get: (a) => Math.max(0, wk.arms[a].kpis.pv_50.delta_E_reg_mwh * 0.2), raw: (a) => wk.arms[a].kpis.pv_50.delta_E_reg_mwh },
+        pvShare("privSc", t("单体光伏自用率", "Building PV self-consumption"), "#5a6f72", "private_self_consumption"),
+        pvShare("regSc", t("区域光伏消纳率", "Regional PV use"), "#0b6e72", "regional_self_consumption"),
+        barSeries("dE", t("区域新增消纳 ΔE", "Added regional PV use ΔE"), right.color, "MWh",
+          (arm, week) => kpis(week, arm).pv_50.delta_E_reg_mwh, { axis: "right" }),
       ];
     } else {
-      const isSummer = state.week === "summer";
+      left = { title: `${conflictName} (%)`, max: 100 };
+      right = { title: summer ? `${exposureName} (${comfortUnit()})` : coldTitle(), color: "#b54826" };
       series = [
-        { key: "viol", name: t("意愿/容忍度违背率 (%)", "Willingness or tolerance conflicts (%)"), color: "#864a3d", get: (a) => wk.arms[a].kpis.willingness_violations.share_any_violation * 100 },
-        { key: "comf", name: isSummer ? t("过热 >28°C ×10 (K·h/户·日)", "Overheating >28°C ×10 (K·h/dw·d)") : t("冷暴露 <19°C ×10 (K·h/户·日)", "Cold exposure <19°C ×10 (K·h/dw·d)"), color: "#b54826",
-          get: (a) => (isSummer ? wk.arms[a].kpis.comfort.all[HOT28] : wk.arms[a].kpis.comfort.all.occupied_cold_dwelling_K_h_per_dwelling_day) * 10 || 0,
-          raw: (a) => isSummer ? wk.arms[a].kpis.comfort.all[HOT28] : wk.arms[a].kpis.comfort.all.occupied_cold_dwelling_K_h_per_dwelling_day },
-        { key: "wet",  name: t("湿家电转移量 (×0.3 MWh)", "Wet-appliance energy shifted (×0.3 MWh)"), color: "#4d785e", get: (a) => (wk.arms[a].kpis.appliances.wet_kwh_shifted / 1000) * 0.3, raw: (a) => wk.arms[a].kpis.appliances.wet_kwh_shifted / 1000 },
+        barSeries("viol", conflictName, "#864a3d", "%", (arm, week) =>
+          toUnits(kpis(week, arm).willingness_violations.share_any_violation, 100)),
+        barSeries("comf", exposureName, right.color, comfortUnit(), (arm, week) =>
+          kpis(week, arm).comfort?.all?.[week === "summer" ? HOT28 : COLD19], { axis: "right", comfort: true }),
       ];
     }
-
-    const W = 680, H = 272, M = { t: 20, r: 20, b: 42, l: 54 };
-    const cw = W - M.l - M.r, ch = H - M.t - M.b;
-    const allVals = ARMS.flatMap((a) => series.map((s) => s.get(a)));
-    const yMax = niceMax(Math.max(...allVals, 1) * 1.12, 10);
-    const yScale = (v) => M.t + ch - (Math.max(0, v) / yMax) * ch;
-
-    box.innerHTML = "";
-    const svg = svgEl("svg", { viewBox: `0 0 ${W} ${H}` });
-    const tip = makeTooltip(box);
-
-    appendChartLegend(box, series);
-
-    // Y grid
-    for (let k = 0; k <= 4; k++) {
-      const val = (yMax * k) / 4;
-      const y = yScale(val);
-      svg.appendChild(svgEl("line", { x1: M.l, y1: y, x2: W - M.r, y2: y, stroke: k === 0 ? "#8da09d" : "#e5ece9", "stroke-width": 1 }));
-      svg.appendChild(svgEl("text", { x: M.l - 8, y: y + 4, "text-anchor": "end", fill: "#5a6f72" }, fmt(val, yMax < 10 ? 1 : 0)));
-    }
-
-    const groupW = cw / ARMS.length;
-    const barW = Math.min(24, (groupW - 24) / series.length);
-
-    ARMS.forEach((arm, gi) => {
-      const cx = M.l + gi * groupW + groupW / 2;
-      const isSelected = arm === state.arm;
-      const bg = svgEl("rect", {
-        x: M.l + gi * groupW + 5, y: M.t, width: groupW - 10, height: ch, rx: 6,
-        fill: isSelected ? "#e4f2f2" : "transparent",
-        stroke: isSelected ? "#0b6e72" : "transparent",
-        "stroke-width": 1.2,
-        style: "cursor:pointer",
-      });
-      bg.addEventListener("click", () => {
+    const labels = [
+      t(["基准", "无干预"], ["Baseline", "(No DR)"]),
+      t(["自愿双窗口"], ["Voluntary DR"]),
+      t(["直控 2h", "同步"], ["Direct 2h", "(Sync)"]),
+      t(["直控 2h", "错峰"], ["Direct 2h", "(Staggered)"]),
+      t(["直控 5h", "停机"], ["Direct 5h", "Stop"]),
+    ];
+    drawGroupedMiniBars(box, {
+      W: 680, H: 304, minWidth: 600, cats: ARMS, labels, series, left, right,
+      accessibleName: `${left.title}${right ? ` / ${right.title}` : ""}`,
+      domainValues: (s) => Object.keys(state.core.weeks).flatMap((week) => ARMS.map((arm) => s.get(arm, week))),
+      frameValue: (s, arm) => s.get(arm, state.week),
+      selected: state.arm,
+      select: (arm) => {
         state.arm = arm;
         $("#ctrl-arm").value = arm;
         renderOverview();
-      });
-      svg.appendChild(bg);
-
-      const startX = cx - (series.length * (barW + 4) - 4) / 2;
-      series.forEach((s, si) => {
-        const val = s.get(arm);
-        const y = yScale(val);
-        const h = Math.max(1, M.t + ch - y);
-        const bx = startX + si * (barW + 4);
-        const rect = svgEl("rect", { x: bx, y, width: barW, height: h, rx: 3, fill: s.color, opacity: isSelected ? 1 : 0.84, style: "cursor:pointer" });
-        const showTip = (ev) => {
-          const rows = series.map((ss) => {
-            const rv = ss.raw ? ss.raw(arm) : ss.get(arm);
-            const u = mode === "grid" ? "MWₑ" : (ss.key === "dE" ? "MWh" : ss.key === "wet" ? "MWh" : ss.key === "comf" ? t("K·h/户·日", "K·h/dw·d") : "%");
-            return `<div class="tt-row"><span><i class="tt-dot" style="background:${ss.color}"></i>${esc(ss.name.split(" (")[0])}</span><strong>${fmt(rv, 2)} ${u}</strong></div>`;
-          }).join("");
-          tip.innerHTML = `<div class="tt-title">${esc(ARM_META[arm].label)} · ${esc(WEEK_LABELS[state.week])}</div>${rows}`;
-          positionTooltip(box, tip, ev.clientX, ev.clientY);
-        };
-        rect.addEventListener("mousemove", showTip);
-        rect.addEventListener("mouseleave", () => { tip.hidden = true; });
-        rect.addEventListener("click", () => {
-          state.arm = arm;
-          $("#ctrl-arm").value = arm;
-          renderOverview();
-        });
-        svg.appendChild(rect);
-        const labelVal = s.raw ? s.raw(arm) : val;
-        if (h > 14 || labelVal > 0.05) {
-          svg.appendChild(svgEl("text", {
-            x: bx + barW / 2, y: y - 4, "text-anchor": "middle", fill: "#364c4e", "font-weight": 650,
-          }, mode === "social" && s.key === "comf" ? fmt(labelVal, 2) : fmt(labelVal, labelVal >= 100 ? 0 : 1)));
-        }
-      });
-
-      const label = svgEl("text", {
-        x: cx, y: H - 22, "text-anchor": "middle",
-        fill: isSelected ? "#0b6e72" : "#3a5153", "font-weight": isSelected ? 700 : 600,
-      });
-      ARM_META[arm].label.split(/ (?=\()/).forEach((line, i) => {
-        label.appendChild(svgEl("tspan", { x: cx, dy: i ? 14 : 0 }, line));
-      });
-      svg.appendChild(label);
+      },
     });
-
-    box.appendChild(svg);
+    if (mode === "social") {
+      const note = document.createElement("p");
+      note.className = "sub tradeoff-note";
+      note.textContent = t("各机制的湿家电移峰电量（MWh）见下方对比表。", "The scorecard below gives wet-appliance energy shifted in MWh for every case.");
+      box.appendChild(note);
+    }
   }
 
   function renderOverviewSensitivity() {
     const box = $("#chart-overview-sensitivity");
     const sum = $("#sens-summary");
     const sens = state.core.sensitivities;
-    const W = 540, H = 250, M = { t: 28, r: 20, b: 44, l: 50 };
-    const cw = W - M.l - M.r, ch = H - M.t - M.b;
-    box.innerHTML = "";
-    const svg = svgEl("svg", { viewBox: `0 0 ${W} ${H}` });
-    const tip = makeTooltip(box);
+    const size = { W: 540, H: 288, minWidth: 480 };
 
     if (state.sensMode === "alpha") {
-      const alphas = ["0.0", "0.25", "1.0"];
-      const labels = [t("α = 0.0 (纯气候补偿)", "α = 0.0 (open-loop)"), t("α = 0.25 (主基准)", "α = 0.25 (baseline)"), t("α = 1.0 (全温控阀)", "α = 1.0 (full TRV)")];
+      const cats = ["0.0", "0.25", "1.0"];
+      const labels = [t(["α = 0.0", "纯气候补偿"], ["α = 0.0", "(open-loop)"]),
+        t(["α = 0.25", "主基准"], ["α = 0.25", "(baseline)"]), t(["α = 1.0", "全温控阀"], ["α = 1.0", "(full TRV)"])];
+      const cold = (alpha, arm) => sens.alpha_winter[alpha][arm].comfort.all?.[COLD19];
+      const restart = (alpha) => sens.alpha_winter[alpha].direct_5h.HeatPump.restart_peak_mw_e;
+      const right = { title: t("5h 重启峰值 (MWₑ)", "5h restart peak (MWₑ)"), color: "#0b6e72" };
       const series = [
-        { name: t("5h 停机冷暴露 (K·h/户·日)", "5h stop cold exposure (K·h/dw·d)"), color: "#b54826", get: (a) => sens.alpha_winter[a].direct_5h.comfort.all.occupied_cold_dwelling_K_h_per_dwelling_day },
-        { name: t("2h 错峰冷暴露 (K·h/户·日)", "Staggered 2h cold exposure (K·h/dw·d)"), color: "#b87a1c", get: (a) => sens.alpha_winter[a].direct_2h_staggered.comfort.all.occupied_cold_dwelling_K_h_per_dwelling_day },
-        { name: t("5h 重启峰值 (÷5 MWₑ)", "5h restart peak (÷5 MWₑ)"),      color: "#0b6e72", get: (a) => sens.alpha_winter[a].direct_5h.HeatPump.restart_peak_mw_e / 5, raw: (a) => sens.alpha_winter[a].direct_5h.HeatPump.restart_peak_mw_e },
+        barSeries("5h-cold", t("5h 停机冷暴露", "5h stop cold exposure"), "#b54826", comfortUnit(), (a) => cold(a, "direct_5h"), { comfort: true }),
+        barSeries("2h-cold", t("2h 错峰冷暴露", "Staggered 2h cold exposure"), "#b87a1c", comfortUnit(), (a) => cold(a, "direct_2h_staggered"), { comfort: true }),
+        barSeries("restart", t("5h 重启峰值", "5h restart peak"), right.color, "MWₑ", restart, { axis: "right" }),
       ];
-      drawGroupedMiniBars(svg, box, tip, W, H, M, cw, ch, alphas, labels, series, (a, s) => s.raw ? `${fmt(s.raw(a), 2)} MWₑ` : t("{0} K·h/户·日", "{0} K·h/dw·d", fmt(s.get(a), 2)));
-      const c0 = sens.alpha_winter["0.0"].direct_5h.comfort.all.occupied_cold_dwelling_K_h_per_dwelling_day;
-      const c25 = sens.alpha_winter["0.25"].direct_5h.comfort.all.occupied_cold_dwelling_K_h_per_dwelling_day;
-      const c1 = sens.alpha_winter["1.0"].direct_5h.comfort.all.occupied_cold_dwelling_K_h_per_dwelling_day;
-      const r0 = sens.alpha_winter["0.0"].direct_5h.HeatPump.restart_peak_mw_e;
-      const r1 = sens.alpha_winter["1.0"].direct_5h.HeatPump.restart_peak_mw_e;
+      drawGroupedMiniBars(box, { ...size, cats, labels, series, left: { title: coldTitle() }, right,
+        accessibleName: t("温控反馈 α", "Room feedback α") });
       sum.textContent = t(
         "室温反馈 α 从 0 提高至 0.25 和 1.0 时，5h 停机冷暴露从 {0} 降至 {1} 和 {2} {3}，22:00 重启峰值从 {4} 升至 {5} MWₑ。",
         "As α rises from 0 to 0.25 and 1.0, cold exposure after a 5h stop falls from {0} to {1} and {2} {3}. The 22:00 restart peak rises from {4} to {5} MWₑ.",
-        fmt(c0, 2), fmt(c25, 2), fmt(c1, 2), comfortUnit(), fmt(r0, 1), fmt(r1, 1));
+        ...cats.map((a) => fmt(cold(a, "direct_5h"), 2)), comfortUnit(), fmt(restart("0.0"), 1), fmt(restart("1.0"), 1));
     } else {
       const ws = sens.weekend_spring;
       const cats = ["voluntary_dual", "direct_2h_staggered"];
-      const labels = [t("自愿双窗口", "Voluntary DR"), t("直接控制 2h 错峰", "Direct 2h (Staggered)")];
+      const labels = [t(["自愿双窗口"], ["Voluntary DR"]), t(["直接控制 2h 错峰"], ["Direct 2h (Staggered)"])];
       const series = [
-        { name: t("关闭周末在家 · 日间湿家电转移 (MWh)", "Without weekend correction · daytime shifting (MWh)"), color: "#5a6f72", get: (c) => ws.false[c].appliances.daytime_pv_wet_kwh_shifted / 1000 },
-        { name: t("开启周末在家 · 日间湿家电转移 (MWh)", "With weekend correction · daytime shifting (MWh)"), color: "#0b6e72", get: (c) => ws.true[c].appliances.daytime_pv_wet_kwh_shifted / 1000 },
-        { name: t("区域光伏新增吸收 (MWh)", "Added regional PV use (MWh)"),             color: "#b87a1c", get: (c) => ws.true[c].appliances.daytime_regional_wet_pv_gain_kwh / 1000 },
+        barSeries("without", t("关闭周末在家 · 日间湿家电转移", "Without weekend correction · daytime shifting"), "#5a6f72", "MWh",
+          (c) => toUnits(ws.false[c].appliances.daytime_pv_wet_kwh_shifted, 0.001)),
+        barSeries("with", t("开启周末在家 · 日间湿家电转移", "With weekend correction · daytime shifting"), "#0b6e72", "MWh",
+          (c) => toUnits(ws.true[c].appliances.daytime_pv_wet_kwh_shifted, 0.001)),
+        barSeries("gain", t("区域光伏新增吸收", "Added regional PV use"), "#b87a1c", "MWh",
+          (c) => toUnits(ws.true[c].appliances.daytime_regional_wet_pv_gain_kwh, 0.001)),
       ];
-      drawGroupedMiniBars(svg, box, tip, W, H, M, cw, ch, cats, labels, series, (c, s) => `${fmt(s.get(c), 2)} MWh`);
+      drawGroupedMiniBars(box, { ...size, cats, labels, series, left: { title: energyTitle() },
+        accessibleName: t("周末在家情景", "Weekend daytime presence") });
       const d = ws.enabled_minus_disabled.direct_2h_staggered;
       sum.textContent = t(
         "春季校正周末白日在家后，直控日间湿家电转移增加 {0} MWh，区域光伏消纳增加 {1} MWh，单体光伏自用增加 {2} MWh。",
@@ -639,53 +607,174 @@
         fmtSign(d.daytime_pv_wet_kwh_shifted / 1000, 2), fmtSign(d.daytime_regional_wet_pv_gain_kwh / 1000, 2),
         fmtSign(d.daytime_private_wet_pv_gain_kwh / 1000, 2));
     }
-    box.appendChild(svg);
   }
 
-  function drawGroupedMiniBars(svg, box, tip, W, H, M, cw, ch, cats, labels, series, fmtTip) {
-    const vals = cats.flatMap((c) => series.map((s) => s.get(c)));
-    const yMax = niceMax(Math.max(...vals, 1) * 1.15, 1);
-    appendChartLegend(box, series);
-    const ys = (v) => M.t + ch - (Math.max(0, v) / yMax) * ch;
+  function drawAxisTitle(svg, x, y, title, side, fill = "#5a6f72") {
+    const angle = side === "left" ? -90 : 90;
+    svg.appendChild(svgEl("text", {
+      x, y, fill, transform: `rotate(${angle} ${x} ${y})`, "text-anchor": "middle",
+      class: "axis-title", "data-axis": side,
+    }, title));
+  }
 
-    for (let k = 0; k <= 4; k++) {
-      const val = (yMax * k) / 4;
-      const y = ys(val);
-      svg.appendChild(svgEl("line", { x1: M.l, y1: y, x2: W - M.r, y2: y, stroke: k === 0 ? "#8da09d" : "#e5ece9" }));
-      svg.appendChild(svgEl("text", { x: M.l - 7, y: y + 4, "text-anchor": "end", fill: "#5a6f72" }, fmt(val, yMax < 10 ? 1 : 0)));
+  function drawBarAxes(svg, W, H, M, left, right) {
+    const bottom = H - M.b;
+    const end = W - M.r;
+    const extra = right?.negativeIntervals ?? 0;
+    const interval = (bottom - M.t) / (4 + extra);
+    const zero = M.t + 4 * interval;
+    const colors = { left: "#5a6f72", right: right?.color };
+    for (let i = -extra; i <= 4; i++) {
+      const y = zero - i * interval;
+      svg.appendChild(svgEl("line", {
+        x1: M.l, x2: end, y1: y, y2: y, stroke: i === 0 ? "#8da09d" : "#e5ece9",
+      }));
+      const tick = (axis, side) => {
+        const onLeft = side === "left";
+        const value = i === 0 ? 0 : i * axis.max / 4;
+        svg.appendChild(svgEl("text", {
+          x: onLeft ? M.l - 8 : end + 8, y: y + 4, fill: colors[side], "data-tick": side,
+          "text-anchor": onLeft ? "end" : "start",
+        }, value.toLocaleString("en-US", { maximumFractionDigits: 8 })));
+      };
+      if (i >= 0) tick(left, "left");
+      if (right) tick(right, "right");
+    }
+    const middle = (M.t + bottom) / 2;
+    drawAxisTitle(svg, 15, middle, left.title, "left");
+    if (right) {
+      svg.appendChild(svgEl("line", { x1: end, x2: end, y1: M.t, y2: bottom, stroke: right.color }));
+      drawAxisTitle(svg, W - 15, middle, right.title, "right", right.color);
+    }
+    return {
+      zero, left: (value) => zero - value * (4 * interval) / left.max,
+      right: right && ((value) => zero - value * (4 * interval) / right.max),
+    };
+  }
+
+  function axisQualified(series, right) {
+    return right ? series.map((s) => ({
+      ...s, name: s.name + (s.axis === "right" ? t(" (右轴)", " (Right axis)") : t(" (左轴)", " (Left axis)")),
+    })) : series;
+  }
+
+  function placeBarLabels(svg, labels, W, H) {
+    const placed = [];
+    const overlaps = (a, b) => a.x < b.x + b.width + 2 && a.x + a.width + 2 > b.x
+      && a.y < b.y + b.height && a.y + a.height > b.y;
+    for (const { x, tipY, negative, text } of labels) {
+      const y = tipY + (negative ? 13 : -5);
+      const label = svgEl("text", { x, y, class: "bar-value", "text-anchor": "middle" }, text);
+      svg.appendChild(label);
+      let bounds = label.getBBox?.();
+      if (!bounds || !bounds.width) {
+        const width = text.length * 7;
+        bounds = { x: x - width / 2, y: y - 10, width, height: 12 };
+      }
+      for (const offset of [0, negative ? 14 : -14]) {
+        const candidate = { x: bounds.x, y: bounds.y + offset, width: bounds.width, height: bounds.height };
+        if (candidate.x >= 0 && candidate.x + candidate.width <= W && candidate.y >= 0
+          && candidate.y + candidate.height <= H && !placed.some((other) => overlaps(candidate, other))) {
+          label.setAttribute("y", y + offset);
+          placed.push(candidate);
+          break;
+        }
+        if (offset) label.setAttribute("visibility", "hidden");
+      }
+    }
+  }
+
+  function drawGroupedMiniBars(box, {
+    W, H, minWidth, cats, labels, series, left, right, accessibleName,
+    frameValue = (item, cat) => item.get(cat), domainValues = (item) => cats.map((cat) => item.get(cat)),
+    selected, select,
+  }) {
+    const M = { t: 26, b: 54, l: 66, r: right ? 66 : 18 };
+    const groupWidth = (W - M.l - M.r) / cats.length;
+    const plotHeight = H - M.t - M.b;
+    const groups = cats.map((cat, i) => ({ cat, label: labels[i], x: M.l + groupWidth * i }));
+    const values = (side) => series.filter((s) => s.axis === side).flatMap(domainValues).filter(Number.isFinite);
+    left = { ...left, max: left.max ?? niceMax(Math.max(0, ...values("left")) * 1.10, 0.1) };
+    if (right) {
+      const rightValues = values("right");
+      const min = Math.min(0, ...rightValues);
+      const max = niceMax((Math.max(0, ...rightValues) || -min) * 1.10, 0.1);
+      right = { ...right, max, negativeIntervals: Math.ceil(-min / (max / 4)) };
     }
 
-    const gw = cw / cats.length;
-    const bw = Math.min(26, (gw - 26) / series.length);
-    cats.forEach((cat, ci) => {
-      const cx = M.l + ci * gw + gw / 2;
-      const sx = cx - (series.length * (bw + 4) - 4) / 2;
-      series.forEach((s, si) => {
-        const val = s.get(cat);
-        const y = ys(val);
-        const h = Math.max(1, M.t + ch - y);
-        const bx = sx + si * (bw + 4);
-        const r = svgEl("rect", { x: bx, y, width: bw, height: h, rx: 3, fill: s.color });
-        r.addEventListener("mousemove", (ev) => {
-          const rows = series.map((ss) => `<div class="tt-row"><span><i class="tt-dot" style="background:${ss.color}"></i>${esc(ss.name)}</span><strong>${esc(fmtTip(cat, ss))}</strong></div>`).join("");
-          tip.innerHTML = `<div class="tt-title">${esc(labels[ci])}</div>${rows}`;
-          positionTooltip(box, tip, ev.clientX, ev.clientY);
-        });
-        r.addEventListener("mouseleave", () => { tip.hidden = true; });
-        svg.appendChild(r);
-        svg.appendChild(svgEl("text", { x: bx + bw / 2, y: y - 3, "text-anchor": "middle", fill: "#364c4e", "font-weight": 650 }, fmt(s.raw ? s.raw(cat) : val, (s.raw ? s.raw(cat) : val) >= 100 ? 0 : 1)));
-      });
-      svg.appendChild(svgEl("text", { x: cx, y: H - 14, "text-anchor": "middle", fill: "#3a5153", "font-weight": 650 }, labels[ci]));
-    });
-  }
-
-  function appendChartLegend(box, series) {
+    const svg = svgEl("svg", { viewBox: `0 0 ${W} ${H}`, role: "group", "aria-label": accessibleName });
+    svg.style.minWidth = `${minWidth}px`;
+    const scroller = document.createElement("div");
+    scroller.className = "chart-plot-scroll";
+    scroller.appendChild(svg);
+    box.replaceChildren(scroller);
     const legend = document.createElement("div");
     legend.className = "legend-row";
-    legend.innerHTML = series.map(({ name, color }) =>
-      `<span><i class="sw" style="background:${color}"></i>${esc(name)}</span>`
-    ).join("");
     box.appendChild(legend);
+    renderLegend(legend, axisQualified(series, right));
+    const tip = makeTooltip(box);
+    for (const { cat, x } of groups) {
+      if (cat === selected) svg.appendChild(svgEl("rect", {
+        x: x + 5, y: M.t, width: groupWidth - 10, height: plotHeight, rx: 6, fill: "#e4f2f2",
+        stroke: "#0b6e72", "stroke-width": 1.2, "data-selected": cat,
+      }));
+    }
+    const scales = drawBarAxes(svg, W, H, M, left, right);
+    const barWidth = Math.min(26, (groupWidth - 20) / series.length);
+    const valueLabels = [];
+    for (const { cat, label, x } of groups) {
+      const cx = x + groupWidth / 2;
+      const title = label.join(" ");
+      const group = svgEl("g", { class: select ? "bar-group selectable" : "bar-group", tabindex: 0,
+        role: select ? "button" : "group", "aria-label": title,
+        ...(select ? { "aria-pressed": String(cat === selected), "data-arm": cat } : {}) });
+      group.appendChild(svgEl("rect", { x, y: M.t, width: groupWidth, height: plotHeight, fill: "transparent" }));
+      const spokenValues = [];
+      const rows = series.map((s, i) => {
+        const value = frameValue(s, cat);
+        const finite = Number.isFinite(value);
+        if (finite) {
+          const bx = cx - (series.length * (barWidth + 4) - 4) / 2 + i * (barWidth + 4);
+          const y = scales[s.axis](value);
+          group.appendChild(svgEl("rect", {
+            x: bx, y: Math.min(y, scales.zero), width: barWidth, height: Math.abs(y - scales.zero),
+            fill: s.fill, "data-series": s.id,
+          }));
+          valueLabels.push({ x: bx + barWidth / 2, tipY: y, negative: value < 0,
+            text: s.comfort && value > 0 && value < 0.005 ? "<0.01" : s.format(value) });
+        }
+        const exact = finite ? `${value.toLocaleString("en-US", { maximumFractionDigits: 15, minimumFractionDigits: s.comfort ? 2 : 0 })}${s.unit === "%" ? "" : " "}${s.unit}` : "—";
+        spokenValues.push(`${s.name} ${exact}`);
+        return `<div class="tt-row"><span><i class="tt-dot" style="background:${s.fill}"></i>${esc(s.name)}</span><strong>${esc(exact)}</strong></div>`;
+      });
+      group.setAttribute("aria-label", [title, ...spokenValues].join(". "));
+      label.forEach((line, i) => group.appendChild(svgEl("text", {
+        x: cx, y: H - 30 + i * 15, "text-anchor": "middle", fill: "#3a5153", "font-weight": 650, class: "bar-category",
+      }, line)));
+      const show = (mark) => {
+        const bounds = mark.getBoundingClientRect();
+        const visible = scroller.getBoundingClientRect();
+        const anchorX = Math.max(visible.left, Math.min(visible.left + visible.width, bounds.left + bounds.width / 2));
+        tip.innerHTML = `<div class="tt-title">${esc(title)}</div>${rows.join("")}`;
+        positionTooltip(box, tip, anchorX, bounds.top);
+      };
+      group.addEventListener("pointermove", (event) => show(event.target));
+      group.addEventListener("focus", () => show(group));
+      group.addEventListener("pointerleave", () => { if (document.activeElement !== group) tip.hidden = true; });
+      group.addEventListener("blur", () => { tip.hidden = true; });
+      if (select) {
+        group.addEventListener("click", () => select(cat));
+        group.addEventListener("keydown", (event) => {
+          if (event.key !== "Enter" && event.key !== " ") return;
+          event.preventDefault();
+          select(cat);
+          box.querySelector(`[data-arm="${cat}"]`)?.focus();
+        });
+      }
+      svg.appendChild(group);
+    }
+    scroller.addEventListener("scroll", () => { tip.hidden = true; });
+    placeBarLabels(svg, valueLabels, W, H - 46);
   }
 
   function renderOverviewScorecard() {
@@ -704,8 +793,8 @@
           <td>${fmt(k.DistrictHeating.evening_peak_mw_th, 2)}</td>
           <td>${fmtSign(pv.delta_E_reg_mwh, 1)}</td>
           <td>${fmtPct(pv.regional_self_consumption)} / ${fmtPct(pv.private_self_consumption)}</td>
-          <td>${fmt(k.comfort.all.occupied_cold_dwelling_K_h_per_dwelling_day, 2)}</td>
-          <td><strong>${fmt(k.comfort.all[HOT28], 2)}</strong></td>
+          <td>${fmt(k.comfort?.all?.[COLD19], 2)}</td>
+          <td><strong>${fmt(k.comfort?.all?.[HOT28], 2)}</strong></td>
           <td>${fmt(k.appliances.wet_kwh_shifted / 1000, 1)}</td>
           <td>${fmtPct(k.willingness_violations.share_any_violation, 1)}</td>
         </tr>
@@ -1140,14 +1229,20 @@
     const monthly = state.core.annual_baseline.monthly;
     const total = state.core.annual_baseline.total;
     const months = Array.from({ length: 12 }, (_, i) => String(i + 1));
-    const W = 600, H = 310, M = { t: 30, r: 22, b: 40, l: 52 };
+    const electric = state.annualMode === "electric";
+    const W = 600, H = 310, M = { t: 26, r: electric ? 22 : 66, b: 40, l: 66 };
     const cw = W - M.l - M.r, ch = H - M.t - M.b;
 
-    box.innerHTML = "";
-    const svg = svgEl("svg", { viewBox: `0 0 ${W} ${H}` });
+    box.replaceChildren();
+    const svg = svgEl("svg", { viewBox: `0 0 ${W} ${H}`, role: "img",
+      "aria-label": electric ? t("月度用电与光伏", "Monthly electricity and PV") : t("月度供热与热泵用电", "Monthly heat and heat pump electricity") });
     const tip = makeTooltip(box);
 
-    if (state.annualMode === "electric") {
+    const legend = document.createElement("div");
+    legend.className = "legend-row";
+    box.append(svg, legend);
+
+    if (electric) {
       const stacks = [
         { key: "non_hvac_mwh_e",   name: t("非暖通基础电", "Non-HVAC elec"), color: "#8ba4a8" },
         { key: "hp_heating_mwh_e", name: t("热泵供暖电", "HP heating"),   color: "#0b6e72" },
@@ -1158,24 +1253,10 @@
       const yMax = niceMax(Math.max(maxLoad, maxPV) * 1.12, 10);
       const yScale = (v) => M.t + ch - (v / yMax) * ch;
 
-      // Legend
-      [...stacks, { name: t("屋顶光伏 PV (50%)", "Rooftop PV (50%)"), color: "#b87a1c", line: true }].forEach((s, i) => {
-        const gx = M.l + i * 134;
-        if (s.line) {
-          svg.appendChild(svgEl("line", { x1: gx, y1: 11, x2: gx + 14, y2: 11, stroke: s.color, "stroke-width": 2.4 }));
-        } else {
-          svg.appendChild(svgEl("rect", { x: gx, y: 6, width: 9, height: 9, rx: 2, fill: s.color }));
-        }
-        svg.appendChild(svgEl("text", { x: gx + (s.line ? 18 : 13), y: 14, fill: "#486062", "font-weight": 600, "font-size": 11 }, s.name));
-      });
-
-      for (let k = 0; k <= 4; k++) {
-        const val = (yMax * k) / 4;
-        const y = yScale(val);
-        svg.appendChild(svgEl("line", { x1: M.l, y1: y, x2: W - M.r, y2: y, stroke: k === 0 ? "#8da09d" : "#e5ece9" }));
-        svg.appendChild(svgEl("text", { x: M.l - 7, y: y + 4, "text-anchor": "end", fill: "#5a6f72" }, `${fmt(val, 0)}`));
-      }
-      svg.appendChild(svgEl("text", { x: 14, y: M.t + ch / 2, fill: "#5a6f72", transform: `rotate(-90 14 ${M.t + ch / 2})`, "text-anchor": "middle" }, t("月度电量 (GWhₑ)", "Monthly electricity (GWhₑ)")));
+      const pv = { id: "pv50", type: "line", name: t("屋顶光伏 PV (50%)", "Rooftop PV (50%)"),
+        stroke: "#b87a1c", strokeWidth: 2.6 };
+      renderLegend(legend, [...stacks.map(barMark), pv]);
+      drawBarAxes(svg, W, H, M, { title: t("月度电量 (GWhₑ)", "Monthly electricity (GWhₑ)"), max: yMax });
 
       const stepW = cw / 12, barW = stepW * 0.56;
       const pv50Pts = [];
@@ -1207,7 +1288,7 @@
         svg.appendChild(hit);
         svg.appendChild(svgEl("text", { x: cx, y: H - 14, "text-anchor": "middle", fill: "#486062", "font-weight": 600 }, t("{0}月", "{0}", m)));
       });
-      svg.appendChild(svgEl("polyline", { points: pv50Pts.join(" "), fill: "none", stroke: "#b87a1c", "stroke-width": 2.6 }));
+      svg.appendChild(svgEl("polyline", { points: pv50Pts.join(" "), fill: "none", ...strokeAttrs(pv) }));
 
       const pvTot = total.pv_50;
       sum.innerHTML = `
@@ -1216,33 +1297,32 @@
       `;
     } else {
       const stacks = [
-        { key: "dh_mwh_th",    name: t("区域热网 (GWhₜₕ)", "District heating (GWhₜₕ)"),     color: "#b87a1c" },
-        { key: "other_mwh_th", name: t("气/油/木热源 (GWhₜₕ)", "Gas/oil/wood (GWhₜₕ)"), color: "#8b9da0" },
-        { key: "hp_heating_mwh_e", name: t("热泵供暖用电 (GWhₑ)", "HP electricity (GWhₑ)"), color: "#0b6e72" },
+        barMark({ key: "dh_mwh_th", axis: "left", name: t("区域热网 (GWhₜₕ)", "District heating (GWhₜₕ)"), color: "#b87a1c" }),
+        barMark({ key: "other_mwh_th", axis: "left", name: t("气/油/木供热 (GWhₜₕ)", "Heat from gas, oil and wood (GWhₜₕ)"), color: "#8b9da0" }),
       ];
-      const yMax = niceMax(Math.max(...months.map((m) => (monthly[m].dh_mwh_th + monthly[m].other_mwh_th + monthly[m].hp_heating_mwh_e) / 1000)) * 1.1, 20);
-      const yScale = (v) => M.t + ch - (v / yMax) * ch;
-      stacks.forEach((s, i) => {
-        const gx = M.l + i * 182;
-        svg.appendChild(svgEl("rect", { x: gx, y: 6, width: 9, height: 9, rx: 2, fill: s.color }));
-        svg.appendChild(svgEl("text", { x: gx + 14, y: 14, fill: "#486062", "font-weight": 600, "font-size": 11 }, s.name));
-      });
-      for (let k = 0; k <= 4; k++) {
-        const val = (yMax * k) / 4;
-        const y = yScale(val);
-        svg.appendChild(svgEl("line", { x1: M.l, y1: y, x2: W - M.r, y2: y, stroke: k === 0 ? "#8da09d" : "#e5ece9" }));
-        svg.appendChild(svgEl("text", { x: M.l - 7, y: y + 4, "text-anchor": "end", fill: "#5a6f72" }, fmt(val, 0)));
-      }
-      const stepW = cw / 12, barW = stepW * 0.56;
+      const hp = barMark({ key: "hp_heating_mwh_e", axis: "right", name: t("热泵供暖用电 (GWhₑ)", "HP heating electricity (GWhₑ)"), color: "#0b6e72" });
+      const max = (get) => niceMax(Math.max(...months.map((month) => get(monthly[month]) / 1000)) * 1.1);
+      const left = { title: t("供热量 (GWhₜₕ)", "Delivered heat (GWhₜₕ)"), max: max((row) => row.dh_mwh_th + row.other_mwh_th) };
+      const right = { title: hp.name, color: hp.fill, max: max((row) => row[hp.key]) };
+      const { left: yScale, right: yElectric, zero } = drawBarAxes(svg, W, H, M, left, right);
+      renderLegend(legend, axisQualified([...stacks, hp], right));
+      const stepW = cw / 12, barW = stepW * 0.32;
       months.forEach((m, i) => {
         const row = monthly[m];
         const cx = M.l + i * stepW + stepW / 2;
         let acc = 0;
         for (const s of stacks) {
           const v = row[s.key] / 1000;
-          svg.appendChild(svgEl("rect", { x: cx - barW / 2, y: yScale(acc + v), width: barW, height: Math.max(0, yScale(acc) - yScale(acc + v)), fill: s.color }));
+          svg.appendChild(svgEl("rect", {
+            x: cx - barW - 1, y: yScale(acc + v), width: barW, height: yScale(acc) - yScale(acc + v),
+            fill: s.fill, "data-series": s.key,
+          }));
           acc += v;
         }
+        const hpTop = yElectric(row[hp.key] / 1000);
+        svg.appendChild(svgEl("rect", {
+          x: cx + 1, y: hpTop, width: barW, height: zero - hpTop, fill: hp.fill, "data-series": hp.key,
+        }));
         const hit = svgEl("rect", { x: M.l + i * stepW, y: M.t, width: stepW, height: ch, fill: "transparent" });
         hit.addEventListener("mousemove", (ev) => {
           tip.innerHTML = `
@@ -1263,7 +1343,6 @@
         <span>${t("化石与木质热源", "Gas, oil and wood heat")} <strong>${fmt(total.other_mwh_th / 1000, 1)} GWhₜₕ</strong>${t("（燃气 {0} · 燃油 {1} · 木质 {2}）", " (gas {0} · oil {1} · wood {2})", fmt(total.other_by_raw_heating_system.Gas / 1000, 1), fmt(total.other_by_raw_heating_system.Oil / 1000, 1), fmt(total.other_by_raw_heating_system.Wood / 1000, 1))}</span>
       `;
     }
-    box.appendChild(svg);
   }
 
   function foldDiurnal(arr) {
@@ -1349,13 +1428,16 @@
     const svg = svgEl("svg", { viewBox: `0 0 ${W} ${H}` });
     const tip = makeTooltip(box);
 
-    // Highlight PV (10-15) and Evening (17-22) bands
+    const windows = [
+      { id: "solar", type: "window", name: t("10–15h 光伏窗", "10–15h solar window"), from: 40, to: 60, fill: "rgba(253, 240, 206, 0.52)" },
+      { id: "evening", type: "window", name: t("17–22h 晚峰窗", "17–22h evening window"), from: 68, to: 88, fill: "rgba(250, 224, 214, 0.48)" },
+    ];
     const nDays = isDiurnal ? 1 : 7;
     for (let d = 0; d < nDays; d++) {
-      const sPv = d * 96 + 40, ePv = d * 96 + 60;
-      const sEv = d * 96 + 68, eEv = d * 96 + 88;
-      svg.appendChild(svgEl("rect", { x: xScale(sPv), y: M.t, width: xScale(ePv) - xScale(sPv), height: ch, fill: "rgba(253, 240, 206, 0.52)" }));
-      svg.appendChild(svgEl("rect", { x: xScale(sEv), y: M.t, width: xScale(eEv) - xScale(sEv), height: ch, fill: "rgba(250, 224, 214, 0.48)" }));
+      for (const { from, to, fill } of windows) {
+        const start = d * 96 + from;
+        svg.appendChild(svgEl("rect", { x: xScale(start), y: M.t, width: xScale(d * 96 + to) - xScale(start), height: ch, fill }));
+      }
     }
 
     // Y grid
@@ -1383,14 +1465,15 @@
       }
     }
 
+    const profiles = lines.map(profileMark);
     // Lines
-    for (const l of lines) {
+    for (const l of profiles) {
       const pts = l.data.map((v, i) => `${xScale(i).toFixed(1)},${yScale(v).toFixed(1)}`).join(" ");
       if (l.fill) {
         const area = `${xScale(0).toFixed(1)},${yScale(yMin).toFixed(1)} ${pts} ${xScale(n - 1).toFixed(1)},${yScale(yMin).toFixed(1)}`;
         svg.appendChild(svgEl("polygon", { points: area, fill: l.fill }));
       }
-      svg.appendChild(svgEl("polyline", { points: pts, fill: "none", stroke: l.color, "stroke-width": l.width, "stroke-dasharray": l.dash || "" }));
+      svg.appendChild(svgEl("polyline", { points: pts, fill: "none", ...strokeAttrs(l) }));
     }
 
     // Interactive crosshair
@@ -1419,9 +1502,7 @@
     svg.appendChild(overlay);
     box.appendChild(svg);
 
-    leg.innerHTML = lines.map((l) =>
-      `<span><i class="sw" style="background:${l.dash ? "transparent" : l.color};border-top:${l.dash ? `2px dashed ${l.color}` : "none"};height:${l.dash ? 0 : 3}px"></i>${esc(l.name)}</span>`
-    ).join("") + `<span><i class="sw" style="background:rgba(253,240,206,0.9);height:10px"></i>${t("10–15h 光伏窗", "10–15h solar window")}</span><span><i class="sw" style="background:rgba(250,224,214,0.9);height:10px"></i>${t("17–22h 晚峰窗", "17–22h evening window")}</span>`;
+    renderLegend(leg, [...profiles, ...windows]);
   }
 
   function renderEquity() {
@@ -1438,7 +1519,7 @@
       return String(val);
     };
 
-    const arms = ["voluntary_dual", state.arm, "direct_5h"];
+    const arms = [...new Set(["voluntary_dual", state.arm, "direct_5h"])];
     const primaryField = isSummer ? "hot_28_K_h_per_dw_day" : "cold_K_h_per_dw_day";
     for (const row of state.core.equity) {
       const key = String(row[dim]);
@@ -1454,7 +1535,7 @@
       const week = row.weeks[wk];
       g.dw += dw;
       arms.forEach((arm, i) => {
-        g.exposures[i] += (week[arm][primaryField] ?? NaN) * dw;
+        g.exposures[i] += (week[arm]?.[primaryField] ?? NaN) * dw;
       });
       const selected = week[state.arm];
       g.volViol += week.voluntary_dual.share_willingness_violation * dw;
@@ -1471,25 +1552,14 @@
       dirDelayAvg: g.dirDelay / g.dw,
     }));
 
-    const cmpArmLabel = ARM_META[state.arm].label;
-    const box = $("#chart-equity-bars");
-    const W = 560, H = 285, M = { t: 28, r: 18, b: 50, l: 48 };
-    const cw = W - M.l - M.r, ch = H - M.t - M.b;
-    box.innerHTML = "";
-    const svg = svgEl("svg", { viewBox: `0 0 ${W} ${H}` });
-    const tip = makeTooltip(box);
-
     const threshold = isSummer ? ">28°C" : "<19°C";
-    const series = [
-      { name: t("自愿双窗口", "Voluntary DR"), color: "#4d785e" },
-      { name: cmpArmLabel, color: "#b87a1c" },
-      { name: t("5h 停机", "5h stop"), color: "#b54826" },
-    ].map((item, index) => ({
-      ...item, name: `${item.name} · ${threshold}`, index,
-      get: (it) => Number.isFinite(it.exposures[index]) ? it.exposures[index] : 0,
-    }));
-    drawGroupedMiniBars(svg, box, tip, W, H, M, cw, ch, items, items.map((i) => i.label), series, (it, s) => `${fmt(it.exposures[s.index], 2)} ${comfortUnit()}`);
-    box.appendChild(svg);
+    const colors = { voluntary_dual: "#4d785e", direct_5h: "#b54826" };
+    const series = arms.map((arm, i) => barSeries(arm, `${ARM_META[arm].label} · ${threshold}`,
+      colors[arm] ?? "#b87a1c", comfortUnit(), (item) => item.exposures[i], { comfort: true }));
+    drawGroupedMiniBars($("#chart-equity-bars"), {
+      W: 560, H: 285, minWidth: 490, cats: items, labels: items.map(({ label }) => label.split(/ (?=\()/)), series,
+      left: { title: comfortUnit() }, accessibleName: t("在室暴露", "Occupied exposure"),
+    });
 
     const exposureHeader = isSummer ? "&gt;28°C" : "&lt;19°C";
     $("#table-equity").innerHTML = `
@@ -1499,9 +1569,7 @@
           <tr>
             <th>${t("群体维度 ({0})", "Group ({0})", esc(WEEK_LABELS[wk]))}</th>
             <th>${t("代表住户", "Weighted dwellings")}</th>
-            <th>${t("自愿双窗口", "Voluntary DR")}<br>${exposureHeader}</th>
-            <th>${esc(cmpArmLabel)}<br>${exposureHeader}</th>
-            <th>${t("5h 停机", "5h stop")}<br>${exposureHeader}</th>
+            ${arms.map((arm) => `<th>${esc(ARM_META[arm].label)}<br>${exposureHeader}</th>`).join("")}
             <th>${t("自愿 / 选定臂", "Voluntary / selected case")}<br>${t("意愿违背率", "Willingness conflicts")}</th>
             <th>${t("湿家电转移", "Wet-appliance energy shifted")}<br>(MWh)</th>
             <th>${t("每户家务推迟", "Chore delay per dwelling")}<br>${t("(h/户·周)", "(h/dw·wk)")}</th>
@@ -1694,11 +1762,14 @@
       { label: t("DR 湿家电 (kWₑ)", "DR wet appliances (kWₑ)"), data: current.wet, color: "#1b8a5a", width: 1.9 },
       { label: t("屋顶光伏 PV (kW)", "Rooftop PV (kW)"), data: negativePv, color: "#d98218", width: 1.9, fill: "rgba(217,130,24,0.18)" },
     ];
-    const legend = (lines) => lines.map(({ label, color, dash, width = dash ? 1.5 : 1.9 }) =>
-      `<span><svg class="sw-line" viewBox="0 0 18 5" aria-hidden="true"><path d="M0 2.5H18" stroke="${color}" stroke-width="${width}" stroke-dasharray="${dash || ""}"/></svg>${esc(label)}</span>`
-    ).join("");
-    $("#insp-thermal-legend").innerHTML = thermal.length ? legend(thermal) : t("此数据包缺少热力时序", "Thermal profiles are unavailable");
-    $("#insp-electric-legend").innerHTML = legend(electric);
+    const inspectorProfile = (line) => ({
+      ...profileMark({ ...line, width: line.width ?? (line.dash ? 1.5 : 1.9) }), linecap: "round",
+    });
+    const thermalProfiles = thermal.map(inspectorProfile);
+    const electricProfiles = electric.map(inspectorProfile);
+    if (thermal.length) renderLegend($("#insp-thermal-legend"), thermalProfiles);
+    else $("#insp-thermal-legend").textContent = t("此数据包缺少热力时序", "Thermal profiles are unavailable");
+    renderLegend($("#insp-electric-legend"), electricProfiles);
 
     const stack = $("#inspector-charts");
     const tip = $("#inspector-tooltip");
@@ -1738,11 +1809,13 @@
       positionTooltip(stack, tip, ev.clientX, ev.clientY);
     };
 
-    const bands = [];
-    for (let i = 0; i < n; i += DAY_STEPS) {
-      bands.push({ from: i + 52, to: i + 60, fill: "var(--precondition-band)" });
-      bands.push({ from: i + 68, to: i + 88, fill: "var(--evening-band)" });
-    }
+    const windows = [
+      { id: "precondition", type: "window", name: t("13:00–15:00 预调温", "13:00–15:00 preconditioning"), from: 52, to: 60, fill: "var(--precondition-band)" },
+      { id: "evening", type: "window", name: t("17:00–22:00 晚峰", "17:00–22:00 evening peak"), from: 68, to: 88, fill: "var(--evening-band)" },
+    ];
+    const blind = { id: "blinds", type: "window", name: t("外遮阳闭合", "Blinds closed"), fill: "var(--blind-track)" };
+    const bands = Array.from({ length: n / DAY_STEPS }, (_, day) => windows.map(({ from, to, fill }) =>
+      ({ from: day * DAY_STEPS + from, to: day * DAY_STEPS + to, fill }))).flat();
     const chart = (id, height, min, max, ticks, lines, { temperature = false, zero = false } = {}) => {
       const top = temperature ? 31 : 12;
       const bottom = height - 24;
@@ -1768,12 +1841,13 @@
           while (i < n && blinds[i] === 1) i++;
           svg.appendChild(svgEl("rect", {
             x: xScale(from), y: 7, width: xScale(i) - xScale(from), height: 7,
-            fill: "var(--blind-track)", "shape-rendering": "crispEdges",
+            fill: blind.fill, "shape-rendering": "crispEdges",
           }));
         }
       }
       drawInspXAxis(svg, timestamps, xScale, top, bottom, height, width);
-      for (const { data, color, dash, fill, step, width = dash ? 1.5 : 1.9 } of lines) {
+      for (const line of lines) {
+        const { data, fill, step } = line;
         const point = (x, value) => `${x.toFixed(2)} ${y(value).toFixed(2)}`;
         let d = `M ${point(left, data[0])}`;
         for (let i = 1; i < n; i++) {
@@ -1785,8 +1859,7 @@
           svg.appendChild(svgEl("path", { d: `${d} V ${y(0)} H ${left} Z`, fill }));
         }
         svg.appendChild(svgEl("path", {
-          d, fill: "none", stroke: color, "stroke-width": width,
-          "stroke-dasharray": dash || "", "stroke-linecap": "round", "stroke-linejoin": "round",
+          d, fill: "none", ...strokeAttrs(line), "stroke-linejoin": "round",
         }));
       }
       if (zero) {
@@ -1809,20 +1882,21 @@
     };
 
     const temperatures = [
-      { data: current.air, color: terracotta },
-      { data: current.mass, color: amber, dash: "4 3" },
-      { data: reference.air, color: slate, dash: "5 4" },
-    ];
+      { label: t("DR 空气温度 Tₐᵢᵣ", "DR air temperature"), data: current.air, color: terracotta },
+      { label: t("DR 蓄热体温度", "DR thermal mass temperature"), data: current.mass, color: amber, dash: "4 3" },
+      { label: t("基准空气温度", "Baseline air temperature"), data: reference.air, color: slate, dash: "5 4" },
+    ].map(inspectorProfile);
+    renderLegend($("#insp-temp-legend"), [...temperatures, blind, ...windows]);
     const [tMin, tMax] = temperatureRange(temperatures.flatMap(({ data }) => data));
     chart("chart-insp-temp", 239, tMin, tMax, rangeTicks(tMin, tMax), temperatures, { temperature: true });
     chart("chart-insp-occupancy", 115, 0, dw, [...new Set([0, Math.floor(dw / 2), dw])],
-      [{ data: occupied, color: teal, fill: "#0b6e7221", step: true }]);
+      [inspectorProfile({ data: occupied, color: teal, fill: "#0b6e7221", step: true })]);
     const thermalMax = niceMax(Math.max(1, ...thermal.flatMap(({ data }) => data)) * 1.05);
-    chart("chart-insp-thermal", 185, 0, thermalMax, rangeTicks(0, thermalMax), thermal);
+    chart("chart-insp-thermal", 185, 0, thermalMax, rangeTicks(0, thermalMax), thermalProfiles);
 
     const eMax = niceMax(Math.max(1, ...electric.flatMap(({ data }) => data)) * 1.05);
     const eMin = -niceMax(Math.max(...current.pv) * 1.05, eMax / 4);
-    chart("chart-insp-electric", 205, eMin, eMax, [eMin, 0, eMax / 2, eMax], electric, { zero: true });
+    chart("chart-insp-electric", 205, eMin, eMax, [eMin, 0, eMax / 2, eMax], electricProfiles, { zero: true });
 
     renderInspectorScorecard(dr, base, dw, heat);
   }
@@ -1953,14 +2027,14 @@
   ];
   const massClassLabel = (key) => MASS_CLASSES.find((item) => item.key === key)?.name || key;
   const ALPHAS = [
-    { key: "0.0", get name() { return t("α = 0.0 · 纯气候补偿", "α = 0.0 · Weather compensation"); }, color: "#5a6f72", dash: "5,4" },
+    { key: "0.0", get name() { return t("α = 0.0 · 纯气候补偿", "α = 0.0 · Weather compensation"); }, color: "#5a6f72", dash: "5 4" },
     { key: "0.25", get name() { return t("α = 0.25 · 部分室温反馈", "α = 0.25 · Partial room feedback"); }, color: "#0b6e72" },
     { key: "1.0", get name() { return t("α = 1.0 · 完全阀门反馈", "α = 1.0 · Full room feedback"); }, color: "#b54826" },
   ];
   const METHOD_WINDOWS = {
-    solar: { from: 40, to: 60, color: "#faf3de", get name() { return t("10:00–15:00 光伏消纳", "10:00–15:00 solar window"); } },
-    precondition: { from: 52, to: 60, color: "#f5e4c0", get name() { return t("13:00–15:00 预热 / 预冷", "13:00–15:00 preheat / precool"); } },
-    evening: { from: 68, to: 88, color: "#f8ece7", get name() { return t("17:00–22:00 晚峰停机与错峰反弹", "17:00–22:00 evening DR window"); } },
+    solar: { id: "solar", type: "window", from: 40, to: 60, fill: "#faf3de", get name() { return t("10:00–15:00 光伏消纳", "10:00–15:00 solar window"); } },
+    precondition: { id: "precondition", type: "window", from: 52, to: 60, fill: "#f5e4c0", get name() { return t("13:00–15:00 预热 / 预冷", "13:00–15:00 preheat / precool"); } },
+    evening: { id: "evening", type: "window", from: 68, to: 88, fill: "#f8ece7", get name() { return t("17:00–22:00 晚间响应窗口", "17:00–22:00 evening DR window"); } },
   };
   const DEVICES = [
     { key: "dishwasher", get name() { return t("洗碗机", "Dishwasher"); } },
@@ -1981,7 +2055,7 @@
       renderTauComparison();
     } else if (page === "dr") {
       renderDrDay();
-      renderWetDay(ref.single_day_demo.non_hvac_day);
+      renderWetDay();
       renderSurvey(ref.survey_stats);
       renderWetSurvey();
     } else {
@@ -1991,7 +2065,6 @@
 
   function renderMethodFlow(page, graph) {
     const box = $(`#method-${page}-flow`);
-    if (box.dataset.lang === language) return;
     const langIndex = language === "en" ? 1 : 0;
     const marker = `method-arrow-${page}`;
     const svg = svgEl("svg", {
@@ -2028,15 +2101,60 @@
       svg.appendChild(group);
     }
     box.replaceChildren(svg);
-    box.dataset.lang = language;
+    for (const label of svg.querySelectorAll(".flow-node text")) {
+      if (label.getComputedTextLength() > 216) {
+        label.setAttribute("textLength", 216);
+        label.setAttribute("lengthAdjust", "spacingAndGlyphs");
+      }
+    }
   }
 
-  function methodLegend(id, items) {
-    $(`#${id}`).innerHTML = items.map(({ name, color, dash, key, to, fill }) => {
-      const swatch = dash ? `border-top:2px dashed ${color};height:0`
-        : `background:${fill || color};height:${key || to || fill ? 9 : 3}px`;
-      return `<span><i class="sw" style="${swatch}"></i>${esc(name)}</span>`;
-    }).join("");
+  function strokeAttrs({ stroke, strokeWidth, dash, linecap }) {
+    return {
+      stroke, "stroke-width": strokeWidth,
+      ...(dash ? { "stroke-dasharray": dash } : {}),
+      ...(linecap ? { "stroke-linecap": linecap } : {}),
+    };
+  }
+
+  function svgSwatch(item) {
+    const swatch = svgEl("svg", {
+      class: "sw-svg", viewBox: "0 0 32 14", "aria-hidden": "true", focusable: "false",
+    });
+    const { type, fill } = item;
+    if (type !== "line") {
+      const geometry = {
+        area: { x: 2, y: 4, width: 28, height: 8 },
+        bar: { x: 10, y: 2, width: 12, height: 10 },
+        window: { x: 2, y: 2, width: 28, height: 10 },
+      };
+      swatch.appendChild(svgEl("rect", { ...geometry[type], fill }));
+    }
+    if (type === "line" || type === "area") {
+      swatch.appendChild(svgEl("path", { d: type === "line" ? "M2 7 H30" : "M2 4 H30", ...strokeAttrs(item) }));
+    }
+    return swatch;
+  }
+
+  function renderLegend(legend, items) {
+    legend.replaceChildren(...items.map((item) => {
+      const entry = document.createElement("span");
+      const label = document.createElement("span");
+      label.textContent = item.name;
+      entry.append(svgSwatch(item), label);
+      return entry;
+    }));
+  }
+
+  const barMark = (item) => ({ ...item, id: item.id ?? item.key ?? item.name, type: "bar", fill: item.color });
+  const profileMark = ({ color, dash, fill, width, label, ...item }) => ({
+    ...item, id: item.id ?? item.key ?? label ?? item.name, name: label ?? item.name,
+    type: fill ? "area" : "line", fill, stroke: color, dash,
+    strokeWidth: width ?? (dash ? 1.7 : 2),
+  });
+
+  function methodLegend(target, items) {
+    renderLegend(typeof target === "string" ? $(`#${target}`) : target, items);
   }
 
   function methodTable(headers, rows, highlightedRow = -1) {
@@ -2058,18 +2176,19 @@
     return { box, svg, x, y, xMax, yMax, width, height };
   }
 
-  function methodGrid({ svg, x, y, xMax, yMax, height }, ticks, unit, formatY) {
+  function methodGrid({ svg, x, y, xMax, yMax, height }, ticks, { xTitle, yTitle, formatY, filled = false }) {
     for (let j = 0; j <= 4; j++) {
       const value = j * yMax / 4;
       svg.append(
-        svgEl("line", { x1: x(0), x2: x(xMax), y1: y(value), y2: y(value), stroke: j ? "#e5ebe8" : "#8da09d" }),
+        svgEl("line", { x1: x(0), x2: x(xMax), y1: y(value), y2: y(value), stroke: j ? (filled ? "rgba(20, 48, 52, 0.14)" : "#e5ebe8") : "#8da09d" }),
         svgEl("text", { x: x(0) - 7, y: y(value) + 4, "text-anchor": "end", fill: "#5a6f72" }, formatY(value)),
       );
     }
     for (const [value, label] of ticks) {
       svg.appendChild(svgEl("text", { x: x(value), y: y(0) + 17, "text-anchor": "middle", fill: "#486062" }, label));
     }
-    svg.appendChild(svgEl("text", { x: (x(0) + x(xMax)) / 2, y: height - 6, "text-anchor": "middle", fill: "#5a6f72", "font-size": 11 }, unit));
+    if (xTitle) svg.appendChild(svgEl("text", { x: (x(0) + x(xMax)) / 2, y: height - 6, "text-anchor": "middle", fill: "#5a6f72" }, xTitle));
+    if (yTitle) drawAxisTitle(svg, 13, (y(0) + y(yMax)) / 2, yTitle, "left");
   }
 
   function renderSample(sample) {
@@ -2077,8 +2196,8 @@
     const hist = sample.h_over_a_W_m2_K;
     if (hist) {
       const cats = hist.counts.map((_, i) => `${hist.edges[i]}–${hist.edges[i + 1]}`);
-      const frame = methodFrame("method-histogram", t("建筑样本 H/A 直方图", "Sampled building H/A histogram"), 174, cats.length, niceMax(Math.max(...hist.counts)));
-      methodGrid(frame, cats.map((label, i) => [i + 0.5, label]), "H/A · W/(m²·K)", fmtInt);
+      const frame = methodFrame("method-histogram", t("建筑样本 H/A 直方图", "Sampled building H/A histogram"), 174, cats.length, niceMax(Math.max(...hist.counts)), { left: 55 });
+      methodGrid(frame, cats.map((label, i) => [i + 0.5, label]), { xTitle: "H/A · W/(m²·K)", yTitle: t("建筑栋数", "Buildings"), formatY: fmtInt });
       const { svg, x, y } = frame;
       hist.counts.forEach((count, i) => {
         const bar = svgEl("rect", { x: x(i + 0.16), y: y(count), width: x(0.68) - x(0), height: y(0) - y(count), fill: "#648a83" });
@@ -2126,7 +2245,7 @@
       hit.addEventListener("blur", () => { tip.hidden = true; });
       svg.appendChild(hit);
     });
-    methodLegend("method-geak-legend", MASS_CLASSES);
+    methodLegend("method-geak-legend", MASS_CLASSES.map(barMark));
   }
 
   function renderThermalLookups(ref) {
@@ -2225,7 +2344,7 @@
     const cutoff = niceMax(Math.max(...counts.flat()), 4);
     const frame = methodFrame("method-tau-chart", t("时间常数 τ 配对直方图", "Paired time constant τ histogram"),
       250, labels.length, cutoff, { left: 52 });
-    methodGrid(frame, labels.map((label, i) => [i + 0.5, label]), "τ = C/H (h)", fmtInt);
+    methodGrid(frame, labels.map((label, i) => [i + 0.5, label]), { xTitle: "τ = C/H (h)", formatY: fmtInt });
     const { svg, x, y } = frame;
     svg.appendChild(svgEl("text", { x: x(0), y: 15, fill: "#5a6f72" }, t("建筑栋数", "Buildings")));
     labels.forEach((label, bin) => series.forEach(({ color, name }, i) => {
@@ -2236,7 +2355,7 @@
       bar.appendChild(svgEl("title", {}, t("{0} · {1} 小时 · {2} 栋", "{0} · {1} h · {2} buildings", name, label, fmtInt(n))));
       svg.appendChild(bar);
     }));
-    methodLegend("method-tau-legend", series);
+    methodLegend("method-tau-legend", series.map(barMark));
 
     const quantiles = (values, precision) => ["p10", "p50", "p90"].map((key) => fmt(values[key], precision)).join(" / ");
     const summary = [
@@ -2265,11 +2384,11 @@
       <code>valve = clip((T_set + ${fmt(p.close_offset_K, 1)} − T_eff) / ${fmt(p.proportional_band_K, 1)}, 0, 1)</code>
       <p class="sub">${heatingSeason} ${t("研究主设定为 α = {0}。α = 0 时，阀门开度不随室温变化。",
         "The study uses α = {0}. At α = 0, valve opening is independent of room temperature.", p.alpha)}</p>`;
-    const lines = [...ALPHAS].reverse().map(({ key, ...style }) => ({
-      ...style,
+    const lines = [...ALPHAS].reverse().map((alpha) => ({
+      ...profileMark(alpha),
       data: Array.from({ length: maxTemperature * stepsPerDegree + 1 }, (_, i) => {
         const indoor = i / stepsPerDegree;
-        const effective = p.feedback_reference_C + Number(key) * (indoor - p.feedback_reference_C);
+        const effective = p.feedback_reference_C + Number(alpha.key) * (indoor - p.feedback_reference_C);
         return Math.min(1, Math.max(0, (setpoint + p.close_offset_K - effective) / p.proportional_band_K));
       }),
     }));
@@ -2280,7 +2399,7 @@
       tooltipTitle: (i) => t("室内温度 {0}°C", "Indoor temperature {0}°C", fmt(i / stepsPerDegree, 2)),
       formatValue: (v) => fmtPct(v),
     });
-    methodLegend("method-wcc-legend", ALPHAS);
+    methodLegend("method-wcc-legend", [...lines].reverse());
     if (results) {
       const rows = ALPHAS.map(({ key }) => {
         const run = results[key].direct_5h;
@@ -2293,7 +2412,7 @@
 
   function methodLineChart(id, label, lines, {
     height = 295, ticks, unit, yMax, windows = [], holdLast = false,
-    formatY = fmtInt, tooltipTitle, formatValue, reference,
+    formatY = fmtInt, tooltipTitle, formatValue, tooltipLines = lines, reference,
   }) {
     const n = lines[0].data.length;
     const xMax = holdLast ? n : n - 1;
@@ -2303,22 +2422,12 @@
     for (const window of windows) {
       svg.appendChild(svgEl("rect", {
         x: x(window.from), y: y(max), width: x(window.to) - x(window.from),
-        height: y(0) - y(max), fill: window.color,
+        height: y(0) - y(max), fill: window.fill,
       }));
-    }
-    const visibleTicks = holdLast && width < 440 ? ticks.filter((_, i) => i % 2 === 0) : ticks;
-    methodGrid(frame, visibleTicks, unit, formatY);
-    if (reference) {
-      const cx = x(reference.index);
-      svg.append(
-        svgEl("line", { x1: cx, x2: cx, y1: y(max), y2: y(0), stroke: "#899c98",
-          "stroke-dasharray": "2 4", "data-setpoint-reference": reference.index }),
-        svgEl("text", { x: cx, y: y(max) - 8, "text-anchor": "middle", fill: "#486062" }, reference.label),
-      );
     }
     const points = (data) => {
       const trace = data.map((v, i) => `${x(i).toFixed(2)},${y(v).toFixed(2)}`);
-      if (holdLast) trace.push(`${x(n)},${y(data[n - 1])}`);
+      if (holdLast) trace.push(`${x(n).toFixed(2)},${y(data[n - 1]).toFixed(2)}`);
       return trace;
     };
     for (const line of lines) {
@@ -2328,10 +2437,19 @@
         points: points(line.data).concat(points(lower).reverse()).join(" "), fill: line.fill,
       }));
     }
+    const visibleTicks = holdLast && width < 440 ? ticks.filter((_, i) => i % 2 === 0) : ticks;
+    methodGrid(frame, visibleTicks, { xTitle: unit, formatY, filled: lines.some(({ fill }) => fill) });
+    if (reference) {
+      const cx = x(reference.index);
+      svg.append(
+        svgEl("line", { x1: cx, x2: cx, y1: y(max), y2: y(0), stroke: "#899c98",
+          "stroke-dasharray": "2 4", "data-setpoint-reference": reference.index }),
+        svgEl("text", { x: cx, y: y(max) - 8, "text-anchor": "middle", fill: "#486062" }, reference.label),
+      );
+    }
     for (const line of lines) {
       svg.appendChild(svgEl("polyline", {
-        points: points(line.data).join(" "), fill: "none", stroke: line.color,
-        "stroke-width": line.dash ? 1.7 : 2, "stroke-dasharray": line.dash || "",
+        points: points(line.data).join(" "), fill: "none", ...strokeAttrs(line),
       }));
     }
     const tip = makeTooltip(box);
@@ -2350,8 +2468,8 @@
       crosshair.setAttribute("x1", x(index));
       crosshair.setAttribute("x2", x(index));
       crosshair.setAttribute("visibility", "visible");
-      tip.innerHTML = `<div class="tt-title">${esc(tooltipTitle(index))}</div>` + lines.map((line) =>
-        `<div class="tt-row"><span><i class="tt-dot" style="background:${line.color}"></i>${esc(line.tooltipName || line.name)}</span><strong>${esc(formatValue((line.tooltipData || line.data)[index], index, line))}</strong></div>`
+      tip.innerHTML = `<div class="tt-title">${esc(tooltipTitle(index))}</div>` + tooltipLines.map((line) =>
+        `<div class="tt-row"><span><i class="tt-dot" style="background:${line.stroke}"></i>${esc(line.name)}</span><strong>${esc(formatValue(line.data[index], index, line))}</strong></div>`
       ).join("");
       positionTooltip(box, tip, e.clientX, e.clientY);
     });
@@ -2506,12 +2624,12 @@
       }).join("")}</tbody></table></div>`;
   }
 
-  function validationMeterBars(bars, unit, label) {
+  function validationMeterBars(bars, unit, label, yTitle) {
     const max = niceMax(Math.max(...bars.map(({ value, range }) => range?.[1] ?? value)) * 1.12);
     const frame = methodFrame("validation-meter-chart", label, 235, bars.length, max,
-      { left: 36, right: 8, minWidth: 268, bottom: 57 });
+      { left: 54, right: 8, minWidth: 268, bottom: 57 });
     const { svg, x, y } = frame;
-    methodGrid(frame, [], unit, fmtInt);
+    methodGrid(frame, [], { yTitle, formatY: fmtInt });
     const half = Math.min(30, (x(1) - x(0)) * 0.27);
     bars.forEach(({ name, lines, value, color, additions = [], range }, i) => {
       const cx = x(i + 0.5);
@@ -2582,9 +2700,10 @@
     });
     validationMeterBars(bars, unit, isElectricity
       ? t("居民购电量，模拟与实测对比", "Household grid electricity purchases")
-      : t("居民天然气用量，模拟与实测对比", "Household natural gas deliveries"));
+      : t("居民天然气用量，模拟与实测对比", "Household natural gas deliveries"),
+      isElectricity ? t("电量 (GWhₑ)", "Electricity (GWhₑ)") : t("燃料 (GWh)", "Fuel (GWh)"));
     methodLegend("validation-meter-legend", additions.map(({ name, color, value }) =>
-      ({ name: `${name} +${fmt(value)} GWh`, color, key: true })));
+      barMark({ name: `${name} +${fmt(value)} GWh`, color })));
     $("#validation-meter-legend").setAttribute("aria-label", isElectricity
       ? t("口径补齐项（未建模的公区、电热水与商住混合住宅）", "Unmodeled common areas, electric hot water and mixed-use housing")
       : t("口径补齐项（商住混合住宅）", "Additional use from mixed-use housing"));
@@ -2626,7 +2745,7 @@
     const byCohort = new Map(heating.vintage.map((row) => [`${row.year}|${row.group}|${row.metric}`, row]));
     const record = (year, group, metric) => byCohort.get(`${year}|${group}|${metric}`);
     const series = (year, metric, name, color, source = "modeled") => ({
-      name, color, key: true,
+      id: `${year}-${metric}-${source}`, name, color,
       data: vintages.map((vintage) => {
         const row = record(year, vintage, metric);
         const paired = record(year, vintage, pairedMetric);
@@ -2650,19 +2769,21 @@
     ];
     const qb = heating.matched_qbuildings.find((row) => row.metric === (peak ? coldMetric : euiMetric)).observed;
     const sia = heating.sizing[0].band_W_m2;
-    const unit = peak ? "W/m²" : "kWh/m²·yr";
+    const unit = peak ? "Wₜₕ/m²" : "kWhₜₕ/(m²·yr)";
     const chart = peak ? t("各建造年代的设计供暖功率与冷日峰值", "Design heating power and cold-day peaks by vintage")
       : t("各建造年代年供暖强度", "Annual heating intensity by vintage");
     const max = niceMax(Math.max(qb, ...(peak ? sia : []), ...bars.flatMap(({ data }) => data.map(({ value }) => value ?? 0))) * 1.04);
     const frame = methodFrame("validation-heating-chart", chart, 264, vintages.length, max,
-      { left: 36, right: 10, bottom: 62, minWidth: 445 });
+      { left: 54, right: 10, bottom: 62, minWidth: 445 });
     const { svg, x, y, xMax } = frame;
-    const benchmark = "#334155";
-    const band = "#f1f0ed";
+    const qbLabel = t("QBuildings 中位数", "QBuildings median");
+    const siaLabel = t("SIA 384/2 常见设计范围", "SIA 384/2 typical range");
+    const benchmark = { id: "qbuildings", type: "line", name: `${qbLabel} (${fmt(qb)} ${unit})`, stroke: "#334155", dash: "4 4", strokeWidth: 1 };
+    const band = { id: "sia", type: "window", name: `${siaLabel} (${validationRange(sia, 0)} ${unit})`, fill: "#f1f0ed" };
     if (peak) svg.appendChild(svgEl("rect", {
-      x: x(0), y: y(sia[1]), width: x(xMax) - x(0), height: y(sia[0]) - y(sia[1]), fill: band,
+      x: x(0), y: y(sia[1]), width: x(xMax) - x(0), height: y(sia[0]) - y(sia[1]), fill: band.fill,
     }));
-    methodGrid(frame, [], unit, fmtInt);
+    methodGrid(frame, [], { yTitle: unit, formatY: fmtInt });
     const bw = (x(1) - x(0) - 6) / bars.length;
     vintages.forEach((vintage, i) => {
       const label = vintage === "Avant 1919" ? "≤1918" : vintage;
@@ -2681,14 +2802,9 @@
       });
     });
     svg.appendChild(svgEl("line", {
-      x1: x(0), x2: x(xMax), y1: y(qb), y2: y(qb), stroke: benchmark, "stroke-dasharray": "4 4",
+      x1: x(0), x2: x(xMax), y1: y(qb), y2: y(qb), ...strokeAttrs(benchmark),
     }));
-    const qbLabel = t("QBuildings 中位数", "QBuildings median");
-    const siaLabel = t("SIA 384/2 常见设计范围", "SIA 384/2 typical range");
-    methodLegend("validation-heating-legend", [
-      ...bars, { name: `${qbLabel} (${fmt(qb)} ${unit})`, color: benchmark, dash: true },
-      ...(peak ? [{ name: `${siaLabel} (${validationRange(sia, 0)} ${unit})`, color: band, key: true }] : []),
-    ]);
+    methodLegend("validation-heating-legend", [...bars.map(barMark), benchmark, ...(peak ? [band] : [])]);
     $("#validation-heating-note").textContent = peak
       ? t("每根柱显示同一建造年代建筑的中位数。模型设计供暖功率按室外 −4.3°C、室内 20°C 计算（C）。冷日峰值取日均室外温度低于 2°C 的日子里实际提供的最大供暖功率（P）。虚线是 QBuildings 中位数（S），阴影是设计参考范围（P）。",
         "Bars show medians by building vintage. Design heating power assumes −4.3°C outdoors and 20°C indoors (C). Cold-day peaks use the highest delivered load on days averaging below 2°C (P). The dashed line shows the QBuildings median (S). Shading marks the design range (P).")
@@ -2715,7 +2831,7 @@
         return [
           { name: t("2024 年{0}热泵（本模型）", "2024 {0} heat pumps (ours)", name), color, data: data.map((bin) => bin.modeled) },
           { name: t("EKZ {0}热泵（{1} 块电表）", "EKZ {0} heat pumps ({1} meters)", name, sample(type).annual.n_EKZ_meters),
-            color: i ? "#7e675d" : field, dash: "4,3", data: data.map((bin) => bin.observed) },
+            color: i ? "#7e675d" : field, dash: "4 3", data: data.map((bin) => bin.observed) },
         ];
       });
       const ticks = bins.filter(({ dwelling_type }) => dwelling_type === "SFH").map(({ low_C, high_C }, i, arr) => [
@@ -2774,6 +2890,7 @@
         "The model repeats {1}-day blocks of weekday load profiles from {0} pilot households. This produces a sharper evening peak than EKZ records.",
         ekz.replay.donor_households, ekz.replay.replay_days);
     }
+    lines = lines.map(profileMark);
     methodLineChart("validation-ekz-chart", title, lines, { height: 244, ...options });
     methodLegend("validation-ekz-legend", lines);
     validationMetrics("validation-ekz-metrics", metrics);
@@ -2786,8 +2903,8 @@
       n_sion_households: n, alpha_1_0: ideal } = protocol;
     const sources = [
       { name: t("锡永 {0} 户实测", "Sion {0}-home field test", n), color: "#d97706", prefix: "sion", curve,
-        reference: t("锡永实测 · 参考日", "Sion field test · reference day"),
-        cut: t("锡永实测 · 停机日", "Sion field test · cut day") },
+        reference: t("锡永 {0} 户实测 · 参考日", "Sion {0}-home field test · reference day", n),
+        cut: t("锡永 {0} 户实测 · 停机日", "Sion {0}-home field test · cut day", n) },
       { name: t("α=0.25 · 机械恒温阀（本模型）", "α=0.25 · Mechanical TRV (ours)"), color: "#0e7490", prefix: "model", curve,
         reference: t("α=0.25 · 机械恒温阀参考曲线（本模型）", "α=0.25 · TRV reference (ours)"),
         cut: t("α=0.25 · 机械恒温阀停机曲线（本模型）", "α=0.25 · TRV cut (ours)") },
@@ -2799,10 +2916,10 @@
       cut: t("α=1.0 · 理想温控器停机曲线（本模型）", "α=1.0 · Ideal thermostat cut (ours)"),
     });
     const lines = sources.flatMap(({ color, prefix, curve: values, reference, cut }) => [
-      { name: reference, color, dash: "4,3", data: values[`${prefix}_reference_normalized`] },
+      { name: reference, color, dash: "4 3", data: values[`${prefix}_reference_normalized`] },
       { name: cut, color, data: values[`${prefix}_cut_normalized`] },
-    ]);
-    const off = { name: t("停机时段", "Heating off"), color: validationColors.cut };
+    ]).map(profileMark);
+    const off = { id: "heating-off", type: "window", name: t("停机时段", "Heating off"), fill: validationColors.cut };
     const windows = [];
     curve.cut_active.forEach((active, i) => {
       if (!active) return;
@@ -2814,9 +2931,7 @@
       unit: t("当地时间 · 功率 ÷ 参考日平均功率", "Local time · power / reference day mean"),
       tooltipTitle: validationClock, formatY: (v) => fmt(v, 1), formatValue: (v) => `${fmt(v, 2)}×`,
     });
-    methodLegend("validation-sion-legend", [
-      ...sources, { name: t("参考曲线", "Reference curves"), color: "#475569", dash: true }, { ...off, to: true },
-    ]);
+    methodLegend("validation-sion-legend", [...lines, ...(windows.length ? [off] : [])]);
     const compare = (base, thermostat, field) => [
       `α=0.25: ${base}`, ...(ideal ? [`α=1.0: ${thermostat}`] : []),
       ...(field ? [t("锡永：{0}", "Sion: {0}", field)] : []),
@@ -2926,24 +3041,36 @@
     const winter = season === "winter";
     const field = winter ? "hp_elec_mw" : "cool_elec_mw";
     const description = winter ? t("热泵供暖用电", "Heat pump heating electricity") : t("热泵制冷用电", "Heat pump cooling electricity");
-    const pv = { name: t("屋顶光伏 PV (50%)", "Rooftop PV (50%)"), color: "#b87a1c", fill: "#b87a1c1c", data: day.arms.baseline.pv_50_mw };
-    const colors = ["#647279", "#1b8a5a", "#b54826", "#40648c", "#713348"];
-    const lines = ARMS.map((arm, i) => ({
-      name: ARM_META[arm].label, dash: ARM_META[arm].dash, color: colors[i], data: day.arms[arm][field],
+    const pv = { id: "pv50", name: t("屋顶光伏（50%）", "Rooftop PV (50%)"), type: "area",
+      stroke: "#b87a1c", strokeWidth: 2, fill: "#b87a1c29", data: day.arms.baseline.pv_50_mw };
+    const styles = {
+      baseline: { stroke: "#647279", dash: "5 4", strokeWidth: 1.7 },
+      voluntary_dual: { stroke: "#1b8a5a", strokeWidth: 2 },
+      direct_2h_sync: { stroke: "#b54826", strokeWidth: 2 },
+      direct_2h_staggered: { stroke: "#40648c", strokeWidth: 2 },
+      direct_5h: { stroke: "#713348", strokeWidth: 2 },
+    };
+    const lines = ARMS.map((id) => ({
+      id, name: ARM_META[id].label, type: "line", ...styles[id], data: day.arms[id][field],
     }));
+    const mode = state.method.hvacMode;
+    const modeLabel = $(`#method-day-mode-tabs [data-value="${mode}"]`).textContent;
+    const visible = lines.filter(({ id }) => id === "baseline" || id === mode || mode === "all");
     const windows = Object.values(METHOD_WINDOWS);
-    $("#method-day-caption").textContent = t("{0} · {1} · {2}°C · {3}与光伏发电", "{0} · {1} ({2}°C) · {3} and PV generation", day.date, winter ? t("评估周日均室外温度最低日", "Lowest daily mean outdoor temperature in the week") : t("评估周日均室外温度最高日", "Highest daily mean outdoor temperature in the week"), fmt(day.mean_t_out_C, 1), description);
+    const yMax = niceMax(Math.max(...[pv, ...lines].flatMap(({ data }) => data)) * 1.06, 0.1);
+    $("#method-day-caption").textContent = t("{0} · {1} · {2}°C · {3}与光伏发电 · {4}", "{0} · {1} ({2}°C) · {3} and PV generation · {4}", day.date, winter ? t("评估周日均室外温度最低日", "Lowest daily mean outdoor temperature in the week") : t("评估周日均室外温度最高日", "Highest daily mean outdoor temperature in the week"), fmt(day.mean_t_out_C, 1), description, modeLabel);
     const options = methodDayOptions(day, windows);
-    methodLineChart("method-day-chart", t("五类 DR · {0}与光伏发电", "Five DR cases · {0} and PV generation", description),
-      [pv, ...lines.slice(1), lines[0]], {
-        ...options, tooltipTitle: (i) => t("{0} · 室外 {1}°C", "{0} · Outdoors {1}°C", options.tooltipTitle(i), fmt(day.arms.baseline.t_out_C[i], 1)),
+    methodLineChart("method-day-chart", t("{0}与光伏发电 · {1}", "{0} and PV generation · {1}", description, modeLabel),
+      [pv, ...visible.slice(1), visible[0]], {
+        ...options, yMax, tooltipLines: [...visible, pv],
+        tooltipTitle: (i) => t("{0} · 室外 {1}°C", "{0} · Outdoors {1}°C", options.tooltipTitle(i), fmt(day.arms.baseline.t_out_C[i], 1)),
       });
-    methodLegend("method-day-legend", [...lines, pv, ...windows]);
+    methodLegend("method-day-legend", [...visible, pv, ...windows]);
   }
 
   function methodSurveyBars(id, label, categories, series) {
-    const frame = methodFrame(id, label, 201, categories.length, 1, { left: 42, right: 10, top: 16, bottom: 27 });
-    methodGrid(frame, categories.map((name, i) => [i + 0.5, name]), "", (v) => fmtPct(v, 0));
+    const frame = methodFrame(id, label, 201, categories.length, 1, { left: 62, right: 10, top: 16, bottom: 27 });
+    methodGrid(frame, categories.map((name, i) => [i + 0.5, name]), { yTitle: t("受访者占比 (%)", "Share of respondents (%)"), formatY: (v) => fmtPct(v, 0) });
     const { svg, x, y } = frame;
     const bw = Math.min(27, (x(1) - x(0) - 16) / series.length);
     for (let i = 0; i < categories.length; i++) {
@@ -2952,7 +3079,7 @@
         if (!Number.isFinite(value)) return;
         const bar = svgEl("rect", {
           x: x(i + 0.5) + (j - series.length / 2) * bw, y: y(value),
-          width: bw - 2, height: Math.max(1, y(0) - y(value)), fill: color,
+          width: bw - 2, height: y(0) - y(value), fill: color,
         });
         bar.appendChild(svgEl("title", {}, `${categories[i]} · ${name} · ${fmtPct(value)}`));
         svg.appendChild(bar);
@@ -2962,7 +3089,7 @@
     legend.id = `${id}-legend`;
     legend.className = "legend-row";
     frame.box.appendChild(legend);
-    methodLegend(legend.id, series);
+    methodLegend(legend, series.map(barMark));
   }
 
   function renderSurvey(stats) {
@@ -3010,27 +3137,45 @@
       t("GMM 读取 13 项社会人口学输入，下游加入聚类标签形成 14 项。16 户洛桑住户各生成 10 条随机轨迹，冬季 {0} 条、春季 {1} 条。夏季采用对齐星期的春季回放。", "The GMM takes 13 demographic features. The occupancy and appliance models also receive the derived cluster label. Each of 16 Lausanne households has 10 stochastic profiles, with {0} winter and {1} spring profiles. Summer uses spring profiles aligned by weekday.", fmtInt(trajectories.winter), fmtInt(trajectories.spring));
   }
 
-  function renderWetDay(day) {
+  function renderWetDay() {
+    const day = state.core.method_reference.single_day_demo.non_hvac_day;
     if (!day) return;
     const base = day.arms.baseline;
-    const dry = { name: t("非湿家电基础负荷（照明 / 常载 / 厨电）", "Base load (lighting, continuous loads, cooking)"), data: base.base_dry_mw, color: "#69847f", fill: "#69847f34" };
-    const wetLines = [
-      ["baseline", t("基准 + 湿家电", "Baseline + wet appliances"), "#5a6f72", "5,4"],
-      ["voluntary_dual", t("自愿 + 湿家电", "Voluntary + wet appliances"), "#1b8a5a", "2,3"],
-      ["direct_2h_staggered", t("直控 + 湿家电", "Direct + wet appliances"), "#b54826", ""],
-    ].map(([key, name, color, dash]) => ({
-      key, name, color, dash, data: day.arms[key].non_hvac_mw,
-      tooltipData: day.arms[key].wet_mw, tooltipName: name.replace(" + ", " · "),
-    }));
-    const [baseline, voluntary, direct] = wetLines;
-    baseline.fill = "#a0beb670";
-    baseline.lower = dry.data;
-    const windows = [METHOD_WINDOWS.solar, { ...METHOD_WINDOWS.evening, name: t("17:00–22:00 晚峰移峰窗", "17:00–22:00 evening shifting window") }];
-    $("#method-nonhvac-caption").textContent =
-      t("{0} · 春季评估周直控湿家电曲线变动最大日。各总负荷曲线为基础负荷叠加对应的湿家电负荷。", "{0} · Spring evaluation day with the largest change in wet-appliance load under direct control. Each total combines the same base load with its wet-appliance profile.", day.date);
-    methodLineChart("method-nonhvac-chart", t("非暖通基础负荷与三种湿家电移峰情景", "Non-HVAC base load and three wet-appliance schedules"),
-      [dry, direct, voluntary, baseline], methodDayOptions(day, windows));
-    methodLegend("method-nonhvac-legend", [dry, baseline, voluntary, direct, ...windows]);
+    const stacked = state.method.wetBasis === "stacked";
+    const mode = state.method.wetMode;
+    const quantity = stacked ? "non_hvac_mw" : "wet_mw";
+    const dry = { id: "baseload", name: t("基础负荷", "Baseload"), type: "area", data: base.base_dry_mw,
+      fill: "#CFD8E1", stroke: "#526778", strokeWidth: 2 };
+    const baseline = { id: "baseline", name: t("基准湿家电", "Baseline wet appliances"), type: "area",
+      fill: "#9AC4DF", stroke: "#1D4E73", dash: "5 4", strokeWidth: 1.8,
+      data: base[quantity], lower: stacked ? dry.data : undefined };
+    const voluntary = { id: "voluntary_dual", name: t("自愿", "Voluntary"), type: "line",
+      stroke: "#127A4D", dash: "2 3", strokeWidth: 2, linecap: "round", data: day.arms.voluntary_dual[quantity] };
+    const direct = { id: "direct_2h_staggered", name: t("强制直控", "Direct"), type: "line",
+      stroke: "#B54826", strokeWidth: 2.2, data: day.arms.direct_2h_staggered[quantity] };
+    const responses = { voluntary: [voluntary], direct: [direct], both: [voluntary, direct] }[mode];
+    const baseSeries = stacked ? [dry] : [];
+    const windows = [METHOD_WINDOWS.solar, METHOD_WINDOWS.evening];
+    const yMax = niceMax(Math.max(...[baseline, voluntary, direct].flatMap(({ data }) => data)) * 1.06, 0.1);
+    $("#method-nonhvac-caption").textContent = stacked
+      ? t("{0} · 春季直控移峰变化最大日。每条曲线都包含同一基础负荷，蓝色区域表示基准湿家电用电。",
+        "{0} · Spring day with the largest direct-control shift. Each curve includes the same baseload. The blue band shows baseline wet-appliance demand.", day.date)
+      : t("{0} · 春季直控移峰变化最大日。曲线从零绘制湿家电功率，蓝色区域表示基准用电。",
+        "{0} · Spring day with the largest direct-control shift. Wet-appliance power is plotted from zero. The blue area shows baseline demand.", day.date);
+    const schedules = [baseline, ...responses];
+    const options = methodDayOptions(day, windows);
+    const tooltipLines = [...baseSeries, ...schedules];
+    methodLineChart("method-nonhvac-chart",
+      stacked ? t("基础负荷上叠加湿家电功率", "Wet-appliance power stacked on baseload")
+        : t("仅看湿家电功率", "Wet-appliance power only"),
+      [...baseSeries, ...responses, baseline], {
+        ...options, yMax, tooltipLines,
+        formatValue: (value, i, line) => stacked && line !== dry
+          ? t("总负荷 {0} · 其中湿家电 {1}", "Total {0} · Wet appliances {1}",
+            options.formatValue(value), options.formatValue(day.arms[line.id].wet_mw[i]))
+          : options.formatValue(value),
+      });
+    methodLegend("method-nonhvac-legend", [...tooltipLines, ...windows]);
   }
 
   init();

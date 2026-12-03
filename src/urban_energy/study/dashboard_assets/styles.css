@@ -187,6 +187,8 @@ button, select, input { font: inherit; color: inherit; }
 /* Segmented Controls */
 .seg-ctrl {
   display: inline-flex;
+  flex-wrap: wrap;
+  max-width: 100%;
   background: var(--surface-alt);
   border: 1px solid var(--line);
   border-radius: 8px;
@@ -211,8 +213,15 @@ button, select, input { font: inherit; color: inherit; }
 .chart-box { position: relative; width: 100%; min-height: 290px; }
 .chart-box.tall { min-height: 330px; }
 .chart-box.insp-chart { min-height: 0; }
-.chart-box svg { display: block; width: 100%; height: auto; user-select: none; }
-.chart-box svg text { font-size: 12px; }
+.chart-box > svg, .chart-plot-scroll > svg { display: block; width: 100%; height: auto; user-select: none; }
+.chart-box > svg text, .chart-plot-scroll > svg text { font-size: 12px; }
+.chart-plot-scroll { overflow-x: auto; }
+.chart-box .axis-title { font-size: 11px; }
+.chart-box .bar-value { font-size: 11px; font-weight: 650; fill: #364c4e; pointer-events: none; }
+.bar-category { pointer-events: none; }
+.bar-group.selectable { cursor: pointer; }
+.bar-group:focus-visible > rect:first-child { stroke: #0b6e72; stroke-width: 1.5; }
+.tradeoff-note { margin-top: 8px; }
 .chart-tooltip, .map-tooltip {
   position: absolute;
   pointer-events: none;
@@ -230,6 +239,7 @@ button, select, input { font: inherit; color: inherit; }
 .tt-title { font-weight: 700; color: #d8ebec; margin-bottom: 4px; border-bottom: 1px solid rgba(255,255,255,0.14); padding-bottom: 3px; }
 .tt-row { display: flex; justify-content: space-between; gap: 12px; }
 .tt-row strong { text-align: right; }
+.chart-tooltip { max-width: calc(100% - 12px); }
 .chart-tooltip .tt-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 5px; }
 
 .callout-strip {
@@ -258,14 +268,7 @@ button, select, input { font: inherit; color: inherit; }
 .legend-inline { margin-top: 0; }
 .legend-row span, .legend-inline span { display: inline-flex; align-items: center; gap: 5px; }
 .sw { display: inline-block; width: 14px; height: 3px; border-radius: 2px; }
-.sw-line { width: 18px; height: 5px; flex-shrink: 0; }
-.sw-dr { background: var(--terra); height: 3px; }
-.sw-mass { border-top: 2px dashed var(--amber); height: 0; }
-.sw-base { border-top: 2px dashed var(--slate); height: 0; }
-.sw-blind, .sw-precondition, .sw-evening { height: 10px; border: 1px solid var(--line); }
-.sw-blind { background: var(--blind-track); height: 7px; border: 0; }
-.sw-precondition { background: var(--precondition-band); }
-.sw-evening { background: var(--evening-band); }
+.sw-svg { display: block; width: 32px; height: 14px; flex-shrink: 0; }
 
 /* Tables */
 .table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 9px; }
@@ -440,6 +443,7 @@ tbody tr.clickable { cursor: pointer; }
 .flow-node .flow-detail { fill: var(--ink-soft); font-size: 14px; font-weight: 400; }
 .method-chart-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
 .method-chart-head h3 { margin-bottom: 0; }
+.method-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-bottom: 6px; }
 .method-figure { min-width: 0; padding: 12px; border: 1px solid var(--line); border-radius: var(--radius); }
 .thermal-map-stage { height: clamp(300px, 32vw, 470px); }
 #ctrl-thermal-layer, #ctrl-ts-channel { max-width: 100%; }
@@ -454,6 +458,7 @@ tbody tr.clickable { cursor: pointer; }
 .method-table th, .method-table td { text-align: left; vertical-align: top; }
 .method-table code, .method-formulas code, .method-notes code { overflow-wrap: anywhere; }
 .method-table tbody th { color: var(--ink); }
+.dr-mechanisms-table tbody th { white-space: nowrap; }
 .method-table tbody th code { white-space: nowrap; overflow-wrap: normal; }
 .method-table [rowspan] { border-inline: 1px solid var(--line); }
 .method-lookups { display: flex; flex-direction: column; gap: 12px; }
@@ -466,7 +471,6 @@ tbody tr.clickable { cursor: pointer; }
 .method-notes dd { color: var(--ink-soft); }
 .download-link { display: inline-block; border: 1px solid var(--line-strong); border-radius: var(--radius); color: var(--teal); padding: 5px 10px; text-decoration: none; font-weight: 650; }
 .download-link:hover { background: var(--teal-soft); border-color: var(--teal); }
-.method-layer .sw { flex-shrink: 0; }
 
 #validation-content { display: grid; gap: 18px; }
 #validation-content[hidden] { display: none; }

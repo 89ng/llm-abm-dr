@@ -78,9 +78,9 @@
               <p class="sub" data-i18n="Click any bar group to switch the active DR case.">点击柱组切换对比机制。</p>
             </div>
             <div class="seg-ctrl" id="tradeoff-metric-tabs">
-              <button class="seg-btn active" data-mode="grid" data-i18n="Grid peak &amp; rebound">电网冲击与反弹</button>
-              <button class="seg-btn" data-mode="pv" data-i18n="Regional vs. building PV">区域与单体光伏</button>
-              <button class="seg-btn" data-mode="social" data-i18n="Comfort &amp; conflicts">舒适与意愿违背</button>
+              <button class="seg-btn active" data-mode="grid" aria-pressed="true" data-i18n="Grid peak &amp; rebound">电网冲击与反弹</button>
+              <button class="seg-btn" data-mode="pv" aria-pressed="false" data-i18n="Regional vs. building PV">区域与单体光伏</button>
+              <button class="seg-btn" data-mode="social" aria-pressed="false" data-i18n="Comfort &amp; conflicts">舒适与意愿违背</button>
             </div>
           </div>
           <div class="chart-box" id="chart-overview-tradeoff"></div>
@@ -92,8 +92,8 @@
               <h2 data-i18n="Physics &amp; behavior sensitivity">物理与行为敏感性</h2>
             </div>
             <div class="seg-ctrl" id="sens-tabs">
-              <button class="seg-btn active" data-sens="alpha" data-i18n="Room feedback α">温控反馈 α</button>
-              <button class="seg-btn" data-sens="weekend" data-i18n="Weekend daytime presence">周末在家情景</button>
+              <button class="seg-btn active" data-sens="alpha" aria-pressed="true" data-i18n="Room feedback α">温控反馈 α</button>
+              <button class="seg-btn" data-sens="weekend" aria-pressed="false" data-i18n="Weekend daytime presence">周末在家情景</button>
             </div>
           </div>
           <div class="chart-box" id="chart-overview-sensitivity"></div>
@@ -268,14 +268,7 @@
         <div class="inspector-charts" id="inspector-charts">
           <div class="subchart-head">
             <h3 data-i18n="Indoor temperature &amp; blinds (ISO 2R2C, °C)">室内温度与外遮阳（ISO 2R2C, °C）</h3>
-            <div class="legend-inline">
-              <span data-i18n-html="&lt;i class=&quot;sw sw-dr&quot;&gt;&lt;/i&gt;DR air temperature T&lt;sub&gt;air&lt;/sub&gt;"><i class="sw sw-dr"></i>DR 空气温度 T<sub>air</sub></span>
-              <span data-i18n-html="&lt;i class=&quot;sw sw-mass&quot;&gt;&lt;/i&gt;DR thermal mass T&lt;sub&gt;mass&lt;/sub&gt;"><i class="sw sw-mass"></i>DR 蓄热体 T<sub>mass</sub></span>
-              <span data-i18n-html="&lt;i class=&quot;sw sw-base&quot;&gt;&lt;/i&gt;Baseline T&lt;sub&gt;air&lt;/sub&gt;"><i class="sw sw-base"></i>基准 T<sub>air</sub></span>
-              <span data-i18n-html="&lt;i class=&quot;sw sw-blind&quot;&gt;&lt;/i&gt;Blinds closed"><i class="sw sw-blind"></i>外遮阳闭合</span>
-              <span data-i18n-html="&lt;i class=&quot;sw sw-precondition&quot;&gt;&lt;/i&gt;13:00–15:00 preconditioning"><i class="sw sw-precondition"></i>13:00–15:00 预调温</span>
-              <span data-i18n-html="&lt;i class=&quot;sw sw-evening&quot;&gt;&lt;/i&gt;17:00–22:00 evening peak"><i class="sw sw-evening"></i>17:00–22:00 晚峰</span>
-            </div>
+            <div class="legend-inline" id="insp-temp-legend"></div>
           </div>
           <div class="chart-box insp-chart" id="chart-insp-temp"></div>
 
@@ -476,7 +469,7 @@
 
       <article class="card">
         <div class="card-head"><h2 data-i18n="Unified DR Mechanisms (Thermal + Wet Appliances)">统一需求响应机制（暖通与湿家电）</h2></div>
-        <div class="table-wrap method-table">
+        <div class="table-wrap method-table dr-mechanisms-table">
           <table>
             <thead><tr>
               <th scope="col" data-i18n="DR case">对比机制</th>
@@ -488,7 +481,7 @@
               <tr><th scope="row" data-i18n="Baseline (No DR)">无干预基准</th><td data-i18n="Normal temperature control">常规温控</td><td data-i18n="Normal temperature control">常规温控</td><td data-i18n="Original cycle schedule">原始运行时序</td></tr>
               <tr><th scope="row" data-i18n="Voluntary DR">自愿双窗口</th><td data-i18n="Raise heating or lower cooling setpoints within reported tolerance.">按申报容忍度提高供暖或降低制冷设定值。</td><td data-i18n="Reverse the setpoint change from 17:00–22:00. Respect evening refusal and reported tolerance. Indoor temperature must be 19–26°C.">17:00–22:00 反向调温。尊重晚间拒参与申报容忍度，室温须在 19–26°C 范围内。</td><td data-i18n="Shift eligible cycles for enrolled households with HEMS consent for each appliance.">参与住户的托管设备可按可行条件移峰。</td></tr>
               <tr><th scope="row" data-i18n="Direct 2h (Sync)">直控 2h 同步</th><td rowspan="3" data-i18n="Add 5 K to the heating supply temperature under WCC. Set summer heat pump precooling to 23°C.">气候补偿供暖供水温度提高 5 K。夏季热泵预冷设定为 23°C。</td><td>17:00–19:00 <span data-i18n="stop">停机</span></td><td rowspan="3" data-i18n="Shift eligible cycles toward midday PV. Defer feasible cycles across the full 17:00–22:00 window in all three direct cases.">可行周期向午间光伏高峰转移。三种直控均在完整的 17:00–22:00 窗口内推迟可行周期。</td></tr>
-              <tr><th scope="row" data-i18n="Direct 2h (Staggered)">直控 2h 错峰</th><td data-i18n="Three stop groups: 17:00–19:00, 17:30–19:30, 18:00–20:00">三组依次停机：17:00–19:00、17:30–19:30、18:00–20:00</td></tr>
+              <tr><th scope="row" data-i18n="Direct 2h (Staggered)">直控 2h 错峰</th><td data-i18n="Buildings are split into three equal groups, each off for two hours: 17:00–19:00, 17:30–19:30, or 18:00–20:00. Each group can restart half an hour after the previous one, spreading the rise in citywide demand.">建筑按栋数均分为三组，分别在 17:00–19:00、17:30–19:30 和 18:00–20:00 停机。三组间隔半小时恢复运行，减缓了全城用电负荷的骤升。</td></tr>
               <tr><th scope="row" data-i18n="Direct 5h Stop">直控 5h 停机</th><td>17:00–22:00 <span data-i18n="stop">停机</span></td></tr>
             </tbody>
           </table>
@@ -510,13 +503,38 @@
                 <button class="seg-btn" data-value="summer" aria-pressed="false" data-i18n="Summer heatwave day">夏季热浪单日</button>
               </div>
             </div>
+            <div class="method-controls">
+              <span class="sub" data-i18n="HVAC DR mode">暖通响应模式</span>
+              <div class="seg-ctrl" id="method-day-mode-tabs" role="group" aria-label="暖通响应模式" data-i18n-aria="HVAC DR mode">
+                <button type="button" class="seg-btn" data-value="voluntary_dual" aria-pressed="false" data-i18n="Voluntary">自愿</button>
+                <button type="button" class="seg-btn" data-value="direct_2h_sync" aria-pressed="false" data-i18n="Direct 2h">2h 强制</button>
+                <button type="button" class="seg-btn active" data-value="direct_2h_staggered" aria-pressed="true" data-i18n="Staggered 2h">2h 错峰</button>
+                <button type="button" class="seg-btn" data-value="direct_5h" aria-pressed="false" data-i18n="Direct 5h">5h 强制</button>
+                <button type="button" class="seg-btn" data-value="all" aria-pressed="false" data-i18n="All">共同显示</button>
+              </div>
+            </div>
             <p class="sub" id="method-day-caption" aria-live="polite"></p>
             <div class="chart-box" id="method-day-chart"></div>
             <div class="legend-row" id="method-day-legend"></div>
           </div>
           <div class="method-figure">
             <h3 data-i18n="Non-HVAC load and wet-appliance shifting">非暖通单日负荷与湿家电移峰</h3>
-            <p class="sub" id="method-nonhvac-caption"></p>
+            <div class="method-controls">
+              <span class="sub" data-i18n="Display basis">显示方式</span>
+              <div class="seg-ctrl" id="method-nonhvac-basis-tabs" role="group" aria-label="显示方式" data-i18n-aria="Display basis">
+                <button type="button" class="seg-btn active" data-value="stacked" aria-pressed="true" data-i18n="Stacked on baseload">基础负荷上叠加</button>
+                <button type="button" class="seg-btn" data-value="wet_only" aria-pressed="false" data-i18n="Wet appliances only">仅看湿家电</button>
+              </div>
+            </div>
+            <div class="method-controls">
+              <span class="sub" data-i18n="DR mode">响应模式</span>
+              <div class="seg-ctrl" id="method-nonhvac-mode-tabs" role="group" aria-label="响应模式" data-i18n-aria="DR mode">
+                <button type="button" class="seg-btn" data-value="voluntary" aria-pressed="false" data-i18n="Voluntary">自愿</button>
+                <button type="button" class="seg-btn active" data-value="direct" aria-pressed="true" data-i18n="Direct">强制直控</button>
+                <button type="button" class="seg-btn" data-value="both" aria-pressed="false" data-i18n="Both">共同显示</button>
+              </div>
+            </div>
+            <p class="sub" id="method-nonhvac-caption" aria-live="polite"></p>
             <div class="chart-box" id="method-nonhvac-chart"></div>
             <div class="legend-row" id="method-nonhvac-legend"></div>
           </div>
@@ -562,7 +580,7 @@
         <dl class="method-notes">
           <div><dt data-i18n="Electricity and heat">电力与热力</dt><dd data-i18n="Electricity (MWₑ, MWhₑ) and delivered heat (MWₜₕ, MWhₜₕ) are reported separately across heating systems.">不同供暖系统的电力（MWₑ、MWhₑ）与供热（MWₜₕ、MWhₜₕ）分别报告。</dd></div>
           <div><dt data-i18n="Two measures of PV use">两种光伏消纳口径</dt><dd data-i18n="Regional PV use matches total city generation with total demand at each time step. Building-level self-consumption matches generation and demand within each building.">区域光伏消纳按每个时步全城总发电和总用电的重合量计算。单体光伏自用率按各栋建筑内部发电和用电的重合量计算。</dd></div>
-          <div><dt data-i18n="Sample weights">抽样权重</dt><dd data-i18n="All city totals use Horvitz–Thompson weights to expand the 480-building stratified sample to 32,145 buildings and 151,291 dwellings.">全城总量使用 Horvitz–Thompson 权重，将 480 栋建筑的分层样本扩展至 32,145 栋建筑和 151,291 户。</dd></div>
+          <div><dt data-i18n="Sample weights">抽样权重</dt><dd data-i18n="City totals weight the 480 simulated buildings by wₕ = 1/πₕ. The inventory contains 32,145 buildings and 151,291 dwellings. The weighted sample represents an estimated 147,128 dwellings. Each 250 m cell uses simulated results where available and estimates from the same stratum for its other buildings.">用 wₕ = 1/πₕ 对 480 栋模拟建筑的结果加权，估算全城总量。住宅底账有 32,145 栋、151,291 户，样本加权估计为 147,128 户。250 m 网格保留已模拟建筑的结果，其余建筑采用同层估计值。</dd></div>
           <div><dt data-i18n="Comfort and willingness">舒适与意愿</dt><dd data-i18n="Comfort exposure uses winter temperatures below 19°C and summer temperatures above 28°C. Willingness conflicts count dwellings called despite Rarely/Never evening willingness or where temperatures depart from the baseline beyond the reported tolerance.">冬季室温低于 19°C、夏季高于 28°C 时累计在室暴露。对晚间很少或从不愿参与的住户实施响应，或温度偏离基准超出自报容忍度，均计为意愿违背。</dd></div>
         </dl>
       </article>

@@ -6,6 +6,7 @@ import json
 import re
 import shutil
 import subprocess
+from html import escape
 from html.parser import HTMLParser
 from xml.etree import ElementTree as ET
 
@@ -337,12 +338,21 @@ def test_build_dashboard_splits_core_and_inspectors(tmp_path, method_sources, wi
             nodes = page.findall("./mxGraphModel/root/mxCell[@vertex='1']")
             edges = page.findall("./mxGraphModel/root/mxCell[@edge='1']")
             assert [node.get("id") for node in nodes] == [node["id"] for node in graph["nodes"]]
-            assert all(node.find("mxGeometry") is not None for node in nodes)
             for node, data in zip(nodes, graph["nodes"]):
-                assert data["title"][i] in node.get("value")
-            assert {(edge.get("source"), edge.get("target")) for edge in edges} == {
-                (edge["source"], edge["target"]) for edge in graph["edges"]
-            }
+                geometry = node.find("mxGeometry")
+                assert [int(geometry.get(dim)) for dim in ("x", "y", "width", "height")] == [
+                    data["x"], data["y"], 236, 70,
+                ]
+                assert data["w"] == 236 and data["h"] == 70 and len(data["detail"]) <= 2
+                assert node.get("value") == "<br>".join([
+                    f"<b>{escape(data['title'][i])}</b>", *(escape(line[i]) for line in data["detail"]),
+                ])
+            assert len(edges) == len(graph["edges"])
+            for edge, data in zip(edges, graph["edges"]):
+                assert (edge.get("source"), edge.get("target")) == (data["source"], data["target"])
+                style = dict(part.split("=") for part in edge.get("style").strip(";").split(";"))
+                for attr, port in (("exit", data["exit"]), ("entry", data["entry"])):
+                    assert tuple(float(style[f"{attr}{axis}"]) for axis in "XY") == dash.PORTS[port]
 
     insp = json.loads((out / "data" / "inspectors" / "EG1.json").read_text(encoding="utf-8"))
     assert insp["egid"] == "EG1"
@@ -350,6 +360,31 @@ def test_build_dashboard_splits_core_and_inspectors(tmp_path, method_sources, wi
     assert insp["meta"]["era"] == ">2010"
     assert insp["weeks"]["winter"]["arms"]["baseline"]["heat_th_kw"] == [4.5, 2.0]
     assert insp["weeks"]["summer"]["arms"]["direct_2h_staggered"]["cool_th_kw"] == [3.5, 1.0]
+
+
+def test_method_workflow_uses_production_stratifiers_and_expands_only_in_report():
+    graphs = dash._method_flowcharts()
+    nodes = {node["id"]: node for node in graphs["dr"]["nodes"]}
+    assert set(nodes) == {"weather", "survey", "replay", "stock", "sample", "engine", "arms", "report"}
+    assert {tuple(edge[k] for k in ("source", "target", "exit", "entry")) for edge in graphs["dr"]["edges"]} == {
+        ("stock", "sample", "right", "left"), ("sample", "engine", "right", "left"),
+        ("engine", "arms", "right", "left"), ("arms", "report", "bottom", "top"),
+        *((source, "engine", "bottom", "top") for source in ("weather", "survey", "replay")),
+    }
+    for language in (0, 1):
+        mentions = []
+        for page, graph in graphs.items():
+            for node in graph["nodes"]:
+                lines = [node["title"][language], *(line[language] for line in node["detail"])]
+                if re.search(r"Horvitz|\bHT\b|πₕ|wₕ", " ".join(lines)):
+                    mentions.append((page, node["id"]))
+        assert mentions == [("dr", "report")]
+    assert nodes["sample"]["detail"] == [
+        ("480 栋 · 供暖系统 · 住宅规模", "480 buildings · heating · size class"),
+        ("新建或既有 · 有无屋顶光伏", "New/existing · with/without PV"),
+    ]
+    assert nodes["stock"]["detail"][-1] == ("32,145 栋 · 151,291 户", "32,145 buildings · 151,291 homes")
+    assert nodes["report"]["detail"][-1] == ("250 m 网格估算", "250 m grid estimates")
 
 
 def test_extract_map_boundaries(tmp_path):
@@ -415,33 +450,46 @@ def test_dashboard_js_syntax_valid_if_node_available(node):
     assert proc.returncode == 0, proc.stderr
 
 
+_HAN = re.compile(r"[\u3400-\u9fff\U00020000-\U000323af]")
+
+
+class DashboardMarkup(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.tags = []
+        self.stack = []
+        self.untranslated = []
+        self.ablation = None
+        self.controls = {}
+        self.text = {}
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        self.tags.append((tag, attrs))
+        if tag == "button":
+            group = next((parent["id"] for _, parent in reversed(self.stack)
+                          if "id" in parent and "seg-ctrl" in parent.get("class", "").split()), None)
+            if group:
+                self.controls.setdefault(group, []).append(attrs)
+        if attrs.get("id") == "validation-ablation":
+            self.ablation = next((attrs for tag, attrs in reversed(self.stack) if tag == "details"), None)
+        if tag not in {"meta", "link", "input", "br", "hr", "img"}:
+            self.stack.append((tag, attrs))
+
+    def handle_endtag(self, tag):
+        assert self.stack.pop()[0] == tag
+
+    def handle_data(self, data):
+        if self.stack and data.strip():
+            parent = self.stack[-1][1]
+            self.text[id(parent)] = self.text.get(id(parent), "") + data
+        if _HAN.search(data) and not any("data-i18n" in attrs or "data-i18n-html" in attrs
+                                        for _, attrs in self.stack):
+            self.untranslated.append(data)
+
+
 def test_bilingual_dashboard_assets():
-    class Assets(HTMLParser):
-        def __init__(self):
-            super().__init__()
-            self.tags = []
-            self.stack = []
-            self.untranslated = []
-            self.ablation = None
-
-        def handle_starttag(self, tag, attrs):
-            attrs = dict(attrs)
-            self.tags.append((tag, attrs))
-            if attrs.get("id") == "validation-ablation":
-                self.ablation = next((attrs for tag, attrs in reversed(self.stack) if tag == "details"), None)
-            if tag not in {"meta", "link", "input", "br", "hr", "img"}:
-                self.stack.append((tag, attrs))
-
-        def handle_endtag(self, tag):
-            assert self.stack.pop()[0] == tag
-
-        def handle_data(self, data):
-            if han.search(data) and not any("data-i18n" in attrs or "data-i18n-html" in attrs
-                                            for _, attrs in self.stack):
-                self.untranslated.append(data)
-
-    han = re.compile(r"[\u3400-\u9fff\U00020000-\U000323af]")
-    assets = Assets()
+    assets = DashboardMarkup()
     assets.feed((dash.ASSETS_DIR / "index.html").read_text(encoding="utf-8"))
     tabs = [attrs for _, attrs in assets.tags if attrs.get("role") == "tab"]
     assert [(attrs["data-layer"], attrs["data-i18n"]) for attrs in tabs] == [
@@ -469,8 +517,8 @@ def test_bilingual_dashboard_assets():
     for _, attrs in assets.tags:
         for name, value in attrs.items():
             if name.startswith("data-i18n"):
-                assert value and not han.search(value)
-            elif value and han.search(value):
+                assert value and not _HAN.search(value)
+            elif value and _HAN.search(value):
                 assert translated_attrs.get(name) in attrs, (name, value)
     assert any(attrs.get("data-i18n-html") for _, attrs in assets.tags)
     assert all(not attrs.get(attr, "").startswith(("https:", "http:", "//"))
@@ -478,6 +526,93 @@ def test_bilingual_dashboard_assets():
     css = (dash.ASSETS_DIR / "styles.css").read_text(encoding="utf-8")
     assert re.search(r"\.validation-sources a\s*\{[^}]*color:\s*#1d4ed8;[^}]*text-decoration:\s*underline;"
                      r"[^}]*text-underline-offset:\s*2px;", css)
+
+
+_DASHBOARD_DOM = r"""
+class Element {
+  constructor(tag) {
+    this.tag = tag;
+    this.children = [];
+    this.attrs = {};
+    this.dataset = {};
+    this.style = {};
+    this.events = {};
+    this.clientWidth = 640;
+    this.clientHeight = 244;
+    this.classList = {
+      toggle: (name, on) => {
+        const classes = new Set((this.className || "").split(" ").filter(Boolean));
+        if (on) classes.add(name); else classes.delete(name);
+        this.className = [...classes].join(" ");
+      },
+      add: (name) => this.classList.toggle(name, true),
+      remove: (name) => this.classList.toggle(name, false),
+      contains: (name) => (this.className || "").split(" ").includes(name),
+    };
+  }
+  set innerHTML(value) { this.html = value; this.children = []; }
+  get innerHTML() { return this.html || ""; }
+  setAttribute(key, value) {
+    this.attrs[key] = value;
+    if (key === "class") this.className = value;
+  }
+  getAttribute(key) { return this.attrs[key]; }
+  append(...nodes) { this.children.push(...nodes); }
+  appendChild(node) { this.append(node); }
+  replaceChildren(...nodes) { this.innerHTML = ""; this.children = nodes; }
+  querySelector(selector) {
+    const match = selector.match(/^\[([^=]+)="([^"]+)"\]$/);
+    return descendants(this).find((child) => match ? child.attrs[match[1]] === match[2]
+      : "." + child.className === selector);
+  }
+  querySelectorAll(selector) {
+    if (selector === ".flow-node text") {
+      return this.children.filter((node) => node.className === "flow-node")
+        .flatMap((node) => node.children.filter((child) => child.tag === "text"));
+    }
+    return [];
+  }
+  getComputedTextLength() { return +this.attrs.textLength || (this.textContent || "").length * 8; }
+  addEventListener(name, callback) { this.events[name] = callback; }
+  getBoundingClientRect() { return {left: 0, top: 0, width: this.clientWidth, height: this.clientHeight}; }
+  getContext() { return new Proxy({measureText: (value) => ({width: value.length * 6})}, { get: (ctx, key) => ctx[key] ?? (() => {}) }); }
+  focus() { this.events.focus?.(); }
+}
+const descendants = (node) => node.children.flatMap((child) => [child, ...descendants(child)]);
+const nodes = new Map();
+const get = (id) => {
+  if (!nodes.has(id)) nodes.set(id, new Element(id));
+  return nodes.get(id);
+};
+const legendText = (legend) => legend.children.map((entry) => entry.children[1].textContent).join(" · ");
+const legendMatches = (legend, chart, types) => {
+  const plot = descendants(chart);
+  assert.equal(legend.children.length, types.length, legend.tag);
+  legend.children.forEach((entry, i) => {
+    const [swatch, label] = entry.children;
+    assert.ok(label.textContent);
+    assert.equal(swatch.tag, "svg");
+    assert.deepEqual(swatch.attrs, {class: "sw-svg", viewBox: "0 0 32 14", "aria-hidden": "true", focusable: "false"});
+    const [rect, path] = swatch.children;
+    const type = types[i];
+    const line = type === "line" ? rect : path;
+    if (type !== "line") {
+      assert.equal(rect.tag, "rect");
+      const sizes = {area: ["2", "4", "28", "8"], bar: ["10", "2", "12", "10"], window: ["2", "2", "28", "10"]};
+      assert.deepEqual(["x", "y", "width", "height"].map((key) => rect.attrs[key]), sizes[type]);
+      assert.ok(plot.some((mark) => ["rect", "polygon", "path"].includes(mark.tag) && mark.attrs.fill === rect.attrs.fill), rect.attrs.fill);
+    }
+    if (line) {
+      assert.equal(line.tag, "path");
+      assert.equal(line.attrs.d, type === "line" ? "M2 7 H30" : "M2 4 H30");
+      const keys = ["stroke", "stroke-width", "stroke-dasharray", "stroke-linecap"];
+      assert.ok(line.attrs.stroke && line.attrs["stroke-width"]);
+      assert.ok(plot.some((mark) => ["polyline", "path", "line"].includes(mark.tag)
+        && keys.every((key) => mark.attrs[key] === line.attrs[key])), JSON.stringify(line.attrs));
+    }
+  });
+};
+"""
 
 
 def test_validation_renders_every_english_view_without_chinese(node, validation_report_paths):
@@ -493,32 +628,7 @@ const source = fs.readFileSync(process.argv[1], "utf8").replace(
   /\binit\(\);\s*\}\)\(\);\s*$/,
   "globalThis.view = { state, setupLanguage, setupControls, renderValidation };\n})();"
 );
-class Element {
-  constructor(tag) {
-    this.tag = tag;
-    this.children = [];
-    this.attrs = {};
-    this.dataset = {};
-    this.classList = {toggle: () => {}};
-    this.style = {};
-    this.events = {};
-    this.clientWidth = 640;
-    this.clientHeight = 244;
-  }
-  setAttribute(key, value) { this.attrs[key] = value; }
-  getAttribute(key) { return this.attrs[key]; }
-  append(...nodes) { this.children.push(...nodes); }
-  appendChild(node) { this.append(node); }
-  replaceChildren(...nodes) { this.children = nodes; this.innerHTML = ""; }
-  querySelector(selector) { return this.children.find((child) => "." + child.className === selector); }
-  addEventListener(name, callback) { this.events[name] = callback; }
-  getBoundingClientRect() { return {left: 0, top: 0, width: this.clientWidth, height: this.clientHeight}; }
-}
-const nodes = new Map();
-const get = (id) => {
-  if (!nodes.has(id)) nodes.set(id, new Element(id));
-  return nodes.get(id);
-};
+""" + _DASHBOARD_DOM + r"""
 const modes = {
   meter: ["electricity", "gas"], heating: ["eui", "peak"],
   ekz: ["winter_djf", "summer_jja", "hp"], sion: ["fig9_1h_cut_2h_rest", "fig10_2h_cut_4h_rest"],
@@ -612,10 +722,13 @@ for (const [card, controls] of Object.entries(buttons)) {
       assert.match(bars[0].children[0].textContent, /Residential only \(ours\)/);
       assert.match(bars[1].children[0].textContent, /Ours total/);
       assert.match(bars[expected.length - 1].children[0].textContent, /Vaud GRD metered \(households\)/);
+      legendMatches(get("#validation-meter-legend"), get("#validation-meter-chart"), Array(mode === "gas" ? 1 : 3).fill("bar"));
+      assert.ok(descendants(get("#validation-meter-chart")).some((mark) => mark.attrs["data-axis"] === "left"
+        && mark.textContent === (mode === "gas" ? "Fuel (GWh)" : "Electricity (GWhₑ)")));
     }
     if (mode === "electricity") {
       assert.match(get("#validation-meter-guide").textContent, /How to read \(left to right\).*"Ours total"/);
-      assert.match(get("#validation-meter-legend").innerHTML, /Common areas.*Electric hot water.*Mixed-use housing/);
+      assert.match(legendText(get("#validation-meter-legend")), /Common areas.*Electric hot water.*Mixed-use housing/);
     }
     if (mode === "gas") {
       assert.match(get("#validation-meter-note").textContent, /500\.0 GWh of fuel, excluding Lutry/);
@@ -624,22 +737,27 @@ for (const [card, controls] of Object.entries(buttons)) {
       assert.match(JSON.stringify(get("#validation-meter-chart")), /Vaud RegEner · 500\.0/);
     }
     if (mode === "eui") {
-      const legend = get("#validation-heating-legend").innerHTML;
+      const legend = legendText(get("#validation-heating-legend"));
       assert.match(legend, /2024 weather run \(ours\).*2050 simulation \(ours\)/);
-      assert.doesNotMatch(legend, /#6d28d9|#be123c/);
+      legendMatches(get("#validation-heating-legend"), get("#validation-heating-chart"), ["bar", "bar", "bar", "bar", "line"]);
+      assert.ok(descendants(get("#validation-heating-chart")).some((mark) => mark.textContent === "kWhₜₕ/(m²·yr)" && mark.attrs["data-axis"] === "left"));
     }
     if (mode === "peak") {
-      const legend = get("#validation-heating-legend").innerHTML;
+      const legend = legendText(get("#validation-heating-legend"));
       const chart = get("#validation-heating-chart").children[0];
       const fills = new Set(chart.children.filter((node) => node.tag === "rect").map((node) => node.attrs.fill));
       for (const fill of ["#6d28d9", "#be123c", "#f1f0ed"]) assert.ok(fills.has(fill));
-      assert.ok(chart.children.some((node) => node.attrs.stroke === "#334155" && node.attrs["stroke-dasharray"]));
-      assert.match(legend, /Design heating power \(ours, −4\.3°C\).*Cold-day peak \(ours, &lt;2°C\)/);
-      assert.match(legend, /QBuildings median \(42\.8 W\/m²\).*SIA 384\/2 typical range \(25–70 W\/m²\)/);
+      assert.ok(chart.children.some((node) => node.attrs.stroke === "#334155" && node.attrs["stroke-dasharray"] === "4 4"
+        && node.attrs["stroke-width"] === "1"));
+      legendMatches(get("#validation-heating-legend"), chart, ["bar", "bar", "bar", "bar", "line", "window"]);
+      assert.ok(chart.children.some((mark) => mark.textContent === "Wₜₕ/m²" && mark.attrs["data-axis"] === "left"));
+      assert.match(legend, /Design heating power \(ours, −4\.3°C\).*Cold-day peak \(ours, <2°C\)/);
+      assert.match(legend, /QBuildings median \(42\.8 Wₜₕ\/m²\).*SIA 384\/2 typical range \(25–70 Wₜₕ\/m²\)/);
     }
     if (card === "sion") {
-      const legend = get("#validation-sion-legend").innerHTML;
-      assert.match(legend, /#d97706.*Sion 73-home field test.*#0e7490.*Mechanical TRV \(ours\).*#7c3aed.*Ideal thermostat \(ours\)/);
+      const legend = get("#validation-sion-legend");
+      assert.match(legendText(legend), /Sion 73-home field test · reference day.*TRV cut \(ours\).*Ideal thermostat cut \(ours\)/);
+      legendMatches(legend, get("#validation-sion-chart"), [...Array(6).fill("line"), "window"]);
       assert.match(hover("sion"), /TRV reference \(ours\).*Ideal thermostat cut \(ours\)/);
       const metrics = get("#validation-sion-metrics").innerHTML;
       assert.ok(metrics.includes(mode === "fig9_1h_cut_2h_rest"
@@ -647,6 +765,7 @@ for (const [card, controls] of Object.entries(buttons)) {
         : "α=0.25: 1.12× · α=1.0: 1.25× · Sion: 1.89×"));
       assert.match(metrics, /Original-peak shed.*Full event \+ recovery max/);
     }
+    if (card === "ekz") legendMatches(get("#validation-ekz-legend"), get("#validation-ekz-chart"), Array(mode === "hp" ? 4 : 2).fill("line"));
     if (mode === "hp") {
       assert.match(hover("ekz"), /Single-family heat pumps \(ours\).*Multi-family heat pumps \(ours\)/);
       assert.match(get("#validation-ekz-metrics").innerHTML, /2\.307 vs 2\.644 \(−12\.8%\).*0\.841 vs 0\.547 \(\+53\.7%\)/);
@@ -676,7 +795,7 @@ assert.match(get("#validation-pv-note").textContent, /earliest installation date
 assert.match(get("#validation-cooling").innerHTML, /Free-running \(no cooling or summer heating\) \(ours\).*0\.000.*0\.0/);
 assert.match(get("#validation-cooling-note").textContent, /55\.4%.*12\.3%/);
 languages[0].events.click();
-assert.match(get("#validation-heating-legend").innerHTML, /模型设计供暖功率（本模型，−4\.3°C 工况）/);
+assert.match(legendText(get("#validation-heating-legend")), /模型设计供暖功率（本模型，−4\.3°C 工况）/);
 assert.match(get("#validation-ekz-note").textContent, /16 户试点家庭的 21 天工作日用电曲线循环拼接/);
 assert.match(hover("sion"), /理想温控器停机曲线（本模型）/);
 languages[1].events.click();
@@ -687,3 +806,669 @@ check();
     proc = subprocess.run([node, "-e", script, str(dash.ASSETS_DIR / "app.js")],
                           input=json.dumps(summary), capture_output=True, text=True)
     assert proc.returncode == 0, proc.stderr
+
+
+def test_m3_control_and_staggered_table_copy():
+    assets = DashboardMarkup()
+    assets.feed((dash.ASSETS_DIR / "index.html").read_text(encoding="utf-8"))
+    elements = {attrs["id"]: attrs for _, attrs in assets.tags if "id" in attrs}
+    expected = [
+        ("method-nonhvac-basis-tabs", "显示方式", "Display basis", "stacked", [
+            ("stacked", "基础负荷上叠加", "Stacked on baseload"), ("wet_only", "仅看湿家电", "Wet appliances only"),
+        ]),
+        ("method-nonhvac-mode-tabs", "响应模式", "DR mode", "direct", [
+            ("voluntary", "自愿", "Voluntary"), ("direct", "强制直控", "Direct"), ("both", "共同显示", "Both"),
+        ]),
+        ("method-day-mode-tabs", "暖通响应模式", "HVAC DR mode", "direct_2h_staggered", [
+            ("voluntary_dual", "自愿", "Voluntary"), ("direct_2h_sync", "2h 强制", "Direct 2h"),
+            ("direct_2h_staggered", "2h 错峰", "Staggered 2h"), ("direct_5h", "5h 强制", "Direct 5h"),
+            ("all", "共同显示", "All"),
+        ]),
+    ]
+    for group, zh, en, default, buttons in expected:
+        assert [elements[group][key] for key in ("role", "aria-label", "data-i18n-aria")] == ["group", zh, en]
+        assert any(attrs.get("data-i18n") == en and assets.text[id(attrs)] == zh for tag, attrs in assets.tags if tag == "span")
+        assert [(attrs["data-value"], assets.text[id(attrs)], attrs["data-i18n"])
+                for attrs in assets.controls[group]] == buttons
+        for attrs in assets.controls[group]:
+            active = attrs["data-value"] == default
+            assert attrs["type"] == "button"
+            assert (attrs["aria-pressed"] == "true") == ("active" in attrs["class"].split()) == active
+    assert elements["method-nonhvac-caption"]["aria-live"] == "polite"
+    cell = next(attrs for tag, attrs in assets.tags if tag == "td" and attrs.get("data-i18n", "").startswith("Buildings are split"))
+    assert cell["data-i18n"] == ("Buildings are split into three equal groups, each off for two hours: "
+                                "17:00–19:00, 17:30–19:30, or 18:00–20:00. Each group can restart half an hour "
+                                "after the previous one, spreading the rise in citywide demand.")
+    assert assets.text[id(cell)] == "建筑按栋数均分为三组，分别在 17:00–19:00、17:30–19:30 和 18:00–20:00 停机。三组间隔半小时恢复运行，减缓了全城用电负荷的骤升。"
+    guide = next(attrs for tag, attrs in assets.tags if tag == "dd" and attrs.get("data-i18n", "").startswith("City totals weight"))
+    for string in (guide["data-i18n"], assets.text[id(guide)]):
+        assert all(token in string for token in ("wₕ = 1/πₕ", "480", "32,145", "151,291", "147,128", "250 m"))
+
+
+@pytest.fixture
+def built_dashboard():
+    output = dash.REPO_ROOT / dash.DEFAULT_OUTPUT
+    if not (output / "data" / "core.json").is_file():
+        pytest.skip("Run the regional dashboard build to generate the production comparison data")
+    return output
+
+
+_STUDY_HARNESS = r"""
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+const markup = JSON.parse(fs.readFileSync(0, "utf8"));
+const output = process.argv[2];
+const source = fs.readFileSync(process.argv[1], "utf8").replace(
+  /\binit\(\);\s*\}\)\(\);\s*$/,
+  "globalThis.view = { state, setupLanguage, setupControls, renderActiveLayer, renderInspectorDetail };\n})();"
+);
+""" + _DASHBOARD_DOM + r"""
+const controls = Object.fromEntries(Object.entries(markup.controls).map(([group, buttons]) => [
+  group, buttons.map(({ attrs, text }, i) => {
+    const button = get(`#${group} button ${i}`);
+    button.textContent = text;
+    for (const [key, value] of Object.entries(attrs)) {
+      button.setAttribute(key, value);
+      if (key.startsWith("data-")) button.dataset[key.slice(5)] = value;
+    }
+    return button;
+  }),
+]));
+const languages = ["zh", "en"].map((lang) => {
+  const button = get("#lang-" + lang);
+  button.dataset.lang = lang;
+  return button;
+});
+const tabs = markup.tabs.map((layer) => {
+  const tab = get("#tab-" + layer);
+  tab.dataset.layer = layer;
+  return tab;
+});
+const localizedGroups = markup.groups.map((attrs) => {
+  const group = get("#" + attrs.id);
+  group.setAttribute("aria-label", attrs["aria-label"]);
+  group.setAttribute("data-i18n-aria", attrs["data-i18n-aria"]);
+  return group;
+});
+const windowEvents = {};
+const select = get("#ctrl-thermal-layer");
+select.selectedOptions = [{textContent: "H/A"}];
+get("#validation-ekz-day").value = "weekday";
+const document = {
+  documentElement: get("html"),
+  querySelector: (selector) => {
+    const button = selector.match(/^#([^ ]+) \[data-value="([^"]+)"\]$/);
+    return button ? controls[button[1]].find((entry) => entry.dataset.value === button[2]) : get(selector);
+  },
+  querySelectorAll: (selector) => {
+    if (selector === "#lang-switch .seg-btn") return languages;
+    if (selector === ".tab-btn") return tabs;
+    if (selector === "[data-i18n]") return Object.values(controls).flat();
+    if (selector === "[data-i18n-aria]") return localizedGroups;
+    if (selector === ".chart-tooltip, .map-tooltip") return [...nodes.values()].flatMap(descendants)
+      .filter((node) => node.className === "chart-tooltip" || node.className === "map-tooltip");
+    return controls[selector.match(/^#([^ ]+) \.seg-btn$/)?.[1]] || [];
+  },
+  createElement: (tag) => new Element(tag), createElementNS: (_, tag) => new Element(tag),
+  getElementById: (id) => get("#" + id),
+};
+const sandbox = {document, URL, window: {
+  location: {href: "http://localhost/?lang=zh"}, history: {replaceState: () => {}}, scrollTo: () => {},
+  addEventListener: (name, handler) => { windowEvents[name] = handler; },
+}};
+vm.runInNewContext(source, sandbox);
+const { state, setupLanguage, setupControls, renderActiveLayer, renderInspectorDetail } = sandbox.view;
+state.core = JSON.parse(fs.readFileSync(path.join(output, "data", "core.json"), "utf8"));
+setupLanguage();
+setupControls();
+const clickTab = (layer) => get("#tab-" + layer).events.click();
+const buttons = (group) => controls[group];
+const click = (group, value, key = "value") => {
+  const button = buttons(group).find((btn) => btn.dataset[key] === value);
+  button.events.click();
+  return button;
+};
+const pressed = (group, value, key = "value") => {
+  for (const button of buttons(group)) {
+    const active = button.dataset[key] === value;
+    assert.equal(button.classList.contains("active"), active);
+    assert.equal(button.attrs["aria-pressed"], String(active));
+  }
+};
+const chart = (id) => descendants(get("#" + id)).find((n) => n.tag === "svg");
+const marks = (svg, tag) => svg.children.filter((n) => n.tag === tag);
+const hover = (id, slot = 20) => {
+  const svg = chart(id);
+  const hit = svg.children.find((n) => n.events.pointermove);
+  const [,,, height] = svg.attrs.viewBox.split(" ").map(Number);
+  const x = +hit.attrs.x + +hit.attrs.width * slot / 96;
+  hit.events.pointermove({clientX: x, clientY: height / 2});
+  return get("#" + id).querySelector(".chart-tooltip").innerHTML;
+};
+const close = (a, b, epsilon = 1e-7) => assert.ok(Math.abs(a - b) <= epsilon, `${a} ≠ ${b}`);
+const noHan = () => {
+  const visible = (node) => [node.textContent, node.innerHTML, ...Object.entries(node.attrs)
+    .filter(([key]) => !key.startsWith("data-")).map(([, value]) => value), ...node.children.flatMap(visible)];
+  assert.doesNotMatch([...nodes.values()].flatMap(visible).join("\n"), /\p{Script=Han}/u);
+};
+"""
+
+
+def run_study_harness(node, built_dashboard, script):
+    assets = DashboardMarkup()
+    assets.feed((dash.ASSETS_DIR / "index.html").read_text(encoding="utf-8"))
+    markup = {
+        "controls": {key: [{"attrs": attrs, "text": assets.text[id(attrs)]} for attrs in buttons]
+                     for key, buttons in assets.controls.items()},
+        "groups": [attrs for _, attrs in assets.tags if attrs.get("id") in assets.controls and "data-i18n-aria" in attrs],
+        "tabs": [attrs["data-layer"] for _, attrs in assets.tags if attrs.get("role") == "tab"],
+    }
+    proc = subprocess.run([node, "-e", _STUDY_HARNESS + script, str(dash.ASSETS_DIR / "app.js"), str(built_dashboard)],
+                          input=json.dumps(markup), capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_m3_renders_all_controls_and_preserves_selection(node, built_dashboard):
+    run_study_harness(node, built_dashboard, r"""
+const demo = state.core.method_reference.single_day_demo;
+const tick = (id, value) => assert.ok(chart(id).children.some((n) => n.tag === "text" && n.textContent === value));
+clickTab("method-dr");
+tick("method-day-chart", "150");
+tick("method-nonhvac-chart", "80");
+click("method-day-tabs", "summer");
+tick("method-day-chart", "250");
+click("method-nonhvac-basis-tabs", "wet_only");
+tick("method-nonhvac-chart", "30");
+click("method-day-tabs", "winter");
+click("method-nonhvac-basis-tabs", "stacked");
+const weather = (i) => `2025-04-20T${String(Math.floor(i / 4)).padStart(2, "0")}:${String(i % 4 * 15).padStart(2, "0")}`;
+const dry = Array.from({length: 96}, (_, i) => 16 + i * 0.43);
+const data = (base, increment) => {
+  const wet = dry.map((_, i) => base + increment * i);
+  return {base_dry_mw: dry, wet_mw: wet, non_hvac_mw: dry.map((value, i) => value + wet[i])};
+};
+demo.non_hvac_day = {date: "2025-04-20", timestamps: dry.map((_, i) => weather(i)), arms: {
+  baseline: data(3, 0.09), voluntary_dual: data(5, 0.10), direct_2h_staggered: data(2, 0.23),
+}};
+const arms = Object.keys(demo.winter_day.arms);
+demo.winter_day.arms.direct_5h.hp_elec_mw = dry.map(() => 210);
+demo.summer_day.arms.direct_5h.cool_elec_mw = dry.map(() => 270);
+const hvac = "method-day-chart", wet = "method-nonhvac-chart", survey = "method-survey-wet";
+clickTab("method-nonhvac");
+clickTab("method-dr");
+click("method-wet-tabs", "SFH");
+const checkWet = (basis, mode, english) => {
+  const svg = chart(wet);
+  const stacked = basis === "stacked";
+  const max = stacked ? 100 : 30;
+  const legend = get("#method-nonhvac-legend");
+  const areas = marks(svg, "polygon");
+  const curves = marks(svg, "polyline");
+  const base = demo.non_hvac_day.arms.baseline;
+  const from = 44, span = 575, zero = 251, height = 223;
+  const testCurve = (points, input) => {
+    points.forEach(([x, y], i) => {
+      close(x, from + span * i / 96, 0.0051);
+      close(y, zero - input[Math.min(i, 95)] * height / max, 0.0051);
+    });
+  };
+  const coords = (shape) => shape.attrs.points.split(" ").map((pair) => pair.split(",").map(Number));
+  assert.equal(areas.length, stacked ? 2 : 1);
+  assert.equal(curves.length, (stacked ? 3 : 2) + Number(mode === "both"));
+  const band = areas.at(-1);
+  const points = coords(band);
+  assert.equal(points.length, 194);
+  testCurve(points.slice(0, 97), stacked ? base.non_hvac_mw : base.wet_mw);
+  testCurve(points.slice(97).reverse(), stacked ? dry : dry.map(() => 0));
+  if (stacked) {
+    testCurve(coords(areas[0]).slice(0, 97), dry);
+    testCurve(coords(areas[0]).slice(97).reverse(), dry.map(() => 0));
+    assert.equal(areas[0].attrs.fill, "#CFD8E1");
+  }
+  assert.equal(band.attrs.fill, "#9AC4DF");
+  assert.equal(curves.at(-1).attrs.stroke, "#1D4E73");
+  assert.equal(curves.at(-1).attrs["stroke-dasharray"], "5 4");
+  assert.equal(curves.at(-1).attrs["stroke-width"], "1.8");
+  const windowRects = marks(svg, "rect").slice(0, 2);
+  for (const [i, start, end, fill] of [[0, 40, 60, "#faf3de"], [1, 68, 88, "#f8ece7"]]) {
+    assert.equal(windowRects[i].attrs.fill, fill);
+    close(+windowRects[i].attrs.x, from + span * start / 96);
+    close(+windowRects[i].attrs.width, span * (end - start) / 96);
+  }
+  assert.ok(svg.children.indexOf(windowRects[1]) < svg.children.indexOf(areas[0]));
+  assert.ok(svg.children.indexOf(band) < svg.children.findIndex((n) => n.attrs.stroke === "rgba(20, 48, 52, 0.14)"));
+  assert.ok(svg.children.findIndex((n) => n.attrs.stroke === "rgba(20, 48, 52, 0.14)") < svg.children.indexOf(curves[0]));
+  legendMatches(legend, svg, [...Array(areas.length).fill("area"), ...Array(mode === "both" ? 2 : 1).fill("line"), "window", "window"]);
+  const tip = hover(wet);
+  const caption = get("#method-nonhvac-caption").textContent;
+  assert.match(caption, /^2025-04-20/);
+  assert.ok(caption.includes(stacked ? (english ? "same baseload" : "同一基础负荷") : (english ? "plotted from zero" : "从零绘制")));
+  for (const [option, arm, stroke, dash, width, cap, name] of [
+    ["voluntary", "voluntary_dual", "#127A4D", "2 3", "2", "round", english ? "Voluntary" : "自愿"],
+    ["direct", "direct_2h_staggered", "#B54826", undefined, "2.2", undefined, english ? "Direct" : "强制直控"],
+  ]) {
+    const curve = curves.find((entry) => entry.attrs.stroke === stroke);
+    const visible = mode === option || mode === "both";
+    assert.equal(Boolean(curve), visible);
+    assert.equal(legendText(legend).includes(name), visible);
+    assert.equal(tip.includes(name), visible);
+    if (visible) {
+      const values = demo.non_hvac_day.arms[arm];
+      assert.equal(curve.attrs["stroke-dasharray"], dash);
+      assert.equal(curve.attrs["stroke-width"], width);
+      assert.equal(curve.attrs["stroke-linecap"], cap);
+      testCurve(coords(curve), stacked ? values.non_hvac_mw : values.wet_mw);
+      assert.ok(tip.includes(`${values.wet_mw[20].toFixed(2)} MWₑ`));
+      if (stacked) assert.ok(tip.includes(`${english ? "Total" : "总负荷"} ${values.non_hvac_mw[20].toFixed(2)} MWₑ`));
+    }
+  }
+  assert.equal(tip.includes(english ? "Total" : "总负荷"), stacked);
+};
+for (const lang of ["zh", "en"]) {
+  if (lang === "en") languages[1].events.click();
+  const english = lang === "en";
+  for (const season of ["winter", "summer"]) {
+    const wetPlot = chart(wet);
+    const surveyPlot = chart(survey);
+    click("method-day-tabs", season);
+    pressed("method-day-tabs", season);
+    for (const mode of [...arms.slice(1), "all"]) {
+      const button = click("method-day-mode-tabs", mode);
+      pressed("method-day-mode-tabs", mode);
+      const svg = chart(hvac), legend = get("#method-day-legend"), tip = hover(hvac);
+      const curves = marks(svg, "polyline");
+      assert.equal(curves.length, mode === "all" ? 6 : 3);
+      assert.equal(marks(svg, "polygon")[0].attrs.fill, "#b87a1c29");
+      assert.deepEqual(marks(svg, "rect").slice(0, 3).map((n) => n.attrs.fill), ["#faf3de", "#f5e4c0", "#f8ece7"]);
+      assert.ok(marks(svg, "text").some((n) => n.textContent === (season === "winter" ? "250" : "300")));
+      assert.ok(svg.attrs["aria-label"].includes(button.textContent));
+      assert.ok(get("#method-day-caption").textContent.includes(button.textContent));
+      assert.ok(tip.includes(english ? "Baseline (No DR)" : "基准无干预"));
+      legendMatches(legend, svg, [...Array(curves.length - 1).fill("line"), "area", "window", "window", "window"]);
+      const styles = {baseline: ["#647279", "5 4", "1.7"], voluntary_dual: ["#1b8a5a", undefined, "2"],
+        direct_2h_sync: ["#b54826", undefined, "2"], direct_2h_staggered: ["#40648c", undefined, "2"],
+        direct_5h: ["#713348", undefined, "2"]};
+      for (const [arm, [color, dash, width]] of Object.entries(styles)) {
+        const curve = curves.find((node) => node.attrs.stroke === color);
+        assert.equal(Boolean(curve), mode === "all" || arm === "baseline" || arm === mode);
+        if (curve) assert.deepEqual([curve.attrs["stroke-dasharray"], curve.attrs["stroke-width"]], [dash, width]);
+      }
+      assert.equal(chart(wet), wetPlot);
+      assert.equal(chart(survey), surveyPlot);
+    }
+  }
+  for (const basis of ["stacked", "wet_only"]) {
+    const hvacPlot = chart(hvac), surveyPlot = chart(survey);
+    click("method-nonhvac-basis-tabs", basis);
+    pressed("method-nonhvac-basis-tabs", basis);
+    for (const mode of ["voluntary", "direct", "both"]) {
+      click("method-nonhvac-mode-tabs", mode);
+      pressed("method-nonhvac-mode-tabs", mode);
+      checkWet(basis, mode, english);
+      assert.equal(chart(hvac), hvacPlot);
+      assert.equal(chart(survey), surveyPlot);
+    }
+  }
+  if (english) noHan();
+}
+assert.equal(state.method.wetHousing, "SFH");
+languages[0].events.click();
+clickTab("method-nonhvac");
+clickTab("method-dr");
+windowEvents.resize();
+pressed("method-day-tabs", "summer");
+pressed("method-day-mode-tabs", "all");
+pressed("method-nonhvac-basis-tabs", "wet_only");
+pressed("method-nonhvac-mode-tabs", "both");
+pressed("method-wet-tabs", "SFH");
+checkWet("wet_only", "both", false);
+assert.match(get("#method-day-caption").textContent, /共同显示/);
+assert.match(chart(hvac).attrs["aria-label"], /共同显示/);
+""")
+
+
+def test_overview_axes_use_unscaled_values_for_every_week_and_language(node, built_dashboard):
+    run_study_harness(node, built_dashboard, r"""
+const trade = "chart-overview-tradeoff", sens = "chart-overview-sensitivity";
+const cold = "occupied_cold_dwelling_K_h_per_dwelling_day";
+const hot = "occupied_hot_28_dwelling_K_h_per_dwelling_day";
+const axes = (svg, side) => svg.children.filter((n) => n.attrs["data-axis"] === side);
+const ticks = (svg, side) => svg.children.filter((n) => n.attrs["data-tick"] === side);
+const groups = (svg) => svg.children.filter((n) => n.tag === "g");
+const group = (svg, arm) => groups(svg).find((n) => n.attrs["data-arm"] === arm);
+const bar = (g, id) => g.children.find((n) => n.attrs["data-series"] === id);
+const setWeek = (week) => get("#ctrl-week").events.change({target: {value: week}});
+const setArm = (arm) => get("#ctrl-arm").events.change({target: {value: arm}});
+const tips = (id, g) => {
+  g.events.focus();
+  return get("#" + id).querySelector(".chart-tooltip").innerHTML;
+};
+const checkAxes = (id, titles, leftTicks, rightTicks, rightColor, lang) => {
+  const svg = chart(id);
+  assert.equal(svg.attrs.viewBox, id === trade ? "0 0 680 304" : "0 0 540 288");
+  assert.equal(svg.style.minWidth, id === trade ? "600px" : "480px");
+  const box = get("#" + id);
+  assert.equal(box.children[0].children[0], svg);
+  assert.equal(box.children[0].className, "chart-plot-scroll");
+  assert.equal(box.children[2].className, "chart-tooltip");
+  assert.deepEqual(axes(svg, "left").map((n) => n.textContent), titles.slice(0, 1));
+  assert.deepEqual(ticks(svg, "left").map((n) => n.textContent), leftTicks);
+  assert.equal(ticks(svg, "left")[0].attrs.x, "58");
+  const legend = box.children[1];
+  if (rightColor) {
+    assert.deepEqual(axes(svg, "right").map((n) => n.textContent), titles.slice(1));
+    assert.deepEqual(ticks(svg, "right").map((n) => n.textContent), rightTicks);
+    assert.deepEqual(ticks(svg, "right").map((n) => n.attrs.y), ticks(svg, "left").map((n) => n.attrs.y));
+    assert.equal(ticks(svg, "right")[0].attrs.x, String((id === trade ? 680 : 540) - 58));
+    assert.equal(axes(svg, "right")[0].attrs.fill, rightColor);
+    assert.ok(ticks(svg, "right").every((n) => n.attrs.fill === rightColor));
+    assert.ok(svg.children.some((n) => n.tag === "line" && n.attrs.stroke === rightColor));
+    const captions = legend.children.map((entry) => entry.children[1].textContent);
+    const [left, right] = lang === "en" ? [" (Left axis)", " (Right axis)"] : [" (左轴)", " (右轴)"];
+    assert.ok(captions.slice(0, -1).every((entry) => entry.endsWith(left)));
+    assert.ok(captions.at(-1).endsWith(right));
+  } else {
+    assert.equal(axes(svg, "right").length + ticks(svg, "right").length, 0);
+    assert.doesNotMatch(legendText(legend), /[LR](eft|ight) axis|[左右]轴/);
+  }
+  legendMatches(legend, svg, Array(legend.children.length).fill("bar"));
+  return svg;
+};
+const kpi = (arm) => state.core.weeks[state.week].arms[arm].kpis;
+const arm = "direct_5h";
+const expected = {
+  grid: ["0", "12.5", "25", "37.5", "50"], percent: ["0", "25", "50", "75", "100"],
+  pv: ["0", "150", "300", "450", "600"], social: ["0", "1.25", "2.5", "3.75", "5"],
+  alpha: ["0", "2", "4", "6", "8"], weekend: ["0", "50", "100", "150", "200"],
+};
+renderActiveLayer();
+for (const lang of ["zh", "en"]) {
+  if (lang === "en") languages[1].events.click();
+  const title = (zh, en) => lang === "en" ? en : zh;
+  for (const week of ["winter", "spring", "summer"]) {
+    setWeek(week);
+    click("tradeoff-metric-tabs", "grid", "mode");
+    pressed("tradeoff-metric-tabs", "grid", "mode");
+    let svg = checkAxes(trade, [title("功率 (MWₑ)", "Power (MWₑ)")], expected.grid, [], null, lang);
+    assert.ok(svg.children[0].attrs["data-selected"]);
+    assert.ok(groups(svg).every((g) => g.attrs.tabindex === "0" && g.attrs.role === "button"));
+    close(+bar(group(svg, arm), "rstPk").attrs.height, 224 * kpi(arm).HeatPump.restart_peak_mw_e / 50);
+
+    click("tradeoff-metric-tabs", "pv", "mode");
+    pressed("tradeoff-metric-tabs", "pv", "mode");
+    svg = checkAxes(trade, [title("光伏消纳率 (%)", "PV share (%)"), title("新增消纳 ΔE (MWh)", "Added PV ΔE (MWh)")],
+      expected.percent, expected.pv, "#b87a1c", lang);
+    const pv = kpi(arm).pv_50;
+    close(+bar(group(svg, arm), "regSc").attrs.height, 224 * pv.regional_self_consumption);
+    close(+bar(group(svg, arm), "dE").attrs.height, 224 * pv.delta_E_reg_mwh / 600);
+    assert.equal(bar(group(svg, "baseline"), "dE").attrs.height, "0");
+    assert.ok(tips(trade, group(svg, arm)).includes(`${pv.delta_E_reg_mwh.toLocaleString("en-US", {maximumFractionDigits: 15})} MWh`));
+
+    click("tradeoff-metric-tabs", "social", "mode");
+    pressed("tradeoff-metric-tabs", "social", "mode");
+    svg = checkAxes(trade, [title("意愿/容忍度违背率 (%)", "Willingness / tolerance conflicts (%)"),
+      week === "summer" ? title("过热 >28°C (K·h/户·日)", "Overheating >28°C (K·h/dw·d)")
+        : title("冷暴露 (K·h/户·日)", "Cold exposure (K·h/dw·d)")], expected.percent, expected.social, "#b54826", lang);
+    assert.ok(groups(svg).every((entry) => entry.children.filter((n) => n.attrs["data-series"]).length === 2));
+    close(+bar(group(svg, arm), "comf").attrs.height, 224 * kpi(arm).comfort.all[week === "summer" ? hot : cold] / 5);
+    assert.equal(get("#" + trade).children[3].textContent, title("各机制的湿家电移峰电量（MWh）见下方对比表。",
+      "The scorecard below gives wet-appliance energy shifted in MWh for every case."));
+    assert.match(get("#overview-kpis").innerHTML, /MWh<\/strong>/);
+    assert.match(get("#table-overview-scorecard").innerHTML, /MWh/);
+
+    click("sens-tabs", "alpha", "sens");
+    pressed("sens-tabs", "alpha", "sens");
+    svg = checkAxes(sens, [title("冷暴露 (K·h/户·日)", "Cold exposure (K·h/dw·d)"),
+      title("5h 重启峰值 (MWₑ)", "5h restart peak (MWₑ)")], expected.alpha, expected.grid, "#0b6e72", lang);
+    const first = state.core.sensitivities.alpha_winter["0.0"].direct_5h;
+    close(+bar(groups(svg)[0], "5h-cold").attrs.height, 208 * first.comfort.all[cold] / 8);
+    close(+bar(groups(svg)[0], "restart").attrs.height, 208 * first.HeatPump.restart_peak_mw_e / 50);
+    assert.ok(tips(sens, groups(svg)[0]).includes(`${first.HeatPump.restart_peak_mw_e} MWₑ`));
+
+    click("sens-tabs", "weekend", "sens");
+    pressed("sens-tabs", "weekend", "sens");
+    svg = checkAxes(sens, [title("电量 (MWh)", "Energy (MWh)")], expected.weekend, [], null, lang);
+    const w = state.core.sensitivities.weekend_spring.true.voluntary_dual.appliances;
+    close(+bar(groups(svg)[0], "gain").attrs.height, 208 * w.daytime_regional_wet_pv_gain_kwh / 1000 / 200);
+  }
+  if (lang === "en") noHan();
+}
+
+setWeek("winter");
+const selectedPlot = chart(trade);
+group(selectedPlot, "voluntary_dual").events.click();
+assert.equal(state.arm, "voluntary_dual");
+assert.equal(get("#ctrl-arm").value, "voluntary_dual");
+setArm(arm);
+assert.equal(group(chart(trade), arm).attrs["aria-pressed"], "true");
+let prevented = false;
+group(chart(trade), "direct_2h_sync").events.keydown({key: " ", preventDefault: () => { prevented = true; }});
+assert.ok(prevented);
+assert.equal(get("#ctrl-arm").value, "direct_2h_sync");
+
+kpi(arm).pv_50.delta_E_reg_mwh = -175;
+click("tradeoff-metric-tabs", "pv", "mode");
+let svg = chart(trade);
+assert.deepEqual(ticks(svg, "right").map((n) => n.textContent), ["-300", "-150", ...expected.pv]);
+assert.deepEqual(ticks(svg, "left").map((n) => n.textContent), expected.percent);
+assert.deepEqual(ticks(svg, "left").map((n) => n.attrs.y), ticks(svg, "right").slice(2).map((n) => n.attrs.y));
+const zero = 26 + 224 * 4 / 6;
+close(+bar(group(svg, arm), "dE").attrs.y, zero);
+close(+bar(group(svg, arm), "dE").attrs.height, 224 * 175 / 900);
+assert.match(tips(trade, group(svg, arm)), /-175 MWh/);
+
+kpi(arm).comfort.all[cold] = null;
+kpi("voluntary_dual").comfort.all[cold] = 0.00123;
+click("tradeoff-metric-tabs", "social", "mode");
+svg = chart(trade);
+assert.equal(bar(group(svg, arm), "comf"), undefined);
+assert.match(tips(trade, group(svg, arm)), /Cold exposure.*<strong>—<\/strong>/);
+assert.match(tips(trade, group(svg, "voluntary_dual")), /0\.00123 K·h\/dw·d/);
+assert.ok(svg.children.some((n) => n.className === "bar-value" && n.textContent === "<0.01"));
+assert.match(fs.readFileSync(path.join(path.dirname(process.argv[1]), "styles.css"), "utf8"), /\.bar-value\s*\{[^}]*pointer-events: none/);
+""")
+
+
+def test_thermal_annual_equity_and_inspector_legend_parity(node, built_dashboard):
+    run_study_harness(node, built_dashboard, r"""
+renderActiveLayer();
+languages[1].events.click();
+clickTab("method-thermal");
+for (const [id, types] of [
+  ["geak", Array(4).fill("bar")], ["tau", ["bar", "bar"]], ["wcc", ["line", "line", "line"]],
+]) legendMatches(get(`#method-${id}-legend`), chart(`method-${id}-chart`), types);
+assert.ok(chart("method-histogram").children.some((n) => n.attrs["data-axis"] === "left" && n.textContent === "Buildings"));
+assert.ok(chart("method-wcc-chart").children.some((n) => n.attrs["stroke-dasharray"] === "5 4" && n.attrs["stroke-width"] === "1.7"));
+assert.match(hover("method-wcc-chart"), /Weather compensation/);
+clickTab("method-nonhvac");
+clickTab("method-dr");
+const byHousing = state.core.method_reference.survey_stats.by_housing;
+byHousing.MFH.hems_consent.dryer = 0;
+click("method-wet-tabs", "MFH");
+for (const [id, n] of [["method-survey-thermal", 2], ["method-survey-wet", 4]]) {
+  const box = get("#" + id);
+  legendMatches(box.children[1], chart(id), Array(n).fill("bar"));
+  assert.ok(chart(id).children.some((mark) => mark.attrs["data-axis"] === "left" && mark.textContent === "Share of respondents (%)"));
+}
+assert.ok(marks(chart("method-survey-wet"), "rect").some((n) => n.attrs.height === "0"));
+
+clickTab("temporal");
+const annual = "chart-annual-monthly";
+let svg = chart(annual);
+let legend = get("#" + annual).children.find((n) => n.className === "legend-row");
+legendMatches(legend, svg, ["bar", "bar", "bar", "line"]);
+assert.equal(marks(svg, "polyline")[0].attrs["stroke-width"], "2.6");
+click("annual-mode-tabs", "thermal", "mode");
+svg = chart(annual);
+legend = get("#" + annual).children.find((n) => n.className === "legend-row");
+legendMatches(legend, svg, ["bar", "bar", "bar"]);
+assert.equal(legend.children.filter((n) => n.children[1].textContent.endsWith(" (Left axis)")).length, 2);
+assert.ok(legend.children[2].children[1].textContent.endsWith(" (Right axis)"));
+assert.deepEqual(svg.children.filter((n) => n.attrs["data-axis"]).map((n) => n.textContent),
+  ["Delivered heat (GWhₜₕ)", "HP heating electricity (GWhₑ)"]);
+const firstMonth = state.core.annual_baseline.monthly["1"];
+const [dh, other, hp] = marks(svg, "rect").filter((n) => n.attrs["data-series"]);
+const max = (side) => +svg.children.filter((n) => n.attrs["data-tick"] === side).at(-1).textContent;
+close(+dh.attrs.height + +other.attrs.height, (firstMonth.dh_mwh_th + firstMonth.other_mwh_th) / 1000 * 244 / max("left"));
+close(+dh.attrs.height, firstMonth.dh_mwh_th / 1000 * 244 / max("left"));
+close(+other.attrs.y + +other.attrs.height, +dh.attrs.y);
+close(+hp.attrs.height, firstMonth.hp_heating_mwh_e / 1000 * 244 / max("right"));
+close(+hp.attrs.y + +hp.attrs.height, +dh.attrs.y + +dh.attrs.height);
+assert.ok(+hp.attrs.x > +dh.attrs.x + +dh.attrs.width);
+
+get("#ctrl-ts-channel").events.change({target: {value: "total_pv"}});
+legendMatches(get("#weekly-ts-legend"), chart("chart-weekly-ts"), ["line", "line", "area", "window", "window"]);
+const equity = get("#chart-equity-bars");
+const missing = state.core.equity[0];
+missing.weeks.winter.voluntary_dual.cold_K_h_per_dw_day = null;
+for (const arm of ["voluntary_dual", "direct_5h"]) {
+  get("#ctrl-arm").events.change({target: {value: arm}});
+  svg = chart("chart-equity-bars");
+  legendMatches(equity.children[1], svg, ["bar", "bar"]);
+  assert.ok(svg.children.some((n) => n.attrs["data-axis"] === "left" && n.textContent === "K·h/dw·d"));
+  const group = svg.children.find((n) => n.tag === "g" && n.children.filter((p) => p.attrs["data-series"]).length === 1);
+  assert.ok(group);
+  group.events.focus();
+  assert.match(equity.querySelector(".chart-tooltip").innerHTML, /Voluntary DR.*<strong>—<\/strong>/);
+}
+clickTab("validation");
+noHan();
+
+const record = state.core.inspector_index.find(({heatingSystem}) => heatingSystem === "HeatPump") ?? state.core.inspector_index[0];
+const inspector = JSON.parse(fs.readFileSync(path.join(output, "data", "inspectors", record.egid + ".json"), "utf8"));
+state.inspDay = "0";
+inspector.weeks.winter.arms[state.arm].blinds_on[3] = 1;
+renderInspectorDetail(inspector);
+const temp = chart("chart-insp-temp");
+legendMatches(get("#insp-temp-legend"), temp, ["line", "line", "line", "window", "window", "window"]);
+assert.deepEqual(marks(temp, "path").map((n) => n.attrs["stroke-dasharray"]), [undefined, "4 3", "5 4"]);
+const electric = get("#insp-electric-legend");
+legendMatches(electric, chart("chart-insp-electric"), [...Array(electric.children.length - 1).fill("line"), "area"]);
+noHan();
+""")
+
+
+def test_dashboard_browser_layout_at_audited_widths(tmp_path, built_dashboard):
+    browser = next((binary for name in ("chromium", "chromium-browser", "google-chrome", "chrome-headless-shell")
+                    if (binary := shutil.which(name))), None)
+    if not browser:
+        pytest.skip("Chromium is required to measure browser SVG text and responsive layout")
+    # Embed three copies of the real dashboard to exercise its controls at exact CSS widths.
+    (tmp_path / "data").symlink_to(built_dashboard / "data", target_is_directory=True)
+    for filename in ("index.html", "app.js", "styles.css"):
+        shutil.copy2(dash.ASSETS_DIR / filename, tmp_path)
+    runner = tmp_path / "layout.html"
+    runner.write_text(r"""
+<!DOCTYPE html>
+<html lang="en"><meta charset="utf-8"><body>
+<output id="result" data-status="pending"></output>
+<script>
+const checks = [];
+const check = (pass, message) => { if (!pass) checks.push(message); };
+const fits = (inner, outer) => inner.left >= outer.left - 1 && inner.right <= outer.right + 1
+  && inner.top >= outer.top - 1 && inner.bottom <= outer.bottom + 1;
+const intersect = (a, b) => a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+const ready = (doc) => new Promise((resolve, reject) => {
+  const timer = setInterval(() => {
+    const banner = doc.querySelector("#loading-banner");
+    if (banner?.classList.contains("loading-error")) {
+      clearInterval(timer);
+      reject(new Error(banner.textContent));
+    } else if (doc.querySelector("#chart-overview-tradeoff .bar-group")) {
+      clearInterval(timer);
+      resolve();
+    }
+  }, 20);
+});
+async function exercise(frame, width) {
+  const doc = frame.contentDocument;
+  await ready(doc);
+  await doc.fonts.ready;
+  check(frame.contentWindow.innerWidth === width, `Unexpected viewport at ${width}px`);
+  const click = (selector) => doc.querySelector(selector).click();
+  for (const lang of ["zh", "en"]) {
+    click(`#lang-switch [data-lang="${lang}"]`);
+    const context = `${lang} ${width}px`;
+    const swatches = () => {
+      for (const el of doc.querySelectorAll(".layer.active .sw-svg")) {
+        if (!el.getClientRects().length) continue;
+        const {width, height} = el.getBoundingClientRect();
+        check(width === 32 && height === 14, `Swatch size at ${context}: ${width}×${height}`);
+        check(frame.contentWindow.getComputedStyle(el).flexShrink === "0", `Swatch flex at ${context}`);
+      }
+    };
+    const axes = () => doc.querySelectorAll(".layer.active .axis-title").forEach((axis) => {
+      if (axis.getClientRects().length) check(fits(axis.getBoundingClientRect(), axis.ownerSVGElement.getBoundingClientRect()),
+        `Axis clips at ${context}: ${axis.textContent}`);
+    });
+    click('[data-layer="overview"]');
+    for (const control of doc.querySelectorAll("#tradeoff-metric-tabs button, #sens-tabs button")) {
+      control.click();
+      axes();
+      swatches();
+      for (const scroller of doc.querySelectorAll(".layer.active .chart-plot-scroll")) {
+        if (width === 375) check(scroller.scrollWidth > scroller.clientWidth, `Missing horizontal scroll at ${context}`);
+        check(scroller.parentElement.querySelector(":scope > .legend-row"), `Legend inside plot at ${context}`);
+        check(scroller.parentElement.querySelector(":scope > .chart-tooltip"), `Tooltip inside plot at ${context}`);
+        const labels = [...scroller.querySelectorAll('.bar-value:not([visibility="hidden"])')];
+        labels.forEach((label, i) => {
+          const bounds = label.getBoundingClientRect();
+          check(fits(bounds, label.ownerSVGElement.getBoundingClientRect()), `Value label clips at ${context}`);
+          check(labels.slice(0, i).every((other) => !intersect(bounds, other.getBoundingClientRect())),
+            `Value labels overlap at ${context}`);
+          check(frame.contentWindow.getComputedStyle(label).pointerEvents === "none", `Value label intercepts input at ${context}`);
+        });
+      }
+    }
+    for (const layer of ["overview", "method-thermal", "method-nonhvac", "method-dr", "temporal", "validation"]) {
+      click(`[data-layer="${layer}"]`);
+      if (layer === "temporal") click('#annual-mode-tabs [data-mode="thermal"]');
+      for (const node of doc.querySelectorAll(".layer.active .flow-node")) {
+        for (const label of node.querySelectorAll("text")) {
+          const length = label.getBBox().width;
+          check(label.getComputedTextLength() > 0 && length <= 216.5, `Workflow node text at ${context}: ${label.textContent} (${length}px)`);
+        }
+      }
+      swatches();
+      axes();
+      if (lang === "en") {
+        const active = doc.querySelector(".layer.active");
+        const aria = [...active.querySelectorAll("[aria-label], [title]")].flatMap((node) =>
+          [node.getAttribute("aria-label"), node.getAttribute("title")]);
+        check(!/\p{Script=Han}/u.test([active.textContent, ...aria].join(" ")), `Han text in ${layer} at ${context}`);
+      }
+    }
+  }
+}
+(async () => {
+  const result = document.getElementById("result");
+  try {
+    for (const width of [375, 768, 1440]) {
+      const frame = document.createElement("iframe");
+      frame.style.cssText = `width:${width}px;height:900px;display:block;border:0`;
+      const loaded = new Promise((resolve) => frame.addEventListener("load", resolve, {once: true}));
+      frame.src = "index.html?lang=zh";
+      document.body.appendChild(frame);
+      await loaded;
+      await exercise(frame, width);
+      frame.remove();
+    }
+  } catch (error) {
+    checks.push(String(error.stack || error));
+  }
+  result.dataset.status = checks.length ? "failed" : "passed";
+  result.textContent = checks.join("\n");
+})();
+</script>
+""", encoding="utf-8")
+    proc = subprocess.run(
+        [browser, "--headless", "--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu",
+         "--allow-file-access-from-files", f"--user-data-dir={tmp_path / 'browser-profile'}",
+         "--virtual-time-budget=10000", "--dump-dom", runner.as_uri()],
+        capture_output=True, text=True, timeout=40,
+    )
+    result = re.search(r'<output id="result" data-status="([^"]+)">(.*?)</output>', proc.stdout, re.DOTALL)
+    assert proc.returncode == 0 and result, proc.stderr
+    assert result[1] == "passed", result[2]
