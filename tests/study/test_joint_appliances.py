@@ -1,7 +1,11 @@
 """Exercise the frozen-block adapter with a deterministic event timeline."""
 
+from contextlib import redirect_stderr
+from datetime import date, timedelta
+from io import StringIO
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 import unittest
 
 import numpy as np
@@ -16,6 +20,7 @@ sys.path.insert(0, str(REPO / "scripts"))
 from prepare_joint_appliances import (  # noqa: E402
     EVENT_FIRST, EVENT_STOP, TIMES, carry_tails, first_shift, observed_response, seed_for,
 )
+from prepare_joint_weeks_appliances import FixedCluster, daily_behavior_kwargs, main  # noqa: E402
 
 
 def example_cycle(start, end, appliance="washer", meter="household", channel=0):
@@ -30,6 +35,31 @@ def loads_at(*awake):
 
 
 class JointApplianceTests(unittest.TestCase):
+    def test_weekday_cluster_guard_resolves_original_release_alias(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            original = root / "outputs/joint_weeks_2026-11-28/appliance"
+            original.mkdir(parents=True)
+            alias = root / "alias"
+            alias.symlink_to(original, target_is_directory=True)
+            stderr = StringIO()
+            with redirect_stderr(stderr), self.assertRaises(SystemExit) as error:
+                main(["--source-root", temp, "--output-dir", str(alias), "--weekday-cluster", "0"])
+            self.assertEqual(error.exception.code, 2)
+            self.assertIn("outside the original appliance release", stderr.getvalue())
+
+    def test_weekday_cluster_only_replaces_daily_predictor_monday_to_friday(self):
+        original = {"gmm_pipe": FixedCluster(2), "stock_models": object()}
+        weekdays = {**original, "gmm_pipe": FixedCluster(0)}
+        monday = date(2025, 1, 13)
+        for i in range(7):
+            current = monday + timedelta(days=i)
+            selected = daily_behavior_kwargs(current, original, weekdays)
+            self.assertEqual(selected["gmm_pipe"].predict([None]).tolist(), [0 if i < 5 else 2])
+            self.assertIs(selected["stock_models"], original["stock_models"])
+            self.assertIs(daily_behavior_kwargs(current, original, original), original)
+        self.assertEqual(original["gmm_pipe"].predict([None]).tolist(), [2])
+
     def test_chain_starts_awake_and_completes_with_no_same_device_overlap(self):
         washer = example_cycle(EVENT_STOP - 8, EVENT_STOP - 6)
         dryer = example_cycle(EVENT_STOP - 4, EVENT_STOP - 2, appliance="dryer", channel=1)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ProcessPoolExecutor
+from dataclasses import dataclass
 from functools import lru_cache, wraps
 import hashlib
 import json
@@ -278,7 +279,19 @@ def init_worker(root):
     sys.path.insert(0, str(root / "household_energy_simulator"))
 
 
-def worker(root, household_id, tasks, households, survey):
+@dataclass(frozen=True)
+class FixedCluster:
+    cluster: int
+
+    def predict(self, frame):
+        return np.full(len(frame), self.cluster, dtype=int)
+
+
+def daily_behavior_kwargs(date, kwargs, weekday_kwargs):
+    return weekday_kwargs if date.weekday() < 5 else kwargs
+
+
+def worker(root, household_id, tasks, households, survey, weekday_cluster=None):
     from household_simulator.dr_predict import build_dr_probability_table
     from household_simulator.engine.appliance_simulation import simulate_all_appliances
     from household_simulator.engine.config import APPLIANCE_COUNT_COLS, APPLIANCE_USAGE_COLS
@@ -297,6 +310,12 @@ def worker(root, household_id, tasks, households, survey):
     kwargs = _simulate_kwargs(models)
     first = simulate_one_household(0, frame, seed=seed_for(household_id, STOCK_SEED), **kwargs)
     fixed, stock_sources = stock_and_habits(first["sim_row"], survey, APPLIANCE_COUNT_COLS, APPLIANCE_USAGE_COLS)
+    weekday_kwargs = kwargs
+    weekday_fixed = fixed
+    if weekday_cluster is not None:
+        weekday_kwargs = {**kwargs, "gmm_pipe": FixedCluster(weekday_cluster)}
+        weekday_fixed = fixed.copy()
+        weekday_fixed["gmm_labels"] = weekday_cluster
     fitted = build_dr_probability_table(pd.DataFrame([fixed], index=[household_id])).iloc[0]
     probabilities, deadlines, response_sources = observed_response(fitted, survey)
     metadata = {
@@ -312,20 +331,24 @@ def worker(root, household_id, tasks, households, survey):
         "stock_sources": stock_sources,
         "response_sources": response_sources,
     }
+    if weekday_cluster is not None:
+        metadata["weekday_cluster_override"] = weekday_cluster
     runs = {}
     for season, repeat in tasks:
         times = times_for(season)
         daily = []
         for day in range(DAYS):
-            date = times[day * STEPS_PER_DAY].date().isoformat()
+            day_date = times[day * STEPS_PER_DAY].date()
+            date = day_date.isoformat()
 
             def seed(stream):
                 return daily_seed(household_id, repeat, stream, date)
 
-            sim = simulate_one_household(0, frame, seed=seed("behavior"), **kwargs)
-            sim["sim_row"] = fixed
+            behavior_kwargs = daily_behavior_kwargs(day_date, kwargs, weekday_kwargs)
+            sim = simulate_one_household(0, frame, seed=seed("behavior"), **behavior_kwargs)
+            sim["sim_row"] = weekday_fixed if behavior_kwargs is weekday_kwargs else fixed
             sim["app_use"] = simulate_all_appliances(
-                fixed, sim["act_seqs"], sim["occ_24"], np.random.default_rng(seed("appliance_events")),
+                sim["sim_row"], sim["act_seqs"], sim["occ_24"], np.random.default_rng(seed("appliance_events")),
             )
             daily.append(render_day(sim, np.random.default_rng(seed("load_shape"))))
         runs[(season, repeat)] = assemble_days(household_id, times, daily)
@@ -352,7 +375,7 @@ def verify_legacy(root, ids, values):
         }
 
 
-def prepare(root, output, seasons, repeats, workers):
+def prepare(root, output, seasons, repeats, workers, weekday_cluster=None):
     households, survey = input_tables(root)
     ids = list(households.index)
     tasks = [(season, repeat) for season in seasons for repeat in repeats]
@@ -361,7 +384,7 @@ def prepare(root, output, seasons, repeats, workers):
     with ProcessPoolExecutor(max_workers=workers) as executor:
         futures = [
             executor.submit(worker, root, household_id, tasks,
-                            households.loc[[household_id]], survey.loc[household_id])
+                            households.loc[[household_id]], survey.loc[household_id], weekday_cluster)
             for household_id in ids
         ]
         for future in futures:
@@ -381,7 +404,9 @@ def prepare(root, output, seasons, repeats, workers):
         results = [gathered[hh][1][(season, repeat)] for hh in ids]
         values = np.stack([result[0] for result in results])
         wet = np.stack([result[1] for result in results])
-        legacy = verify_legacy(root, ids, values) if (season, repeat) == ("winter", 0) else {}
+        legacy = {}
+        if weekday_cluster is None and (season, repeat) == ("winter", 0):
+            legacy = verify_legacy(root, ids, values)
         target = output / season / f"r{repeat:03d}"
         target.mkdir(parents=True, exist_ok=True)
         times = times_for(season)
@@ -429,16 +454,22 @@ def prepare(root, output, seasons, repeats, workers):
         print(f"Appliance release {season}/r{repeat:03d}: {target}", flush=True)
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source-root", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--season", choices=SEASONS, action="append")
     parser.add_argument("--repeat", type=int, choices=range(10), action="append")
     parser.add_argument("--workers", type=int, default=8)
-    args = parser.parse_args()
-    prepare(args.source_root.resolve(), args.output_dir.resolve(), args.season or list(SEASONS),
-            args.repeat or list(range(10)), args.workers)
+    parser.add_argument("--weekday-cluster", type=int, help="Override the fitted GMM cluster on weekdays")
+    args = parser.parse_args(argv)
+    root = args.source_root.resolve()
+    output = args.output_dir.resolve()
+    original = (root / "outputs/joint_weeks_2026-11-28/appliance").resolve()
+    if args.weekday_cluster is not None and output == original:
+        parser.error("--weekday-cluster requires an --output-dir outside the original appliance release")
+    prepare(root, output, args.season or list(SEASONS), args.repeat or list(range(10)),
+            args.workers, args.weekday_cluster)
 
 
 if __name__ == "__main__":

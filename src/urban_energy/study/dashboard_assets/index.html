@@ -20,10 +20,11 @@
         <div class="tab-group">
           <span class="tab-group-label" data-i18n="Results">研究结果</span>
           <div class="layer-tabs" role="tablist" aria-label="研究结果" data-i18n-aria="Results">
-            <button class="tab-btn active" data-layer="overview" role="tab" aria-selected="true" aria-controls="layer-overview" data-i18n="01 Overview">01 全城总览</button>
-            <button class="tab-btn" data-layer="spatial" role="tab" aria-selected="false" aria-controls="layer-spatial" data-i18n="02 Spatial Map">02 空间热力图</button>
-            <button class="tab-btn" data-layer="temporal" role="tab" aria-selected="false" aria-controls="layer-temporal" data-i18n="03 Profiles &amp; Equity">03 时序与公平性</button>
-            <button class="tab-btn" data-layer="inspector" role="tab" aria-selected="false" aria-controls="layer-inspector" data-i18n="04 Building Inspector">04 单栋建筑检验</button>
+            <button class="tab-btn active" data-layer="overview" role="tab" aria-selected="true" aria-controls="layer-overview" data-i18n="01 Overview">01 核心总览</button>
+            <button class="tab-btn" data-layer="summary" role="tab" aria-selected="false" aria-controls="layer-summary" data-i18n="02 Summary">02 情景汇总</button>
+            <button class="tab-btn" data-layer="spatial" role="tab" aria-selected="false" aria-controls="layer-spatial" data-i18n="03 Spatial Map">03 空间热力图</button>
+            <button class="tab-btn" data-layer="temporal" role="tab" aria-selected="false" aria-controls="layer-temporal" data-i18n="04 Profiles &amp; Equity">04 时序与公平性</button>
+            <button class="tab-btn" data-layer="inspector" role="tab" aria-selected="false" aria-controls="layer-inspector" data-i18n="05 Building Inspector">05 单栋建筑检验</button>
           </div>
         </div>
         <div class="tab-group">
@@ -36,7 +37,14 @@
           </div>
         </div>
       </nav>
-      <div class="global-controls" id="global-controls">
+      <div class="global-controls" id="global-controls" hidden>
+        <label class="ctrl-group">
+          <span data-i18n="Scenario">情景</span>
+          <select id="ctrl-scenario">
+            <option value="1pct_base" data-i18n="1% growth · Baseline">1% 增长 · 常规作息</option>
+            <option value="2pct_wfh" data-i18n="2% growth · Expanded WFH">2% 增长 · 扩大 WFH</option>
+          </select>
+        </label>
         <label class="ctrl-group">
           <span data-i18n="Week">评估周</span>
           <select id="ctrl-week">
@@ -66,8 +74,72 @@
   <main class="shell">
     <div id="loading-banner" class="loading-banner" role="status" data-i18n="Loading the Lausanne 2050 study data…">正在载入洛桑 2050 模拟数据包…</div>
 
-    <!-- LAYER 1: CITY OVERVIEW & MECHANISM COMPARISON -->
-    <section id="layer-overview" class="layer active" role="tabpanel" aria-label="全城总览与机制对比" data-i18n-aria="City overview and DR cases">
+    <div id="scenario-status" class="loading-banner" role="status" hidden></div>
+
+    <section id="layer-overview" class="layer active" role="tabpanel" aria-label="核心总览" data-i18n-aria="Scenario comparison overview">
+      <div class="comparison-pair" id="comparison-banner"></div>
+
+      <article class="card comparison-section" id="comparison-energy">
+        <div class="card-head">
+          <h2 data-i18n="Monthly energy and annual totals">月度用能与全年总量</h2>
+          <div class="seg-ctrl" id="comparison-energy-tabs" role="group" aria-label="用能指标" data-i18n-aria="Energy metrics">
+            <button class="seg-btn active" data-value="electric" aria-pressed="true" data-i18n="Electricity &amp; PV">电力与光伏</button>
+            <button class="seg-btn" data-value="heating" aria-pressed="false" data-i18n="Heating by system">供热结构</button>
+          </div>
+        </div>
+        <div class="comparison-pair" id="comparison-monthly"></div>
+        <div class="legend-row" id="comparison-energy-legend"></div>
+        <p class="comparison-note" data-i18n="2024 uses historical weather and commissioned PV, with resistance heating included. 2050 uses TMYx weather and PV50. Electricity covers private meters.">2024 年采用实况天气和已投运光伏，计入直热电暖。2050 年采用 TMYx 天气和 PV50。用电量按住户电表统计。</p>
+        <div class="table-wrap" id="comparison-annual"></div>
+      </article>
+
+      <article class="card comparison-section" id="comparison-dr">
+        <div class="card-head">
+          <h2 data-i18n="PV use, DR potential and comfort">光伏消纳、需求响应潜力与舒适</h2>
+          <div class="seg-ctrl" id="comparison-season-tabs" role="group" aria-label="总览评估周" data-i18n-aria="Overview week">
+            <button class="seg-btn active" data-value="winter" aria-pressed="true" data-i18n="Winter peak week">冬季峰值周</button>
+            <button class="seg-btn" data-value="spring" aria-pressed="false" data-i18n="Spring solar week">春季光伏周</button>
+            <button class="seg-btn" data-value="summer" aria-pressed="false" data-i18n="Summer heatwave week">夏季热浪周</button>
+          </div>
+        </div>
+        <h3 data-i18n="PV use and bidirectional DR potential">光伏消纳与双向 DR 潜力</h3>
+        <div class="comparison-pair" id="comparison-pv"></div>
+        <div class="legend-row" id="comparison-pv-legend"></div>
+        <p class="comparison-note" data-i18n="DR potential uses staggered 2h heat pump control and direct wet-appliance shifting. It shows net evening reduction (17–22h) and daytime load added (heat pumps 13–15h, wet appliances 10–15h).">DR 潜力采用 2h 错峰热泵与强制湿家电移峰，展示晚间净削减（17–22 时）及日间净增载（热泵 13–15 时、湿家电 10–15 时）。</p>
+        <h3 data-i18n="Comfort and willingness conflicts">舒适与意愿违背</h3>
+        <div class="comparison-pair" id="comparison-comfort"></div>
+        <div class="legend-row" id="comparison-comfort-legend"></div>
+      </article>
+
+      <article class="card comparison-section" id="comparison-diurnal">
+        <div class="card-head">
+          <h2 data-i18n="Daily load and indoor temperature">日内负荷与室内温度</h2>
+          <span class="comparison-season" id="comparison-season-label"></span>
+        </div>
+        <p class="comparison-note" data-i18n="Each quarter-hour is averaged across the selected week. Change the week in the section above.">每个 15 分钟时段取所选周的平均值。可在上方切换评估周。</p>
+        <div id="comparison-diurnal-rows"></div>
+      </article>
+
+      <article class="card comparison-section" id="comparison-spatial">
+        <div class="card-head">
+          <h2 data-i18n="Spatial patterns and urban–rural equity">空间分布与城乡公平性</h2>
+        </div>
+        <div class="seg-ctrl comparison-map-tabs" id="comparison-map-tabs" role="group" aria-label="地图指标" data-i18n-aria="Map metrics">
+          <button class="seg-btn active" data-value="winter_peak_shed_kw" aria-pressed="true" data-i18n="Winter staggered HP shed (17–20h, kWₑ/cell)">冬季错峰热泵削峰（17–20 时，kWₑ/网格）</button>
+          <button class="seg-btn" data-value="wet_shifted_kwh_week" aria-pressed="false" data-i18n="Wet-appliance weekly shift (kWh/wk·cell)">湿家电周移峰（kWh/周·网格）</button>
+          <button class="seg-btn" data-value="winter_cold_staggered_kh_per_dw" aria-pressed="false" data-i18n="Winter staggered cold &lt;19°C (K·h/dw·wk)">冬季错峰冷暴露 &lt;19°C（K·h/户·周）</button>
+          <button class="seg-btn" data-value="pv_50_annual_mwh" aria-pressed="false" data-i18n="Annual rooftop PV50 (MWh/yr·cell)">屋顶光伏年发电 PV50（MWh/年·网格）</button>
+        </div>
+        <div class="map-legend" id="comparison-map-legend"></div>
+        <div class="comparison-pair" id="comparison-maps"></div>
+        <h3 data-i18n="Urban, intermediate and rural building stock and equity (STALAN2012)">城市、中间地区与乡村的建筑与公平性（STALAN2012）</h3>
+        <div class="legend-row" id="comparison-equity-legend"></div>
+        <div class="comparison-pair" id="comparison-location"></div>
+        <p class="comparison-note" data-i18n="Tiers follow the Swiss Federal Statistical Office’s STALAN2012 classification, joined by building municipality ID (id_city). STALAN2020 classifies Cugy as urban.">按建筑所在市镇编号（id_city）匹配瑞士联邦统计局 STALAN2012 分类。STALAN2020 将 Cugy 列为城市。</p>
+      </article>
+    </section>
+
+    <section id="layer-summary" class="layer" role="tabpanel" aria-label="情景汇总" data-i18n-aria="Scenario summary and DR cases">
       <div class="kpi-grid" id="overview-kpis"></div>
 
       <div class="grid-2">
@@ -105,14 +177,14 @@
         <div class="card-head">
           <div>
             <h2 data-i18n="City-wide DR summary">全城需求响应计分板</h2>
-            <p class="sub" data-i18n="Horvitz–Thompson weighted totals (32,145 buildings)">Horvitz–Thompson 分层扩样结果</p>
+            <p class="sub" id="summary-scorecard-stock"></p>
           </div>
         </div>
         <div class="table-wrap" id="table-overview-scorecard"></div>
       </article>
     </section>
 
-    <!-- LAYER 2: LAUSANNE 250M SPATIAL HEATMAP -->
+    <!-- SPATIAL MAP: LAUSANNE 250M SPATIAL HEATMAP -->
     <section id="layer-spatial" class="layer" role="tabpanel" aria-label="洛桑 250m 空间热力图" data-i18n-aria="Lausanne 250 m spatial map">
       <div class="spatial-layout">
         <article class="card spatial-map-card">
@@ -170,7 +242,7 @@
       </div>
     </section>
 
-    <!-- LAYER 3: TEMPORAL CURVES & EQUITY -->
+    <!-- PROFILES: TEMPORAL CURVES & EQUITY -->
     <section id="layer-temporal" class="layer" role="tabpanel" aria-label="全年与典型周时序与公平性" data-i18n-aria="Load profiles and household equity">
       <div class="grid-2-wide">
         <article class="card">
@@ -219,20 +291,25 @@
             <p class="sub" data-i18n="Dwelling-weighted comfort exposure, willingness conflicts, and chore delay.">按住户数加权比较在室暴露、意愿违背与家务推迟。</p>
           </div>
           <div class="seg-ctrl" id="equity-dim-tabs">
-            <button class="seg-btn active" data-dim="heatingSystem" data-i18n="By heating system">按热源系统</button>
-            <button class="seg-btn" data-dim="is_new_build" data-i18n="Existing vs. new">按存量与新建</button>
-            <button class="seg-btn" data-dim="dwelling_class" data-i18n="By building size">按住宅规模</button>
-            <button class="seg-btn" data-dim="pvAdopted" data-i18n="By PV ownership">按光伏持有</button>
+            <button class="seg-btn active" aria-pressed="true" data-dim="heatingSystem" data-i18n="By heating system">按热源系统</button>
+            <button class="seg-btn" aria-pressed="false" data-dim="is_new_build" data-i18n="Existing vs. new">按存量与新建</button>
+            <button class="seg-btn" aria-pressed="false" data-dim="dwelling_class" data-i18n="By building size">按住宅规模</button>
+            <button class="seg-btn" aria-pressed="false" data-dim="pvAdopted" data-i18n="By PV ownership">按光伏持有</button>
+            <button class="seg-btn" data-dim="location_tier" aria-pressed="false" data-i18n="Urban / Rural">城乡分层</button>
           </div>
         </div>
         <div class="grid-2-equity">
+          <div class="seg-ctrl" id="equity-location-tabs" role="group" aria-label="城乡分类方式" data-i18n-aria="Urban–rural grouping" hidden>
+            <button class="seg-btn active" data-value="three" aria-pressed="true" data-i18n="Urban / Intermediate / Rural">三分类：城市／中间地区／乡村</button>
+            <button class="seg-btn" data-value="two" aria-pressed="false" data-i18n="Urban / Non-urban">二分类：城市／非城市</button>
+          </div>
           <div class="chart-box" id="chart-equity-bars"></div>
           <div class="table-wrap" id="table-equity"></div>
         </div>
       </article>
     </section>
 
-    <!-- LAYER 4: SINGLE-BUILDING DEEP INSPECTOR -->
+    <!-- INSPECTOR: SINGLE-BUILDING DEEP INSPECTOR -->
     <section id="layer-inspector" class="layer" role="tabpanel" aria-label="单栋建筑单周深度检验" data-i18n-aria="Single-building weekly inspector">
       <article class="card inspector-hero">
         <div class="card-head">

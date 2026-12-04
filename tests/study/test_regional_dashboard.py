@@ -167,7 +167,11 @@ def test_build_dashboard_splits_core_and_inspectors(tmp_path, method_sources, wi
     assert (out / "app.js").exists()
 
     core = json.loads((out / "data" / "core.json").read_text(encoding="utf-8"))
+    assert "overview_compare" not in core
+    assert not (out / "data/scenario_2pct_wfh.json").exists()
+    assert not (out / "data/inspectors_2pct_wfh").exists()
     if with_validation:
+        assert core["baseline_2024"]["year"] == 2024
         summary = core["validation_summary"]
         assert summary == dash.load_validation_summary(tmp_path)
         assert 120_000 <= stats["validation_bytes"] <= 250_000
@@ -233,6 +237,7 @@ def test_build_dashboard_splits_core_and_inspectors(tmp_path, method_sources, wi
         assert passive["jja_heating_GWh_th"] == passive["jja_cooling_GWh_e"] == 0.0
         assert passive["above_28_occupied_dwelling_K_h"] == pytest.approx(5_098_247.69, abs=0.02)
     else:
+        assert core["baseline_2024"] is None
         assert core["validation_summary"] is None
         assert stats["validation_bytes"] == 0
     assert "inspector_buildings" not in core
@@ -360,6 +365,17 @@ def test_build_dashboard_splits_core_and_inspectors(tmp_path, method_sources, wi
     assert insp["meta"]["era"] == ">2010"
     assert insp["weeks"]["winter"]["arms"]["baseline"]["heat_th_kw"] == [4.5, 2.0]
     assert insp["weeks"]["summer"]["arms"]["direct_2h_staggered"]["cool_th_kw"] == [3.5, 1.0]
+
+    if not with_validation:
+        custom = tmp_path / "alternate.json"
+        custom.write_text(json.dumps({**sample_bundle, "meta": {"scenario": "alternate"}}))
+        first_inspector = out / "data/inspectors/EG1.json"
+        original = first_inspector.read_bytes(), first_inspector.stat().st_mtime_ns
+        dash.build_dashboard(src, out, tmp_path / "missing.geojson", thermal_map_json=thermal, scenario2_json=custom)
+        assert (first_inspector.read_bytes(), first_inspector.stat().st_mtime_ns) == original
+        rebuilt = json.loads((out / "data/core.json").read_text())
+        assert rebuilt["overview_compare"]["meta"]["scenario"] == "alternate"
+        assert (out / "data/inspectors_2pct_wfh/EG1.json").is_file()
 
 
 def test_method_workflow_uses_production_stratifiers_and_expands_only_in_report():
@@ -493,8 +509,8 @@ def test_bilingual_dashboard_assets():
     assets.feed((dash.ASSETS_DIR / "index.html").read_text(encoding="utf-8"))
     tabs = [attrs for _, attrs in assets.tags if attrs.get("role") == "tab"]
     assert [(attrs["data-layer"], attrs["data-i18n"]) for attrs in tabs] == [
-        ("overview", "01 Overview"), ("spatial", "02 Spatial Map"),
-        ("temporal", "03 Profiles & Equity"), ("inspector", "04 Building Inspector"),
+        ("overview", "01 Overview"), ("summary", "02 Summary"), ("spatial", "03 Spatial Map"),
+        ("temporal", "04 Profiles & Equity"), ("inspector", "05 Building Inspector"),
         ("method-thermal", "M1 Thermal Physics"), ("method-nonhvac", "M2 Non-HVAC Simulator"),
         ("method-dr", "M3 Framework & DR"), ("validation", "V1 Validation"),
     ]
@@ -862,7 +878,7 @@ const markup = JSON.parse(fs.readFileSync(0, "utf8"));
 const output = process.argv[2];
 const source = fs.readFileSync(process.argv[1], "utf8").replace(
   /\binit\(\);\s*\}\)\(\);\s*$/,
-  "globalThis.view = { state, setupLanguage, setupControls, renderActiveLayer, renderInspectorDetail };\n})();"
+  "globalThis.view = { state, setupLanguage, setupControls, renderActiveLayer, renderInspectorDetail, indexScenarioBuildings, loadAndRenderInspector, locationGroups };\n})();"
 );
 """ + _DASHBOARD_DOM + r"""
 const controls = Object.fromEntries(Object.entries(markup.controls).map(([group, buttons]) => [
@@ -892,7 +908,28 @@ const localizedGroups = markup.groups.map((attrs) => {
   group.setAttribute("data-i18n-aria", attrs["data-i18n-aria"]);
   return group;
 });
+let locationTableHtml;
+let locationButtons = [];
+let locationSubrows = [];
+const readLocationControls = () => {
+  const html = get("#table-equity").innerHTML;
+  if (html === locationTableHtml) return;
+  locationTableHtml = html;
+  locationButtons = [...html.matchAll(/data-location-toggle="([^"]+)" aria-expanded="([^"]+)"/g)].map(([, tier, expanded]) => {
+    const btn = new Element("button");
+    btn.dataset.locationToggle = tier;
+    btn.setAttribute("aria-expanded", expanded);
+    return btn;
+  });
+  locationSubrows = [...html.matchAll(/data-location-parent="([^"]+)"( hidden)?/g)].map(([, tier, hidden]) => {
+    const row = new Element("tr");
+    row.dataset.locationParent = tier;
+    row.hidden = Boolean(hidden);
+    return row;
+  });
+};
 const windowEvents = {};
+get("#flt-search").value = "";
 const select = get("#ctrl-thermal-layer");
 select.selectedOptions = [{textContent: "H/A"}];
 get("#validation-ekz-day").value = "weekday";
@@ -903,6 +940,12 @@ const document = {
     return button ? controls[button[1]].find((entry) => entry.dataset.value === button[2]) : get(selector);
   },
   querySelectorAll: (selector) => {
+    if (selector.startsWith("#table-equity [data-location-")) {
+      readLocationControls();
+      if (selector === "#table-equity [data-location-toggle]") return locationButtons;
+      const tier = selector.match(/data-location-parent="([^"]+)"/)?.[1];
+      return locationSubrows.filter((row) => row.dataset.locationParent === tier);
+    }
     if (selector === "#lang-switch .seg-btn") return languages;
     if (selector === ".tab-btn") return tabs;
     if (selector === "[data-i18n]") return Object.values(controls).flat();
@@ -914,15 +957,24 @@ const document = {
   createElement: (tag) => new Element(tag), createElementNS: (_, tag) => new Element(tag),
   getElementById: (id) => get("#" + id),
 };
-const sandbox = {document, URL, window: {
+const requests = [];
+let respond = async (url) => ({
+  ok: true, json: async () => JSON.parse(fs.readFileSync(path.join(output, url), "utf8")),
+});
+const sandbox = {document, URL, fetch: (url) => {
+  requests.push(url);
+  return respond(url);
+}, window: {
   location: {href: "http://localhost/?lang=zh"}, history: {replaceState: () => {}}, scrollTo: () => {},
   addEventListener: (name, handler) => { windowEvents[name] = handler; },
 }};
 vm.runInNewContext(source, sandbox);
-const { state, setupLanguage, setupControls, renderActiveLayer, renderInspectorDetail } = sandbox.view;
+const { state, setupLanguage, setupControls, renderActiveLayer, renderInspectorDetail,
+  indexScenarioBuildings, loadAndRenderInspector, locationGroups } = sandbox.view;
 state.core = JSON.parse(fs.readFileSync(path.join(output, "data", "core.json"), "utf8"));
 setupLanguage();
 setupControls();
+indexScenarioBuildings();
 const clickTab = (layer) => get("#tab-" + layer).events.click();
 const buttons = (group) => controls[group];
 const click = (group, value, key = "value") => {
@@ -1129,7 +1181,7 @@ assert.match(chart(hvac).attrs["aria-label"], /共同显示/);
 """)
 
 
-def test_overview_axes_use_unscaled_values_for_every_week_and_language(node, built_dashboard):
+def test_summary_axes_use_unscaled_values_for_every_week_and_language(node, built_dashboard):
     run_study_harness(node, built_dashboard, r"""
 const trade = "chart-overview-tradeoff", sens = "chart-overview-sensitivity";
 const cold = "occupied_cold_dwelling_K_h_per_dwelling_day";
@@ -1183,7 +1235,7 @@ const expected = {
   pv: ["0", "150", "300", "450", "600"], social: ["0", "1.25", "2.5", "3.75", "5"],
   alpha: ["0", "2", "4", "6", "8"], weekend: ["0", "50", "100", "150", "200"],
 };
-renderActiveLayer();
+clickTab("summary");
 for (const lang of ["zh", "en"]) {
   if (lang === "en") languages[1].events.click();
   const title = (zh, en) => lang === "en" ? en : zh;
@@ -1350,6 +1402,353 @@ noHan();
 """)
 
 
+def test_packaged_comparison_matches_both_source_bundles(built_dashboard):
+    study_dir = dash.REPO_ROOT / dash.DEFAULT_INPUT.parent
+    core = json.loads((built_dashboard / "data/core.json").read_text())
+    compare = core["overview_compare"]
+    second = json.loads((built_dashboard / compare["scenario2_url"]).read_text())
+    primary_source = json.loads((study_dir / "dashboard_data.json").read_text())
+    second_source = json.loads((study_dir / "scenario_2pct_wfh/dashboard_data.json").read_text())
+    fields = ("meta", "annual_baseline", "weeks", "sensitivities", "equity",
+              "location_equity", "spatial_grids", "buildings_table")
+    assert set(second) == {*fields, "inspector_index"}
+    for key in fields:
+        assert core[key] == primary_source[key]
+        assert second[key] == second_source[key]
+    assert compare["scenario2_url"] == "data/scenario_2pct_wfh.json"
+    assert compare["scenario2_inspectors_dir"] == "data/inspectors_2pct_wfh"
+    assert compare["meta"] == second["meta"]
+    assert compare["annual_baseline"] == {key: second["annual_baseline"][key] for key in ("monthly", "total")}
+    assert compare["location_equity"] == second["location_equity"]
+    for data in (core, second):
+        assert {(row["location_tier"], row["class"]) for row in data["location_equity"]} == {
+            (tier, kind) for tier in ("Urban", "Intermediate", "Rural") for kind in ("SFH", "MFH")
+        }
+        assert sum(row["n_sampled_buildings"] for row in data["location_equity"]) == 480
+    assert (core["meta"]["population_buildings"], second["meta"]["population_buildings"]) == (32145, 40704)
+    assert (core["meta"]["population_dwellings"], second["meta"]["population_dwellings"]) == (151291, 195462)
+    assert second["meta"]["target_cluster0_share"] == 0.65
+
+    baseline = core["baseline_2024"]
+    assert baseline["year"] == 2024
+    assert list(baseline["monthly"]) == list(map(str, range(1, 13)))
+    report = json.loads((study_dir / "validation_report.json").read_text())
+    checks = {row["check"]: row["metrics"] for row in report["checks"]}
+    closure = checks[1]["closure"]
+    for historical, raw in [
+        (baseline["annual"], closure["annual_MWh"]),
+        *((baseline["monthly"][month], raw) for month, raw in closure["monthly_MWh"].items()),
+    ]:
+        assert historical["non_hvac_mwh_e"] == raw["private"]
+        assert historical["hp_heating_mwh_e"] == raw["hp"]
+        assert historical["resistance_heating_mwh_e"] == raw["resistance"]
+        assert historical["electric_heating_mwh_e"] == pytest.approx(raw["hp"] + raw["resistance"])
+        assert historical["hp_cooling_mwh_e"] == raw["cool"]
+        assert historical["total_electric_mwh_e"] == pytest.approx(
+            raw["private"] + raw["hp"] + raw["resistance"] + raw["cool"]
+        )
+        assert historical["dh_mwh_th"] == raw["DistrictHeating"]
+        assert historical["other_mwh_th"] == pytest.approx(sum(raw[fuel] for fuel in ("Gas", "Oil", "Wood")))
+        assert historical["pv_generation_mwh"] == raw["pv"]
+        assert historical["pv_self_consumed_mwh"] == raw["self_consumed"]
+    hindcast = checks[7]["hindcast"]
+    assert baseline["annual"]["pv_generation_mwh"] / 1000 == pytest.approx(hindcast["generation_GWh_e"])
+    assert baseline["annual"]["pv_private_self_consumption"] * 100 == pytest.approx(hindcast["self_consumption_pct"])
+
+    grids = ("grid_x", "grid_y", "lat", "lon", "n_buildings", "winter_peak_shed_kw", "wet_shifted_kwh_week",
+             "winter_cold_staggered_kh_per_dw", "pv_50_annual_mwh")
+    assert compare["spatial_grids"] == [{key: row[key] for key in grids} for row in second["spatial_grids"]]
+    diurnal_fields = {
+        "wet_mw", "hp_elec_mw", "cool_elec_mw", "pv_50_mw",
+        "mean_t_air_hp", "mean_t_air_dh", "mean_t_air_other", "t_out_C",
+    }
+    assert set(compare["weeks"]) == {"winter", "spring", "summer"}
+    for season, week in compare["weeks"].items():
+        original = second["weeks"][season]
+        assert set(week) == {"dr_potential", "arms"}
+        assert week["dr_potential"] == original["dr_potential"]
+        assert set(week["arms"]) == set(ARMS)
+        for arm, compact in week["arms"].items():
+            full = original["arms"][arm]
+            assert compact["kpis"] == full["kpis"]
+            if arm not in {"baseline", "direct_2h_staggered"}:
+                assert set(compact) == {"kpis"}
+                continue
+            assert set(compact) == {"kpis", "diurnal_96"}
+            assert set(compact["diurnal_96"]) == diurnal_fields
+            for field, diurnal in compact["diurnal_96"].items():
+                assert len(diurnal) == STEPS_DAY
+                series = full["timeseries_15min"][field]
+                assert diurnal == pytest.approx([sum(series[i::96]) / 7 for i in range(96)])
+
+    for dashboard, source, directory in [
+        (core, primary_source, "data/inspectors"),
+        (second, second_source, compare["scenario2_inspectors_dir"]),
+    ]:
+        roster = {**source["inspector_buildings"], **source["inspector_buildings_supplemental"]}
+        assert {row["egid"] for row in dashboard["inspector_index"]} == set(roster)
+        folder = built_dashboard / directory
+        assert {file.stem for file in folder.glob("*.json")} == set(roster)
+        for egid, original in roster.items():
+            record = json.loads((folder / f"{egid}.json").read_text())
+            assert record["egid"] == egid
+            assert record["weeks"] == original["weeks"]
+
+
+def test_two_scenario_overview_renders_synchronized_sections_in_both_languages(node, built_dashboard):
+    run_study_harness(node, built_dashboard, r"""
+const svgs = (id) => descendants(get("#" + id)).filter((n) => n.tag === "svg");
+const ticks = (svg, side) => marks(svg, "text").filter((mark) => mark.attrs["data-tick"] === side).map((mark) => mark.textContent);
+const group = (svg, index) => svg.children.find((n) => +n.attrs["data-category"] === index);
+const mapped = (id, attr) => descendants(get("#" + id)).filter((n) => n.attrs[attr] !== undefined);
+const pair = (id) => {
+  const charts = svgs(id);
+  assert.equal(charts.length, 2, id);
+  for (const side of ["left", "right"]) assert.deepEqual(ticks(charts[0], side), ticks(charts[1], side), id);
+  return charts;
+};
+renderActiveLayer();
+assert.equal(state.layer, "overview");
+assert.deepEqual(requests, []);
+for (const lang of ["zh", "en"]) {
+  if (lang === "en") languages[1].events.click();
+  const banner = get("#comparison-banner").children.map((n) => n.innerHTML).join(" ");
+  assert.match(banner, /32,145.*151,291.*47.0%.*40,704.*195,462.*76.7%.*65.0%/s);
+  const annual = get("#comparison-annual").innerHTML;
+  assert.match(annual, /286.5.*365.2.*479.3/s);
+  assert.match(annual, /32.8.*42.6/s);
+  assert.match(annual, /— \/ 25.0%.*35.6% \/ 17.0%.*41.0% \/ 18.8%/s);
+  click("comparison-energy-tabs", "electric");
+  for (const svg of pair("comparison-monthly")) {
+    const jan = group(svg, 0);
+    assert.equal(marks(jan, "rect").filter((mark) => mark.attrs["data-year"] === "2024").length, 3);
+    assert.equal(marks(jan, "rect").filter((mark) => mark.attrs["data-year"] === "2050").length, 3);
+    const bars = marks(jan, "rect").filter((mark) => mark.attrs["data-year"]);
+    assert.ok(+bars[0].attrs.width < +bars.at(-1).attrs.width);
+    assert.ok(+bars[0].attrs.x < +bars.at(-1).attrs.x);
+    const [historical, scenario] = marks(svg, "polyline");
+    assert.equal(historical.attrs.stroke, "#8d6e3f");
+    assert.equal(historical.attrs["stroke-dasharray"], "5 4");
+    assert.equal(scenario.attrs.stroke, "#b87a1c");
+  }
+  legendMatches(get("#comparison-energy-legend"), chart("comparison-monthly"), [...Array(6).fill("bar"), "line", "line"]);
+  click("comparison-energy-tabs", "heating");
+  for (const svg of pair("comparison-monthly")) {
+    const jan = group(svg, 0);
+    assert.equal(marks(jan, "rect").filter((mark) => mark.attrs["data-axis"] === "right").length, 2);
+    assert.equal(marks(svg, "polyline").length, 0);
+  }
+  for (const week of ["winter", "spring", "summer"]) {
+    click("comparison-season-tabs", week);
+    pressed("comparison-season-tabs", week);
+    assert.equal(state.comparison.week, week);
+    pair("comparison-comfort");
+    for (const [i, svg] of pair("comparison-pv").entries()) {
+      const expected = (i ? state.core.overview_compare : state.core).weeks[week].dr_potential;
+      const dr = group(svg, 5);
+      const [hp, wet, preheat, midday] = marks(dr, "rect").filter((mark) => mark.attrs["data-series"]);
+      assert.deepEqual([hp, wet, preheat, midday].map((mark) => mark.attrs.fill),
+        ["#40648c", "#1b8a5a", "#c26d2c", "#5996bc"]);
+      assert.ok([hp, wet, preheat, midday].every((mark) => mark.attrs["data-axis"] === "right"));
+      const zero = +svg.children.find((mark) => mark.attrs["data-shared-zero"]).attrs.y1;
+      close(+hp.attrs.y + +hp.attrs.height, zero);
+      close(+wet.attrs.y + +wet.attrs.height, +hp.attrs.y);
+      close(+preheat.attrs.y, zero);
+      close(+midday.attrs.y, +preheat.attrs.y + +preheat.attrs.height);
+      close(+hp.attrs["data-value"], expected.hp_evening_shed_mwh);
+      close(+wet.attrs["data-value"], expected.wet_evening_shed_mwh);
+      close(+preheat.attrs["data-value"], -expected.hp_daytime_add_mwh);
+      close(+midday.attrs["data-value"], -expected.wet_daytime_add_mwh);
+      const net = marks(dr, "text").filter((mark) => mark.attrs["data-dr-total"]);
+      assert.match(net[0].textContent, /^\+\d/);
+      assert.match(net[1].textContent, /^−\d/);
+      assert.ok(+net[0].attrs.y < zero && +net[1].attrs.y > zero);
+      assert.deepEqual(ticks(svg, "left"), ["0", "25", "50", "75", "100"]);
+      assert.ok(ticks(svg, "right").some((v) => v.startsWith("-")));
+      for (let arm = 0; arm < 5; arm++) {
+        const marksForArm = marks(group(svg, arm), "rect").filter((mark) => mark.attrs["data-axis"] === "left");
+        assert.ok(marksForArm.every((mark) => +mark.attrs.y <= zero));
+      }
+      dr.events.focus();
+      const tip = descendants(get("#comparison-pv")).find((n) => n.className === "chart-tooltip" && !n.hidden);
+      assert.match(tip.innerHTML, lang === "en" ? /HP evening shed/ : /热泵晚峰削减/);
+      dr.events.blur();
+    }
+    legendMatches(get("#comparison-pv-legend"), chart("comparison-pv"), Array(7).fill("bar"));
+    const diurnal = mapped("comparison-diurnal-rows", "data-diurnal");
+    assert.deepEqual(diurnal.map((svg) => svg.attrs["data-diurnal"]), ["wet", "wet", "hp", "hp", "temp", "temp"]);
+    for (let i = 0; i < diurnal.length; i += 2) {
+      assert.deepEqual(ticks(diurnal[i], "left"), ticks(diurnal[i + 1], "left"));
+      for (const svg of diurnal.slice(i, i + 2)) {
+        assert.equal(marks(svg, "rect").filter((mark) => mark.attrs["data-window"]).length, 2);
+        const lines = marks(svg, "polyline");
+        assert.equal(lines.length, i === 4 ? 3 : 2);
+        assert.ok(lines.every((line) => line.attrs.points.split(" ").length === 96));
+        assert.equal(lines[0].attrs["stroke-dasharray"], "5 4");
+        assert.equal(lines[1].attrs.stroke, ["#1b8a5a", "#0b6e72", "#b54826"][i / 2]);
+      }
+    }
+    const first = diurnal[0];
+    const hit = marks(first, "rect").find((mark) => mark.events.pointermove);
+    hit.events.pointermove({clientX: first.clientWidth * (+hit.attrs.x + +hit.attrs.width * 41 / 96) / 560, clientY: 70});
+    const tip = descendants(get("#comparison-diurnal-rows")).find((n) => n.className === "chart-tooltip" && !n.hidden);
+    assert.match(tip.innerHTML, /10:15.*MWₑ/);
+    hit.events.pointerleave();
+  }
+  for (const metric of ["winter_peak_shed_kw", "wet_shifted_kwh_week", "winter_cold_staggered_kh_per_dw", "pv_50_annual_mwh"]) {
+    click("comparison-map-tabs", metric);
+    const maps = mapped("comparison-maps", "data-map-metric");
+    assert.equal(maps.length, 2);
+    assert.ok(maps.every((map) => map.tag === "canvas" && map.attrs["data-map-metric"] === metric));
+    assert.equal(maps[0].attrs["data-domain"], maps[1].attrs["data-domain"]);
+  }
+  const strips = mapped("comparison-location", "data-location-strip");
+  assert.equal(strips.length, 2);
+  assert.deepEqual(ticks(strips[0], "location"), ticks(strips[1], "location"));
+  assert.equal(marks(strips[0], "rect").filter((mark) => mark.attrs["data-series"]).length, 12);
+  const tables = descendants(get("#comparison-location")).filter((n) => n.className?.includes("comparison-location-table"));
+  assert.equal(tables.length, 2);
+  assert.match(tables[0].innerHTML, lang === "en" ? /n=6 thin/ : /n=6 样本较少/);
+  assert.match(tables[1].innerHTML, lang === "en" ? /n=8 thin/ : /n=8 样本较少/);
+  for (const table of tables) assert.equal([...table.innerHTML.matchAll(/class="location-subrow"/g)].length, 6);
+  if (lang === "en") noHan();
+}
+assert.deepEqual(requests, []);
+""")
+
+
+def test_summary_switches_scenario_and_location_equity_rolls_up_exactly(node, built_dashboard):
+    run_study_harness(node, built_dashboard, r"""
+(async () => {
+  renderActiveLayer();
+  languages[1].events.click();
+  clickTab("summary");
+  assert.equal(get("#global-controls").hidden, false);
+  const kpis = get("#overview-kpis").innerHTML;
+  assert.match(get("#summary-scorecard-stock").textContent, /32,145/);
+  const change = (value) => get("#ctrl-scenario").events.change({target: {value}});
+  const loading = change("2pct_wfh");
+  assert.equal(state.scenario2, null);
+  assert.equal(get("#layer-summary").hidden, true);
+  assert.match(get("#scenario-status").textContent, /Loading the Expanded WFH scenario/);
+  await loading;
+  assert.equal(get("#layer-summary").hidden, false);
+  assert.equal(get("#scenario-status").hidden, true);
+  assert.match(get("#summary-scorecard-stock").textContent, /40,704/);
+  assert.notEqual(get("#overview-kpis").innerHTML, kpis);
+  assert.ok(chart("chart-overview-tradeoff"));
+  assert.ok(chart("chart-overview-sensitivity"));
+  assert.match(get("#table-overview-scorecard").innerHTML, /MWh/);
+  click("sens-tabs", "weekend", "sens");
+  assert.ok(chart("chart-overview-sensitivity"));
+  click("sens-tabs", "alpha", "sens");
+  await change("1pct_base");
+  assert.equal(get("#overview-kpis").innerHTML, kpis);
+  await change("2pct_wfh");
+  assert.deepEqual(requests, ["data/scenario_2pct_wfh.json"]);
+
+  clickTab("temporal");
+  click("equity-dim-tabs", "location_tier", "dim");
+  assert.equal(get("#equity-location-tabs").hidden, false);
+  const table = get("#table-equity");
+  const assertGroups = (tiers) => {
+    const svg = chart("chart-equity-bars");
+    assert.equal(marks(svg, "g").length, tiers.length);
+    assert.ok(marks(svg, "g").every((group) => marks(group, "rect").filter((bar) => bar.attrs["data-series"]).length === 5));
+    assert.deepEqual([...table.innerHTML.matchAll(/data-location-tier="([^"]+)"/g)].map((match) => match[1]), tiers);
+    for (const tier of tiers) assert.equal([...table.innerHTML.matchAll(new RegExp(`data-location-parent="${tier}" hidden`, "g"))].length, 2);
+  };
+  assertGroups(["Urban", "Intermediate", "Rural"]);
+  assert.match(table.innerHTML, /n=8 thin/);
+  click("equity-location-tabs", "two");
+  assertGroups(["Urban", "Non-urban"]);
+  const nonUrban = state.scenario2.location_equity.filter((row) => row.location_tier !== "Urban");
+  const compare = (members, result) => {
+    const sum = (field) => members.reduce((total, row) => total + row[field], 0);
+    const dw = sum("weighted_dwellings");
+    for (const field of ["pop_buildings", "pop_dwellings", "n_sampled_buildings", "weighted_dwellings"]) {
+      close(result[field], sum(field));
+    }
+    for (const arm of Object.keys(result.arms)) {
+      const totals = (field) => members.reduce((n, row) => n + row.weeks.winter[arm][field], 0);
+      const outcome = result.arms[arm];
+      close(outcome.exposure, totals("occupied_cold_dwelling_K_h") / (7 * dw), 1e-12);
+      close(outcome.conflicts, totals("willingness_violation_dwellings") / dw, 1e-12);
+      close(outcome.wetMwh, totals("wet_kwh_shifted") / 1000, 1e-12);
+      close(outcome.delay, totals("chore_delay_total_task_h") / dw, 1e-12);
+    }
+  };
+  const grouped = locationGroups(state.scenario2.location_equity, "winter", true)[1];
+  compare(nonUrban, grouped);
+  for (const result of grouped.classes) compare(nonUrban.filter((row) => row.class === result.kind), result);
+  const toggle = document.querySelectorAll("#table-equity [data-location-toggle]").find((btn) => btn.dataset.locationToggle === "Non-urban");
+  const subrows = document.querySelectorAll('#table-equity [data-location-parent="Non-urban"]');
+  toggle.events.click();
+  assert.equal(toggle.attrs["aria-expanded"], "true");
+  assert.ok(subrows.every((row) => !row.hidden));
+  assert.ok(state.expandedLocationTiers.has("Non-urban"));
+  toggle.events.click();
+  assert.ok(subrows.every((row) => row.hidden));
+  get("#ctrl-week").events.change({target: {value: "summer"}});
+  assert.match(table.innerHTML, /&gt;28°C/);
+
+  for (const layer of ["overview", "method-thermal", "method-nonhvac", "method-dr", "validation"]) {
+    clickTab(layer);
+    assert.equal(get("#global-controls").hidden, true);
+  }
+  noHan();
+})().catch((error) => { console.error(error); process.exitCode = 1; });
+""")
+
+
+def test_inspector_records_and_pending_requests_are_scoped_to_scenario(node, built_dashboard):
+    run_study_harness(node, built_dashboard, r"""
+(async () => {
+  const detailUrl = "data/scenario_2pct_wfh.json";
+  const loadFile = respond;
+  const pending = new Map();
+  const winterPicks = state.core.inspector_index.filter((row) => row.selection.includes("top_winter_cold"));
+  const base = winterPicks.find((row) => row.heatingSystem === "HeatPump") || winterPicks[0];
+  const scenario2 = await (await loadFile(detailUrl)).json();
+  const second = scenario2.inspector_index[0];
+  // Give both rosters one common EGID to verify cache isolation even when the IDs collide.
+  scenario2.inspector_index = [{...second, egid: base.egid}];
+  const baseUrl = `data/inspectors/${base.egid}.json`;
+  const secondUrl = `data/inspectors_2pct_wfh/${base.egid}.json`;
+  const secondFile = `data/inspectors_2pct_wfh/${second.egid}.json`;
+  respond = (url) => {
+    if (url === detailUrl) return Promise.resolve({ok: true, json: async () => scenario2});
+    return new Promise((resolve) => pending.set(url, resolve));
+  };
+  clickTab("inspector");
+  const first = loadAndRenderInspector(base.egid);
+  assert.ok(state.inspRequests.has(`1pct_base:${base.egid}`));
+  const initialPicker = get("#ctrl-insp-egid").innerHTML;
+  const change = (value) => get("#ctrl-scenario").events.change({target: {value}});
+  await change("2pct_wfh");
+  const secondRequest = loadAndRenderInspector(base.egid);
+  assert.notEqual(get("#ctrl-insp-egid").innerHTML, initialPicker);
+  assert.ok(get("#inspector-quick-picks").innerHTML.includes(base.egid));
+  assert.ok(state.inspRequests.has(`2pct_wfh:${base.egid}`));
+  assert.ok(state.inspRequests.has(`1pct_base:${base.egid}`));
+  const record2 = await (await loadFile(secondFile)).json();
+  pending.get(secondUrl)({ok: true, json: async () => ({...record2, egid: base.egid})});
+  await secondRequest;
+  pending.get(baseUrl)(await loadFile(baseUrl));
+  await first;
+  assert.deepEqual(requests, [baseUrl, detailUrl, secondUrl]);
+  assert.equal(state.inspectorRecord.meta.egid, second.egid);
+  assert.equal(state.inspCache.get(`1pct_base:${base.egid}`).meta.egid, base.egid);
+  assert.equal(state.inspCache.get(`2pct_wfh:${base.egid}`).meta.egid, second.egid);
+  assert.equal(state.inspRequests.size, 0);
+  await change("1pct_base");
+  await loadAndRenderInspector(base.egid);
+  assert.equal(state.inspectorRecord.meta.egid, base.egid);
+  assert.equal(requests.length, 3);
+})().catch((error) => { console.error(error); process.exitCode = 1; });
+""")
+
+
 def test_dashboard_browser_layout_at_audited_widths(tmp_path, built_dashboard):
     browser = next((binary for name in ("chromium", "chromium-browser", "google-chrome", "chrome-headless-shell")
                     if (binary := shutil.which(name))), None)
@@ -1376,7 +1775,7 @@ const ready = (doc) => new Promise((resolve, reject) => {
     if (banner?.classList.contains("loading-error")) {
       clearInterval(timer);
       reject(new Error(banner.textContent));
-    } else if (doc.querySelector("#chart-overview-tradeoff .bar-group")) {
+    } else if (doc.querySelector("#comparison-monthly .bar-group")) {
       clearInterval(timer);
       resolve();
     }
@@ -1403,7 +1802,7 @@ async function exercise(frame, width) {
       if (axis.getClientRects().length) check(fits(axis.getBoundingClientRect(), axis.ownerSVGElement.getBoundingClientRect()),
         `Axis clips at ${context}: ${axis.textContent}`);
     });
-    click('[data-layer="overview"]');
+    click('[data-layer="summary"]');
     for (const control of doc.querySelectorAll("#tradeoff-metric-tabs button, #sens-tabs button")) {
       control.click();
       axes();
@@ -1422,7 +1821,7 @@ async function exercise(frame, width) {
         });
       }
     }
-    for (const layer of ["overview", "method-thermal", "method-nonhvac", "method-dr", "temporal", "validation"]) {
+    for (const layer of ["overview", "summary", "method-thermal", "method-nonhvac", "method-dr", "temporal", "validation"]) {
       click(`[data-layer="${layer}"]`);
       if (layer === "temporal") click('#annual-mode-tabs [data-mode="thermal"]');
       for (const node of doc.querySelectorAll(".layer.active .flow-node")) {

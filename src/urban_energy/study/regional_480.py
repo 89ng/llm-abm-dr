@@ -9,7 +9,7 @@ import json
 import math
 import shutil
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -54,6 +54,16 @@ EPW = Path("data/local/raw/weather/CHE_VD_Lausanne.Intl.AP.067100_TMYx.epw")
 SWISSTOPO = "https://www.swisstopo.admin.ch/dam/en/sd-web/KLRCX9XIdXDu/ch1903wgs84-EN.pdf"
 COP = CarrierComponent(carrier="electricity", cop_model="carnot_supply", cop=3.0,
                        cop_min=1.8, cop_max=5.5)
+
+# BFS urban–rural typology for the 27 study communes. Cugy (VD), 5516,
+# is Intermediate in STALAN2012 and Urban in STALAN2020.
+STALAN2012 = {
+    "Urban": (5581, 5583, 5584, 5585, 5586, 5587, 5588, 5589, 5590, 5591, 5592,
+              5606, 5624, 5627, 5635, 5648, 5651),
+    "Intermediate": (5515, 5516, 5523, 5527, 5582, 5806),
+    "Rural": (5514, 5611, 5792, 5799),
+}
+LOCATION_BY_COMMUNE = {str(commune): tier for tier, communes in STALAN2012.items() for commune in communes}
 
 
 def csv_rows(path: Path) -> list[dict]:
@@ -215,10 +225,13 @@ class ProfilePool:
     jobs: tuple[tuple[tuple[Cycle, ...], ...], ...]
     start: datetime
     evaluation_first: int
+    gmm_clusters: tuple[int, ...]
+    weekday_cluster_overrides: tuple[int | None, ...]
 
 
 def load_profiles(root: Path, season: str) -> ProfilePool:
     keys, meter, gain, occupancy, sleeping, wet, jobs = [], [], [], [], [], [], []
+    clusters, overrides = [], []
     for repeat in range(10):
         folder = root / season / f"r{repeat:03d}"
         manifest = json.loads((folder / "manifest.json").read_text())
@@ -249,6 +262,8 @@ def load_profiles(root: Path, season: str) -> ProfilePool:
                 by_household[row["household_id"]].append(row)
         metadata = json.loads((folder / "household_metadata.json").read_text())
         for hid, trace in zip(ids, watts, strict=True):
+            clusters.append(metadata[hid]["gmm_cluster"])
+            overrides.append(metadata[hid].get("weekday_cluster_override"))
             rows = by_household[hid]
             cycles = {r["cycle_id"]: Cycle(WET_DEVICES.index(r["appliance"]), int(r["start"]),
                                            int(r["end"])) for r in rows}
@@ -280,7 +295,26 @@ def load_profiles(root: Path, season: str) -> ProfilePool:
             jobs.append(tuple(sorted(eligible, key=lambda group: group[0].start)))
     return ProfilePool(tuple(keys), np.array(meter), np.array(gain), np.array(occupancy),
                        np.array(sleeping), np.array(wet), tuple(jobs),
-                       datetime.fromisoformat(stamps[0]), first)
+                       datetime.fromisoformat(stamps[0]), first, tuple(clusters), tuple(overrides))
+
+
+def append_wfh_twins(base: ProfilePool, twins: ProfilePool) -> ProfilePool:
+    by_key = {key: i for i, key in enumerate(twins.keys)}
+    if (len(base.keys) != len(twins.keys) or len(by_key) != len(twins.keys)
+            or by_key.keys() != set(base.keys)
+            or (base.start, base.evaluation_first) != (twins.start, twins.evaluation_first)):
+        raise ValueError("WFH twins must match the base appliance replay keys and time grid")
+    order = [by_key[key] for key in base.keys]
+    if (any(override is not None for override in base.weekday_cluster_overrides)
+            or any(override != 0 for override in twins.weekday_cluster_overrides)
+            or tuple(twins.gmm_clusters[i] for i in order) != base.gmm_clusters):
+        raise ValueError("WFH twins must preserve donor clusters and use weekday cluster 0")
+    traces = {name: np.concatenate((getattr(base, name), getattr(twins, name)[order]))
+              for name in ("meter", "gain", "occupancy", "sleeping", "wet")}
+    return replace(base, keys=base.keys * 2, **traces,
+                   jobs=base.jobs + tuple(twins.jobs[i] for i in order),
+                   gmm_clusters=base.gmm_clusters * 2,
+                   weekday_cluster_overrides=base.weekday_cluster_overrides + (0,) * len(order))
 
 
 @dataclass(frozen=True)
@@ -315,6 +349,33 @@ def assign_dwellings(sample, pools, survey, housing) -> Dwellings:
             accepts.append(probability_draw("voluntary", *key) < trait.voluntary_accept_prob)
     return Dwellings(building, np.r_[0, np.cumsum(count)[:-1]], count,
                      np.array(profiles), tuple(traits), np.array(accepts))
+
+
+def assign_wfh_twins(sample, dwellings, donor_clusters, target_share):
+    weights = np.array([row["w_h"] for row in sample])[dwellings.building]
+    cluster0 = np.asarray(donor_clusters)[dwellings.profiles] == 0
+    cluster0_weight = weights[cluster0].sum()
+    promoted = 0
+    if target_share is not None:
+        def promotion_order(i):
+            building = dwellings.building[i]
+            egid = sample[building]["egid"]
+            dwelling_index = i - dwellings.offsets[building]
+            return stable_int("wfh", egid, dwelling_index), egid, dwelling_index
+
+        candidates = np.array(sorted(np.flatnonzero(~cluster0), key=promotion_order), dtype=int)
+        prefix_weights = np.r_[0.0, np.cumsum(weights[candidates])]
+        promoted = int(np.argmin(np.abs(cluster0_weight + prefix_weights - target_share * weights.sum())))
+        profiles = dwellings.profiles.copy()
+        profiles[candidates[:promoted]] += len(donor_clusters)
+        dwellings = replace(dwellings, profiles=profiles)
+        cluster0_weight += prefix_weights[promoted]
+    return dwellings, dict(
+        occupancy_scenario="expanded_wfh" if target_share is not None else "baseline",
+        target_cluster0_share=target_share,
+        achieved_cluster0_share=ratio(cluster0_weight, weights.sum()),
+        promoted_dwellings=promoted,
+    )
 
 
 @dataclass(frozen=True)
@@ -381,6 +442,15 @@ class Replay:
             occupied[name] = np.zeros((len(pool.keys), len(weather)), dtype=bool)
             occupied[name][:, dates] = home
         return cls(weather, pools, dwellings, profile_steps, spring, occupied)
+
+    def weekday_daytime_presence(self, building_weights):
+        slots = np.array([i for i, stamp in enumerate(self.weather.starts)
+                          if stamp.weekday() < 5 and 9 <= stamp.hour < 17])
+        weights = building_weights[self.dwellings.building]
+        profile_weights = np.bincount(self.dwellings.profiles, weights=weights,
+                                      minlength=len(self.pools["winter"].keys))
+        occupied_intervals = sum(home[:, slots].sum(axis=1) for home in self.occupied.values())
+        return ratio(occupied_intervals @ profile_weights, len(slots) * weights.sum())
 
     def inputs(self, start, stop) -> Inputs:
         steps = self.profile_steps[start:stop]
@@ -1060,15 +1130,20 @@ def appliance_kpis(stock, moves, baseline_wet, wet, dry_load, pv):
     )
 
 
-def willingness(stock, arm, branch, baseline):
+def willingness_masks(stock, arm, branch, baseline):
     dwellings = stock.dwellings
-    weights = stock.weight[dwellings.building]
     called = branch.physics.called[dwellings.building]
     if arm == "voluntary_dual":
         called = called & dwellings.accepts & ~stock.never & (stock.tolerance > 0)
     max_delta = np.max(np.abs(branch.physics.air[:WEEK] - baseline.physics.air[:WEEK]), axis=0)
     exceeded = (max_delta[dwellings.building] > stock.tolerance + 1e-9) & called
     unwilling = called & stock.never
+    return called, unwilling, exceeded
+
+
+def willingness(stock, arm, branch, baseline):
+    weights = stock.weight[stock.dwellings.building]
+    called, unwilling, exceeded = willingness_masks(stock, arm, branch, baseline)
     return dict(
         called_dwellings=weights @ called,
         called_never_evening_dwellings=weights @ unwilling,
@@ -1200,6 +1275,29 @@ def week_timeseries(stock, branch, pv, weather, start):
     return output
 
 
+def dr_potential(stock, baseline, staggered):
+    """Signed energy changes over the study clock windows, in regional MWh."""
+    def regional_mw(watts):
+        return weighted_power(watts[:WEEK], stock.weight) / 1e6
+
+    h_base = regional_mw(baseline.physics.hp) + regional_mw(baseline.physics.cool)
+    h_stag = regional_mw(staggered.physics.hp) + regional_mw(staggered.physics.cool)
+    w_base = regional_mw(baseline.inputs.wet)
+    w_stag = regional_mw(staggered.inputs.wet)
+    slots = np.arange(WEEK) % STEPS_DAY
+
+    def energy(delta, first, stop):
+        return DT_H * delta[(slots >= first) & (slots < stop)].sum()
+
+    hp_shed = energy(h_base - h_stag, 68, 88)
+    wet_shed = energy(w_base - w_stag, 68, 88)
+    hp_add = energy(h_stag - h_base, 52, 60)
+    wet_add = energy(w_stag - w_base, 40, 60)
+    return dict(hp_evening_shed_mwh=hp_shed, wet_evening_shed_mwh=wet_shed,
+                hp_daytime_add_mwh=hp_add, wet_daytime_add_mwh=wet_add,
+                evening_total_shed_mwh=hp_shed + wet_shed, daytime_total_add_mwh=hp_add + wet_add)
+
+
 def lv95_to_wgs84(x, y):
     """Swisstopo's approximate projection conversion, returning lat/lon."""
     e = (x - 2_600_000) / 1e6
@@ -1288,6 +1386,7 @@ def building_table(stock, metrics, annual_pv):
             installed_kwp_50=stock.roof_kwp[i] * COVERAGES["pv_50"],
             installed_kwp_70=stock.roof_kwp[i] * COVERAGES["pv_70"],
             pv_50_annual_mwh=annual_pv[i],
+            location_tier=LOCATION_BY_COMMUNE[str(row["id_city"])],
             **{week: {arm: {key: result[i] for key, result in data.items()}
                       for arm, data in metrics[week].items()} for week in ("winter", "summer")},
         ))
@@ -1329,13 +1428,15 @@ def spatial_grids(stock, population, metrics, winter, annual_pv):
         shed["wet_evening_kw"],
         metrics["winter"]["direct_2h_staggered"]["wet_kwh_shifted"],
         metrics["winter"]["voluntary_dual"]["wet_kwh_shifted"],
+        metrics["winter"]["direct_2h_staggered"]["occupied_cold_K_h_per_dw"],
     ))
     # Per-building power/PV/wet-shift, per-dwelling comfort, for cells with little
     # or no sample support. The known frame supplies the exact cell mix.
     means = {key: np.r_[
         np.average(values[indices, :3], axis=0, weights=stock.weight[indices]),
         np.average(values[indices, 3:6], axis=0, weights=stock.dw_weight[indices]),
-        np.average(values[indices, 6:], axis=0, weights=stock.weight[indices]),
+        np.average(values[indices, 6:11], axis=0, weights=stock.weight[indices]),
+        np.average(values[indices, 11], weights=stock.dw_weight[indices]),
     ] for key, indices in groups.items()}
     cells = defaultdict(list)
     for row in population:
@@ -1344,7 +1445,7 @@ def spatial_grids(stock, population, metrics, winter, annual_pv):
     for (gx, gy), rows in sorted(cells.items()):
         n = len(rows)
         dwellings = sum(r["dwelling_count"] for r in rows)
-        estimates = np.zeros(11)
+        estimates = np.zeros(values.shape[1])
         observed = []
         unresolved = 0
         for row in rows:
@@ -1357,7 +1458,7 @@ def spatial_grids(stock, population, metrics, winter, annual_pv):
                 unresolved += 1
                 continue
             dw = row["dwelling_count"]
-            estimates += prediction * [1, 1, 1, dw, dw, dw, 1, 1, 1, 1, 1]
+            estimates += prediction * [1, 1, 1, dw, dw, dw, 1, 1, 1, 1, 1, dw]
         x, y = gx * 250 + 125, gy * 250 + 125
         lat, lon = lv95_to_wgs84(x, y)
         output.append(dict(
@@ -1378,6 +1479,7 @@ def spatial_grids(stock, population, metrics, winter, annual_pv):
             wet_evening_shed_kw=estimates[8] if not unresolved else None,
             wet_shifted_kwh_week=estimates[9] if not unresolved else None,
             wet_shifted_voluntary_kwh_week=estimates[10] if not unresolved else None,
+            winter_cold_staggered_kh_per_dw=estimates[11] / dwellings if not unresolved else None,
             n_without_stratum_estimate=unresolved,
         ))
     return output
@@ -1434,6 +1536,70 @@ def equity_table(stock, weeks):
             actions[week] = records
         output.append(dict(entity, n_sampled=len(indices), weighted_buildings=weights.sum(),
                            weighted_dwellings=dwelling_weights.sum(), weeks=actions))
+    return output
+
+
+def location_equity(stock, population, weeks, metrics):
+    """Exact frame counts and HT-weighted outcomes by STALAN2012 and native class."""
+    def domain(row):
+        return LOCATION_BY_COMMUNE[str(row["id_city"])], row["class"]
+
+    frame_groups = defaultdict(list)
+    for row in population:
+        frame_groups[domain(row)].append(row)
+    sample_groups = defaultdict(list)
+    for i, row in enumerate(stock.rows):
+        sample_groups[domain(row)].append(i)
+
+    output = []
+    dw_building = stock.dwellings.building
+    for tier in STALAN2012:
+        for kind in ("SFH", "MFH"):
+            frame = frame_groups[tier, kind]
+            indices = sample_groups[tier, kind]
+            dw_mask = np.isin(dw_building, indices)
+            weights = stock.weight[indices]
+            dwelling_weights = stock.dw_weight[indices]
+            weighted_dwellings = dwelling_weights.sum()
+            row = {
+                "location_tier": tier, "class": kind,
+                "pop_buildings": len(frame),
+                "pop_dwellings": sum(r["dwelling_count"] for r in frame),
+                "pop_hp_buildings": sum(r["heatingSystem"] == "HeatPump" for r in frame),
+                "pop_pv_buildings": sum(r["pvAdopted"] for r in frame),
+                "n_sampled_buildings": len(indices),
+                "n_sampled_dwellings": int(dw_mask.sum()),
+                "weighted_buildings": weights.sum(),
+                "weighted_dwellings": weighted_dwellings,
+                "thin_support": len(indices) < 10,
+                "weeks": {},
+            }
+            dw_weights = stock.weight[dw_building[dw_mask]]
+            for week, (branches, _) in weeks.items():
+                arms = {}
+                for arm, branch in branches.items():
+                    result = metrics[week][arm]
+                    cold = result["occupied_cold_K_h_per_dw"][indices] @ dwelling_weights
+                    hot = result["occupied_hot_28_K_h_per_dw"][indices] @ dwelling_weights
+                    _, unwilling, exceeded = willingness_masks(stock, arm, branch, branches["baseline"])
+                    violations = dw_weights @ (unwilling | exceeded)[dw_mask]
+                    wet = result["wet_kwh_shifted"][indices] @ weights
+                    delay = sum((move.dst - move.src) * DT_H * stock.weight[move.building]
+                                for move in branch.moves if move.building in indices)
+                    arms[arm] = dict(
+                        occupied_cold_dwelling_K_h=cold,
+                        occupied_hot_28_dwelling_K_h=hot,
+                        willingness_violation_dwellings=violations,
+                        wet_kwh_shifted=wet,
+                        chore_delay_total_task_h=delay,
+                        cold_K_h_per_dw_day=ratio(cold, 7 * weighted_dwellings),
+                        hot_28_K_h_per_dw_day=ratio(hot, 7 * weighted_dwellings),
+                        share_willingness_violation=ratio(violations, weighted_dwellings),
+                        wet_kwh_shifted_per_dw=ratio(wet, weighted_dwellings),
+                        chore_delay_h_per_dw=ratio(delay, weighted_dwellings),
+                    )
+                row["weeks"][week] = arms
+            output.append(row)
     return output
 
 
@@ -1515,19 +1681,29 @@ def sensitivity_summary(stock, branches, pv):
 def run_study(args):
     started = perf_counter()
     sample = load_sample(args.sample_csv, args.limit)
-    population = load_herus_population(args.herus_root)
+    population = load_herus_population(args.herus_root, growth=args.growth,
+                                      scenario=args.scenario, herus_seed=args.herus_seed)
     frame = {r["egid"]: r for r in population}
     for row in sample:
         original = frame[row["egid"]]
         if stratum(row) != stratum(original) or any(row[k] != original[k] for k in
                                                    ("grid_x", "grid_y", "dwelling_count")):
             raise ValueError(f"sample and HERUS frame disagree for EGID {row['egid']}")
+        row.update(id_city=original["id_city"], **{"class": original["class"]})
     weather = load_weather(args.epw, args.solar_csv)
     survey, housing, apertures, survey_rows = load_survey(args.survey_csv, args.raw_survey_csv, args.crosswalk_csv)
     pools = {season: load_profiles(args.appliance_root, season) for season in ("winter", "spring")}
     dwellings = assign_dwellings(sample, pools, survey, housing)
+    donor_clusters = pools["winter"].gmm_clusters
+    if donor_clusters != pools["spring"].gmm_clusters:
+        raise ValueError("seasonal appliance pools disagree on donor clusters")
+    if args.wfh_twins_dir is not None:
+        pools = {season: append_wfh_twins(pool, load_profiles(args.wfh_twins_dir, season))
+                 for season, pool in pools.items()}
+    dwellings, occupancy_meta = assign_wfh_twins(sample, dwellings, donor_clusters, args.wfh_target_share)
     stock = Stock(sample, dwellings, apertures)
     replay = Replay.build(weather, pools, dwellings, args.weekend_enabled)
+    occupancy_meta["realized_weekday_daytime_presence_09_17"] = replay.weekday_daytime_presence(stock.weight)
     print(f"Loaded {len(sample)} sampled buildings, {int(dwellings.count.sum())} sampled dwellings, "
           f"{len(population)} population buildings in {perf_counter() - started:.2f}s", flush=True)
     stage = perf_counter()
@@ -1555,6 +1731,7 @@ def run_study(args):
             recovery_stop_exclusive=(weather.starts[start + WEEK + RECOVERY - 1]
                                      + timedelta(seconds=DT_S)).isoformat(timespec="minutes"),
             mean_t_out_C=weather.outdoor[start:start + WEEK].mean(),
+            dr_potential=dr_potential(stock, branches["baseline"], branches["direct_2h_staggered"]),
             arms={arm: dict(kpis=summary[arm],
                             timeseries_15min=week_timeseries(stock, branch, pv, weather, start))
                   for arm, branch in branches.items()},
@@ -1599,8 +1776,10 @@ def run_study(args):
     inspector, supplemental = inspector_records(stock, table, metrics, full_weeks, snapshots, weather)
     grids = spatial_grids(stock, population, metrics, full_weeks["winter"][0], annual_pv)
     equity = equity_table(stock, full_weeks)
+    locations = location_equity(stock, population, full_weeks, metrics)
     meta = dict(
-        schema_version=1, scenario="HERUS 2050 1pct M1M2M3 seed 20000",
+        schema_version=1, scenario=f"HERUS 2050 {args.growth} {args.scenario} seed {args.herus_seed}",
+        **occupancy_meta,
         run_timestamp_utc=datetime.now(timezone.utc).isoformat(timespec="seconds"),
         sample_buildings=len(sample), sample_dwellings=int(dwellings.count.sum()),
         population_buildings=len(population), population_dwellings=sum(r["dwelling_count"] for r in population),
@@ -1613,7 +1792,8 @@ def run_study(args):
         alpha=ALPHA, weekend_enabled=args.weekend_enabled, pv_coverages=COVERAGES,
         provenance={key: str(getattr(args, key)) for key in (
             "sample_csv", "herus_root", "epw", "solar_csv", "appliance_root",
-            "survey_csv", "raw_survey_csv", "crosswalk_csv")},
+            "survey_csv", "raw_survey_csv", "crosswalk_csv", "wfh_twins_dir")
+                    if getattr(args, key) is not None},
         assumptions=dict(
             thermal="ISO 13790 split-loss 2R2C, one thermal zone per building",
             equipment=PRIORS.version,
@@ -1640,6 +1820,10 @@ def run_study(args):
                                         "fraction and retained in production after the paired ablation."},
             weather_clock="EPW local standard time, hourly weather and solar held for four intervals",
             behavior_clock="Civil clock labels and weekdays projected onto the EPW standard-time grid",
+            weekday_daytime_presence="Annual HT-weighted fraction of occupied dwelling intervals, "
+                                      "weekdays 09:00–17:00 on the study clock.",
+            location_equity="Swiss Federal Statistical Office STALAN2012 by id_city and HERUS native class. "
+                            "Frame counts are exact. Outcome totals and dwelling denominators use HT weights.",
             year_replay="21-day weekday-preserving blocks, winter Nov–Mar and spring Apr–Oct. "
                         "Exact winter/spring evaluation and tail traces, weekday-aligned spring proxy in summer.",
             summer_selection="Maximum mean dry-bulb temperature over rolling seven whole days",
@@ -1667,8 +1851,9 @@ def run_study(args):
                            "22:00–24:00 for 5h. Restart ramp is the maximum 15-min increase "
                            "from 19:00 through 20:00 (2h arms) or at 22:00 (5h). Carrier-specific units.",
             spatial="Known population shares by building. Unsampled building estimates from matching study strata. "
-                    "Winter shed uses the staggered arm at each carrier's regional evening baseline peak. "
-                    "Winter cold uses direct_5h and summer overheating uses baseline. Winter shed in kW_e is HP-only.",
+                    "Winter staggered HVAC shed is the mean over 17:00–20:00. "
+                    "Winter cold uses direct_5h and direct_2h_staggered. Summer overheating uses baseline. "
+                    "Winter HVAC shed in kW_e is HP-only.",
             district_inspection="Sampled buildings close to approximate reference points in 17 urban districts, "
                                 "prioritizing representation of additional strata.",
             inspectors="36 curated primary buildings. Supplemental buildings cover strata outside the primary roster.",
@@ -1677,7 +1862,8 @@ def run_study(args):
         ),
     )
     return dict(meta=meta, annual_baseline=annual, weeks=weeks, sensitivities=sensitivities,
-                equity=equity, spatial_grids=grids, buildings_table=table, inspector_buildings=inspector,
+                equity=equity, location_equity=locations, spatial_grids=grids, buildings_table=table,
+                inspector_buildings=inspector,
                 inspector_buildings_supplemental=supplemental)
 
 
@@ -1772,9 +1958,18 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     add_study_input_arguments(parser)
     parser.add_argument("--herus-root", type=Path, default=Path("HERUS_ABM_data"))
+    parser.add_argument("--growth", choices=("1pct", "2pct"), default="1pct")
+    parser.add_argument("--scenario", choices=("TE", "M1M2M3"), default="M1M2M3")
+    parser.add_argument("--herus-seed", type=int, default=20000)
+    parser.add_argument("--wfh-twins-dir", type=Path, help="paired cluster-0 weekday appliance profiles")
+    parser.add_argument("--wfh-target-share", type=float, help="HT-weighted target share of cluster-0 dwellings")
     args = parser.parse_args(argv)
     if args.limit is not None and args.limit < 1:
         parser.error("--limit must be positive")
+    if (args.wfh_twins_dir is None) != (args.wfh_target_share is None):
+        parser.error("--wfh-twins-dir and --wfh-target-share must be supplied together")
+    if args.wfh_target_share is not None and not 0.0 <= args.wfh_target_share <= 1.0:
+        parser.error("--wfh-target-share must be between 0 and 1")
     started = perf_counter()
     bundle = run_study(args)
     write_bundle(bundle, args.output_dir)

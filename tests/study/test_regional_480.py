@@ -5,6 +5,7 @@ import gzip
 import json
 import math
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -62,6 +63,96 @@ def test_regional_pv_absorption_identity():
     pv, load = np.array([10., 0.]), np.array([2., 9.])
     assert study.regional_pv_absorption(pv.sum(), load.sum()) == 10
     assert study.regional_pv_absorption(pv, load).sum() == 2
+
+
+def test_wfh_selects_closest_weighted_prefix_and_keeps_original_traits(monkeypatch):
+    # Existing cluster-0 weight is 5 of 20. The closest prefix adds 2 + 5.
+    rows = [dict(egid=egid, w_h=w) for egid, w in zip("abc", (2, 5, 6), strict=True)]
+    dwellings = study.Dwellings(np.array([0, 0, 1, 1, 2]), np.array([0, 2, 4]), np.array([2, 2, 1]),
+                               np.array([1, 1, 0, 1, 1]), (), np.zeros(5, dtype=bool))
+    ranking = {("wfh", "a", 1): 0, ("wfh", "b", 1): 1, ("wfh", "c", 0): 2, ("wfh", "a", 0): 3}
+    monkeypatch.setattr(study, "stable_int", lambda *key: ranking[key])
+    baseline, baseline_meta = study.assign_wfh_twins(rows, dwellings, (0, 2), None)
+    assert baseline is dwellings
+    assert baseline_meta["achieved_cluster0_share"] == 0.25
+    twin, meta = study.assign_wfh_twins(rows, dwellings, (0, 2), 0.65)
+    np.testing.assert_array_equal(twin.profiles, [1, 3, 0, 3, 1])
+    np.testing.assert_array_equal(dwellings.profiles, [1, 1, 0, 1, 1])
+    assert twin.traits is dwellings.traits and twin.accepts is dwellings.accepts
+    assert meta == dict(occupancy_scenario="expanded_wfh", target_cluster0_share=0.65,
+                        achieved_cluster0_share=0.60, promoted_dwellings=2)
+
+
+def test_dr_potential_uses_signed_windows_and_excludes_recovery():
+    size = study.WEEK + study.RECOVERY
+    slots = np.arange(size) % study.STEPS_DAY
+
+    def power(changes):
+        watts = np.full((size, 2), 5e6)
+        for slot, delta in changes.items():
+            watts[slots == slot, 0] += delta * 1e6
+        if changes:
+            watts[study.WEEK:] += 100e6
+        return watts
+
+    base = SimpleNamespace(physics=SimpleNamespace(hp=power({}), cool=power({})),
+                           inputs=SimpleNamespace(wet=power({})))
+    stag = SimpleNamespace(
+        physics=SimpleNamespace(hp=power({51: 100, 52: 3, 59: -1, 60: 100, 68: -4, 87: 1, 88: 100}),
+                                cool=power({68: 0.5, 59: 0.25})),
+        inputs=SimpleNamespace(wet=power({39: 100, 40: -2, 59: 1, 60: 100, 68: -3, 87: 1, 88: 100})),
+    )
+    assert study.dr_potential(SimpleNamespace(weight=np.array([2, 3])), base, stag) == dict(
+        hp_evening_shed_mwh=8.75, wet_evening_shed_mwh=7, hp_daytime_add_mwh=7.875,
+        wet_daytime_add_mwh=-3.5, evening_total_shed_mwh=15.75, daytime_total_add_mwh=4.375,
+    )
+
+
+@pytest.mark.parametrize(("growth", "counts"), [
+    ("1pct", [32145, 151291, 14467, 16300]), ("2pct", [40704, 195462, 19384, 20584]),
+])
+def test_location_equity_covers_herus_frames(growth, counts):
+    root = Path(__file__).resolve().parents[2]
+    population = study.load_herus_population(root / "HERUS_ABM_data", growth=growth)
+    assert set(study.LOCATION_BY_COMMUNE) == {r["id_city"] for r in population}
+    assert [len(ids) for ids in study.STALAN2012.values()] == [17, 6, 4]
+    assert study.LOCATION_BY_COMMUNE["5516"] == "Intermediate"
+    empty = SimpleNamespace(rows=[], weight=np.array([]), dw_weight=np.array([]),
+                            dwellings=SimpleNamespace(building=np.array([], dtype=int)))
+    cells = study.location_equity(empty, population, {}, {})
+    assert len(cells) == 6
+    assert [sum(c[key] for c in cells) for key in
+            ("pop_buildings", "pop_dwellings", "pop_hp_buildings", "pop_pv_buildings")] == counts
+    if growth == "1pct":
+        assert [c["pop_buildings"] for c in cells] == [13125, 13488, 2309, 1042, 1681, 500]
+
+
+def test_location_equity_weights_native_mfh_and_keeps_numerators():
+    row = {"class": "MFH", "dwelling_class": "SFH", "id_city": "5516",
+           "dwelling_count": 1, "heatingSystem": "HeatPump", "pvAdopted": True}
+    stock = SimpleNamespace(rows=[row], weight=np.array([4.0]), dw_weight=np.array([4.0]),
+                            dwellings=SimpleNamespace(building=np.array([0])),
+                            tolerance=np.array([1.5]), never=np.array([False]))
+    base = SimpleNamespace(physics=SimpleNamespace(air=np.full((study.WEEK, 1), 20.0),
+                                                  called=np.array([False])), moves=[])
+    stag = SimpleNamespace(physics=SimpleNamespace(air=np.full((study.WEEK, 1), 18.0),
+                                                  called=np.array([True])),
+                           moves=[study.Move(0, 0, "washer", 68, 76, 0.5, "evening")])
+    arms = {"baseline": base, "direct_2h_staggered": stag}
+    metrics = {"winter": {arm: dict(occupied_cold_K_h_per_dw=np.array([7.0]),
+                                   occupied_hot_28_K_h_per_dw=np.array([14.0]),
+                                   wet_kwh_shifted=np.array([0.5])) for arm in arms}}
+    [cell] = [c for c in study.location_equity(stock, [row], {"winter": (arms, None)}, metrics)
+              if c["pop_buildings"]]
+    assert (cell["location_tier"], cell["class"]) == ("Intermediate", "MFH")
+    assert cell["pop_hp_buildings"] == cell["pop_pv_buildings"] == cell["n_sampled_dwellings"] == 1
+    assert cell["thin_support"]
+    outcome = cell["weeks"]["winter"]["direct_2h_staggered"]
+    assert outcome == dict(occupied_cold_dwelling_K_h=28.0, occupied_hot_28_dwelling_K_h=56.0,
+                           willingness_violation_dwellings=4.0, wet_kwh_shifted=2.0,
+                           chore_delay_total_task_h=8.0, cold_K_h_per_dw_day=1.0,
+                           hot_28_K_h_per_dw_day=2.0, share_willingness_violation=1.0,
+                           wet_kwh_shifted_per_dw=0.5, chore_delay_h_per_dw=2.0)
 
 
 def make_stock(n=12):

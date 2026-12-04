@@ -568,34 +568,97 @@ def load_validation_summary(study_dir: Path) -> dict | None:
     }
 
 
-def build_dashboard(
-    data_path: Path,
-    output_dir: Path,
-    boundary_geojson: Path = DEFAULT_BOUNDARY,
-    communes_csv: Path = DEFAULT_COMMUNES,
-    thermal_map_json: Path = DEFAULT_THERMAL_MAP,
-) -> dict[str, int]:
-    """Split dashboard_data.json for fast lazy loading and copy static UI assets."""
-    if not data_path.exists():
-        raise FileNotFoundError(f"dashboard data not found: {data_path}")
-    bundle = json.loads(data_path.read_text(encoding="utf-8"))
-    map_boundaries = load_map_boundaries(boundary_geojson, communes_csv)
-    method_reference = load_method_reference(bundle, thermal_map_json)
-    validation_summary = load_validation_summary(data_path.parent)
+def load_baseline_2024(study_dir: Path) -> dict | None:
+    """Translate the historical-weather closure to the dashboard's private-meter boundary."""
+    report_path = study_dir / "validation_report.json"
+    if not report_path.is_file():
+        return None
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    closure = next(row["metrics"]["closure"] for row in report["checks"] if row["check"] == 1)
 
-    output_dir.mkdir(parents=True, exist_ok=True)
-    data_dir = output_dir / "data"
-    insp_dir = data_dir / "inspectors"
-    if insp_dir.exists():
-        shutil.rmtree(insp_dir)
+    def totals(row):
+        heating = row["hp"] + row["resistance"]
+        return {
+            "non_hvac_mwh_e": row["private"],
+            "hp_heating_mwh_e": row["hp"],
+            "resistance_heating_mwh_e": row["resistance"],
+            "electric_heating_mwh_e": heating,
+            "hp_cooling_mwh_e": row["cool"],
+            "total_electric_mwh_e": row["private"] + heating + row["cool"],
+            "dh_mwh_th": row["DistrictHeating"],
+            "other_mwh_th": row["Gas"] + row["Oil"] + row["Wood"],
+            "pv_generation_mwh": row["pv"],
+            "pv_self_consumed_mwh": row["self_consumed"],
+        }
+
+    annual = totals(closure["annual_MWh"])
+    annual["pv_private_self_consumption"] = (
+        annual["pv_self_consumed_mwh"] / annual["pv_generation_mwh"]
+        if annual["pv_generation_mwh"] else None
+    )
+    return {
+        "year": 2024,
+        "monthly": {str(month): totals(closure["monthly_MWh"][str(month)]) for month in range(1, 13)},
+        "annual": annual,
+    }
+
+
+def _fold_diurnal(values: list) -> list:
+    """Average each 15-minute slot across the evaluation days."""
+    diurnal = []
+    for slot in range(96):
+        observed = [value for value in values[slot::96] if value is not None]
+        diurnal.append(mean(observed) if observed else None)
+    return diurnal
+
+
+def _overview_summary(bundle: dict) -> dict:
+    diurnal_fields = (
+        "wet_mw", "hp_elec_mw", "cool_elec_mw", "pv_50_mw",
+        "mean_t_air_hp", "mean_t_air_dh", "mean_t_air_other", "t_out_C",
+    )
+    spatial_fields = (
+        "grid_x", "grid_y", "lat", "lon", "n_buildings", "winter_peak_shed_kw",
+        "wet_shifted_kwh_week", "winter_cold_staggered_kh_per_dw", "pv_50_annual_mwh",
+    )
+    weeks = {}
+    for season, week in bundle["weeks"].items():
+        arms = {}
+        for arm, details in week["arms"].items():
+            arms[arm] = {"kpis": details.get("kpis", {})}
+            if arm in ("baseline", "direct_2h_staggered"):
+                series = details.get("timeseries_15min", {})
+                arms[arm]["diurnal_96"] = {
+                    field: _fold_diurnal(series.get(field, [])) for field in diurnal_fields
+                }
+        weeks[season] = {"dr_potential": week.get("dr_potential", {}), "arms": arms}
+    annual = bundle["annual_baseline"]
+    return {
+        "meta": bundle["meta"],
+        "annual_baseline": {"monthly": annual["monthly"], "total": annual["total"]},
+        "weeks": weeks,
+        "location_equity": bundle.get("location_equity", []),
+        "spatial_grids": [
+            {field: grid.get(field) for field in spatial_fields} for grid in bundle["spatial_grids"]
+        ],
+    }
+
+
+def _write_json(path: Path, payload: dict) -> None:
+    data = json.dumps(payload, allow_nan=False, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if not path.is_file() or path.read_bytes() != data:
+        path.write_bytes(data)
+
+
+def _scenario_detail(bundle: dict, insp_dir: Path) -> dict:
     insp_dir.mkdir(parents=True, exist_ok=True)
-
     primary = bundle.get("inspector_buildings", {})
     supplemental = bundle.get("inspector_buildings_supplemental", {})
     all_inspectors = {**primary, **supplemental}
     buildings_by_egid = {row["egid"]: row for row in bundle.get("buildings_table", [])}
 
     inspector_index = []
+    stale_files = set(insp_dir.glob("*.json"))
     for egid, record in all_inspectors.items():
         bmeta = buildings_by_egid.get(egid, {})
         payload = {
@@ -606,10 +669,8 @@ def build_dashboard(
             "weeks": record.get("weeks", {}),
         }
         out_file = insp_dir / f"{egid}.json"
-        out_file.write_text(
-            json.dumps(payload, allow_nan=False, ensure_ascii=False, separators=(",", ":")),
-            encoding="utf-8",
-        )
+        stale_files.discard(out_file)
+        _write_json(out_file, payload)
         inspector_index.append(
             {
                 "egid": egid,
@@ -629,22 +690,66 @@ def build_dashboard(
             }
         )
 
-    core = {
-        "meta": bundle["meta"],
-        "annual_baseline": bundle["annual_baseline"],
-        "weeks": bundle["weeks"],
-        "sensitivities": bundle["sensitivities"],
-        "equity": bundle["equity"],
-        "spatial_grids": bundle["spatial_grids"],
-        "map_boundaries": map_boundaries,
-        "buildings_table": bundle["buildings_table"],
+    for path in stale_files:
+        path.unlink()
+
+    return {
+        **{field: bundle[field] for field in (
+            "meta", "annual_baseline", "weeks", "sensitivities", "equity",
+            "spatial_grids", "buildings_table",
+        )},
+        "location_equity": bundle.get("location_equity", []),
         "inspector_index": inspector_index,
-        "method_reference": method_reference,
-        "validation_summary": validation_summary,
     }
+
+
+def build_dashboard(
+    data_path: Path,
+    output_dir: Path,
+    boundary_geojson: Path = DEFAULT_BOUNDARY,
+    communes_csv: Path = DEFAULT_COMMUNES,
+    thermal_map_json: Path = DEFAULT_THERMAL_MAP,
+    scenario2_json: Path | None = None,
+) -> dict[str, int]:
+    """Split dashboard_data.json for fast lazy loading and copy static UI assets."""
+    if not data_path.exists():
+        raise FileNotFoundError(f"dashboard data not found: {data_path}")
+    bundle = json.loads(data_path.read_text(encoding="utf-8"))
+    map_boundaries = load_map_boundaries(boundary_geojson, communes_csv)
+    method_reference = load_method_reference(bundle, thermal_map_json)
+    validation_summary = load_validation_summary(data_path.parent)
+    baseline_2024 = load_baseline_2024(data_path.parent)
+
+    scenario2_source = scenario2_json or data_path.parent / "scenario_2pct_wfh" / "dashboard_data.json"
+    scenario2 = None
+    if scenario2_json is not None or scenario2_source.is_file():
+        scenario2 = json.loads(scenario2_source.read_text(encoding="utf-8"))
+
+    data_dir = output_dir / "data"
+    core = _scenario_detail(bundle, data_dir / "inspectors")
+    core.update(
+        map_boundaries=map_boundaries,
+        method_reference=method_reference,
+        validation_summary=validation_summary,
+        baseline_2024=baseline_2024,
+    )
+    scenario2_path = data_dir / "scenario_2pct_wfh.json"
+    scenario2_inspector_dir = data_dir / "inspectors_2pct_wfh"
+    scenario2_detail = None
+    if scenario2 is not None:
+        scenario2_detail = _scenario_detail(scenario2, scenario2_inspector_dir)
+        _write_json(scenario2_path, scenario2_detail)
+        core["overview_compare"] = {
+            **_overview_summary(scenario2),
+            "scenario2_url": scenario2_path.relative_to(output_dir).as_posix(),
+            "scenario2_inspectors_dir": scenario2_inspector_dir.relative_to(output_dir).as_posix(),
+        }
+    else:
+        scenario2_path.unlink(missing_ok=True)
+        if scenario2_inspector_dir.is_dir():
+            shutil.rmtree(scenario2_inspector_dir)
     core_path = data_dir / "core.json"
-    core_text = json.dumps(core, allow_nan=False, ensure_ascii=False, separators=(",", ":"))
-    core_path.write_text(core_text, encoding="utf-8")
+    _write_json(core_path, core)
 
     for asset_name in ("index.html", "styles.css", "app.js"):
         src = ASSETS_DIR / asset_name
@@ -667,7 +772,9 @@ def build_dashboard(
         "core_bytes": core_path.stat().st_size,
         "validation_bytes": len(json.dumps(validation_summary, ensure_ascii=False, separators=(",", ":")).encode())
         if validation_summary is not None else 0,
-        "inspector_count": len(inspector_index),
+        "inspector_count": len(core["inspector_index"]),
+        "scenario2_bytes": scenario2_path.stat().st_size if scenario2_detail is not None else 0,
+        "scenario2_inspector_count": len(scenario2_detail["inspector_index"]) if scenario2_detail is not None else 0,
         "grid_count": len(core["spatial_grids"]),
         "building_count": len(core["buildings_table"]),
     }
@@ -684,6 +791,7 @@ def serve_dashboard(directory: Path, host: str, port: int) -> None:
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input-json", type=Path, default=DEFAULT_INPUT)
+    parser.add_argument("--scenario2-json", type=Path, help="second scenario bundle (defaults to scenario_2pct_wfh/dashboard_data.json beside the primary input)")
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT)
     parser.add_argument("--boundary-geojson", type=Path, default=DEFAULT_BOUNDARY)
     parser.add_argument("--communes-csv", type=Path, default=DEFAULT_COMMUNES)
@@ -694,12 +802,14 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
 
     stats = build_dashboard(args.input_json, args.output_dir, args.boundary_geojson, args.communes_csv,
-                            args.thermal_map_json)
+                            args.thermal_map_json, args.scenario2_json)
     print(
         f"Built dashboard in {args.output_dir}: core.json={stats['core_bytes'] / 1e6:.2f} MB "
         f"(validation summary {stats['validation_bytes'] / 1000:.1f} kB), "
         f"{stats['building_count']} buildings, {stats['grid_count']} spatial grids, "
-        f"{stats['inspector_count']} deep inspectors.",
+        f"{stats['inspector_count']} deep inspectors."
+        + (f" Scenario 2 detail: {stats['scenario2_bytes']:,} bytes, "
+           f"{stats['scenario2_inspector_count']} deep inspectors." if stats["scenario2_bytes"] else ""),
         flush=True,
     )
     if args.serve:
