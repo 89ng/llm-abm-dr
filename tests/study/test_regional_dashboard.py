@@ -529,6 +529,18 @@ def test_bilingual_dashboard_assets():
     assert {f"validation-{name}" for name in ("scorecard", "meter-chart", "heating-chart", "ekz-chart",
                                                  "sion-chart", "ablation", "pv", "cooling")} <= by_id.keys()
     assert not assets.untranslated
+    options = {attrs["value"]: attrs for tag, attrs in assets.tags if tag == "option"}
+    for key, zh, en in [
+        ("1pct_base", "1% 低增长 · 常规作息（TMYx）", "1% Low Growth · Routine (TMYx)"),
+        ("2pct_wfh", "2% 高增长 · 扩大 WFH（CH2025 GWL 2.5）", "2% High Growth · Expanded WFH (CH2025 GWL 2.5)"),
+        ("summer_peak_shed_kw", "夏季错峰热泵制冷削峰 · 17–20h 均值 (kWₑ/网格)",
+         "Summer staggered HP cooling shed · 17–20h mean (kW_e/grid)"),
+        ("summer_overheat_28_staggered_kh_per_dw_day", "夏季错峰在室过热 >28°C (K·h/户·日)",
+         "Summer staggered overheating >28°C (K·h/dw·d)"),
+    ]:
+        assert assets.text[id(options[key])] == zh
+        assert options[key]["data-i18n"] == en
+    assert "summer_overheat_28_kh_per_dw_day" in options
     translated_attrs = {"aria-label": "data-i18n-aria", "placeholder": "data-i18n-placeholder"}
     for _, attrs in assets.tags:
         for name, value in attrs.items():
@@ -1137,7 +1149,7 @@ for (const lang of ["zh", "en"]) {
       assert.ok(marks(svg, "text").some((n) => n.textContent === (season === "winter" ? "250" : "300")));
       assert.ok(svg.attrs["aria-label"].includes(button.textContent));
       assert.ok(get("#method-day-caption").textContent.includes(button.textContent));
-      assert.ok(tip.includes(english ? "Baseline (No DR)" : "基准无干预"));
+      assert.ok(tip.includes(english ? "No-DR Baseline" : "无干预基准"));
       legendMatches(legend, svg, [...Array(curves.length - 1).fill("line"), "area", "window", "window", "window"]);
       const styles = {baseline: ["#647279", "5 4", "1.7"], voluntary_dual: ["#1b8a5a", undefined, "2"],
         direct_2h_sync: ["#b54826", undefined, "2"], direct_2h_staggered: ["#40648c", undefined, "2"],
@@ -1412,9 +1424,13 @@ def test_packaged_comparison_matches_both_source_bundles(built_dashboard):
     fields = ("meta", "annual_baseline", "weeks", "sensitivities", "equity",
               "location_equity", "spatial_grids", "buildings_table")
     assert set(second) == {*fields, "inspector_index"}
-    for key in fields:
-        assert core[key] == primary_source[key]
-        assert second[key] == second_source[key]
+    for dashboard, source in ((core, primary_source), (second, second_source)):
+        for key in set(fields) - {"weeks"}:
+            assert dashboard[key] == source[key]
+        assert set(dashboard["weeks"]) == set(source["weeks"])
+        for season, original in source["weeks"].items():
+            denominator = 250.0 * sum(original["arms"]["baseline"]["timeseries_15min"]["wet_mw"][:672])
+            assert dashboard["weeks"][season] == {**original, "baseline_wet_kwh_week": denominator}
     assert compare["scenario2_url"] == "data/scenario_2pct_wfh.json"
     assert compare["scenario2_inspectors_dir"] == "data/inspectors_2pct_wfh"
     assert compare["meta"] == second["meta"]
@@ -1424,7 +1440,12 @@ def test_packaged_comparison_matches_both_source_bundles(built_dashboard):
         assert {(row["location_tier"], row["class"]) for row in data["location_equity"]} == {
             (tier, kind) for tier in ("Urban", "Intermediate", "Rural") for kind in ("SFH", "MFH")
         }
-        assert sum(row["n_sampled_buildings"] for row in data["location_equity"]) == 480
+        assert sum(row["n_sampled_buildings"] for row in data["location_equity"]) == data["meta"]["sample_buildings"]
+    assert core["meta"]["sample_buildings"] == 480  # Frozen Scenario A / S1.
+    assert second["meta"]["sample_buildings"] == 540
+    assert core["meta"]["provenance"]["weather_label"].startswith("TMYx")
+    assert "GWL2.5" in second["meta"]["provenance"]["weather_label"]
+    assert second["meta"]["provenance"]["sampling_design"] == {"coupled_existing": 370, "new_build_stratified": 170}
     assert (core["meta"]["population_buildings"], second["meta"]["population_buildings"]) == (32145, 40704)
     assert (core["meta"]["population_dwellings"], second["meta"]["population_dwellings"]) == (151291, 195462)
     assert second["meta"]["target_cluster0_share"] == 0.65
@@ -1455,8 +1476,9 @@ def test_packaged_comparison_matches_both_source_bundles(built_dashboard):
     assert baseline["annual"]["pv_generation_mwh"] / 1000 == pytest.approx(hindcast["generation_GWh_e"])
     assert baseline["annual"]["pv_private_self_consumption"] * 100 == pytest.approx(hindcast["self_consumption_pct"])
 
-    grids = ("grid_x", "grid_y", "lat", "lon", "n_buildings", "winter_peak_shed_kw", "wet_shifted_kwh_week",
-             "winter_cold_staggered_kh_per_dw", "pv_50_annual_mwh")
+    grids = ("grid_x", "grid_y", "lat", "lon", "n_buildings", "winter_peak_shed_kw", "summer_peak_shed_kw",
+             "wet_shifted_kwh_week", "winter_cold_staggered_kh_per_dw", "summer_overheat_28_staggered_kh_per_dw",
+             "pv_50_annual_mwh")
     assert compare["spatial_grids"] == [{key: row[key] for key in grids} for row in second["spatial_grids"]]
     diurnal_fields = {
         "wet_mw", "hp_elec_mw", "cool_elec_mw", "pv_50_mw",
@@ -1465,7 +1487,8 @@ def test_packaged_comparison_matches_both_source_bundles(built_dashboard):
     assert set(compare["weeks"]) == {"winter", "spring", "summer"}
     for season, week in compare["weeks"].items():
         original = second["weeks"][season]
-        assert set(week) == {"dr_potential", "arms"}
+        assert set(week) == {"dr_potential", "baseline_wet_kwh_week", "arms"}
+        assert week["baseline_wet_kwh_week"] == original["baseline_wet_kwh_week"]
         assert week["dr_potential"] == original["dr_potential"]
         assert set(week["arms"]) == set(ARMS)
         for arm, compact in week["arms"].items():
@@ -1507,17 +1530,33 @@ const pair = (id) => {
   for (const side of ["left", "right"]) assert.deepEqual(ticks(charts[0], side), ticks(charts[1], side), id);
   return charts;
 };
+const scenarios = [state.core, state.core.overview_compare];
+const arms = ["baseline", "voluntary_dual", "direct_2h_staggered"];
+const number = (value, digits) => value.toLocaleString("en-US", {minimumFractionDigits: digits, maximumFractionDigits: digits});
+const mapMetrics = ["winter_peak_shed_kw", "summer_peak_shed_kw", "wet_shifted_kwh_week",
+  "winter_cold_staggered_kh_per_dw", "summer_overheat_28_staggered_kh_per_dw", "pv_50_annual_mwh"];
 renderActiveLayer();
 assert.equal(state.layer, "overview");
 assert.deepEqual(requests, []);
 for (const lang of ["zh", "en"]) {
   if (lang === "en") languages[1].events.click();
-  const banner = get("#comparison-banner").children.map((n) => n.innerHTML).join(" ");
-  assert.match(banner, /32,145.*151,291.*47.0%.*40,704.*195,462.*76.7%.*65.0%/s);
+  const en = lang === "en";
+  const [a, b] = get("#comparison-banner").children.map((n) => n.innerHTML);
+  assert.match(a, /32,145.*151,291.*47.0%/s);
+  assert.match(b, /40,704.*195,462.*76.9%.*65.0%/s);
+  assert.match(a, en ? /Scenario A · 1% Low Growth \(Routine Occupancy\)/ : /情景 A · 1% 低增长（常规作息）/);
+  assert.match(a, en ? /M1\+M2\+M3 adoption · TMYx weather · Sample n = 480/ : /技术扩散 M1\+M2\+M3 · TMYx 天气 · 样本 n = 480/);
+  assert.match(b, en ? /Scenario B · 2% High Growth \(Expanded WFH · CH2025 GWL 2.5\)/ : /情景 B · 2% 高增长（扩大 WFH · CH2025 GWL 2.5）/);
+  assert.match(b, en ? /CH2025 GWL 2.5 \(Pully\) · Coupled sample n = 540 \(370 existing \+ 170 new\)/
+    : /CH2025 GWL 2.5（Pully） · 耦合样本 n = 540（370 既有 \+ 170 新建）/);
   const annual = get("#comparison-annual").innerHTML;
-  assert.match(annual, /286.5.*365.2.*479.3/s);
-  assert.match(annual, /32.8.*42.6/s);
-  assert.match(annual, /— \/ 25.0%.*35.6% \/ 17.0%.*41.0% \/ 18.8%/s);
+  assert.doesNotMatch(a + annual, /1% Baseline|Baseline Occupancy/i);
+  assert.match(annual, /286.5.*365.2.*436.8/s);
+  assert.match(annual, en ? /Electrified heating \(HP\).*<small>HP 32.8 \+ resistance 42.6<\/small>/s
+    : /电气化供暖（热泵）.*<small>热泵 32.8 \+ 直热电暖 42.6<\/small>/s);
+  assert.match(annual, en ? /2024 Baseline.*2050 · 1% Low Growth.*2050 · 2% WFH · GWL2.5.*Scenario B vs. A/s
+    : /2024 基准.*2050 · 1% 低增长.*2050 · 2% WFH · GWL2.5.*情景 B 对比 情景 A/s);
+  assert.match(annual, /— \/ 25.0%.*35.6% \/ 17.0%.*38.1% \/ 16.2%/s);
   click("comparison-energy-tabs", "electric");
   for (const svg of pair("comparison-monthly")) {
     const jan = group(svg, 0);
@@ -1533,19 +1572,73 @@ for (const lang of ["zh", "en"]) {
   }
   legendMatches(get("#comparison-energy-legend"), chart("comparison-monthly"), [...Array(6).fill("bar"), "line", "line"]);
   click("comparison-energy-tabs", "heating");
+  const heatingLegend = legendText(get("#comparison-energy-legend"));
+  assert.ok(heatingLegend.includes(en ? "2050 · Electrified heating (HP)" : "2050 · 电气化供暖（热泵）"));
+  assert.ok(heatingLegend.includes(en ? "2024 · Electric heating (HP + resistance)" : "2024 · 电供暖（热泵 + 直热）"));
   for (const svg of pair("comparison-monthly")) {
     const jan = group(svg, 0);
     assert.equal(marks(jan, "rect").filter((mark) => mark.attrs["data-axis"] === "right").length, 2);
     assert.equal(marks(svg, "polyline").length, 0);
+    assert.ok(marks(svg, "text").some((mark) => mark.textContent === (en ? "Electrified heating (GWhₑ)" : "电气化供暖 (GWhₑ)")));
   }
   for (const week of ["winter", "spring", "summer"]) {
     click("comparison-season-tabs", week);
     pressed("comparison-season-tabs", week);
     assert.equal(state.comparison.week, week);
-    pair("comparison-comfort");
+    for (const [i, svg] of pair("comparison-comfort").entries()) {
+      const data = scenarios[i];
+      const entry = data.weeks[week];
+      const groups = marks(svg, "g");
+      assert.equal(groups.length, 3);
+      assert.deepEqual(ticks(svg, "left"), ["0", "25", "50", "75", "100"]);
+      assert.ok(marks(svg, "text").some((mark) => mark.textContent === (
+        en ? "Conflicts & wet load shifted (%)" : "违背率与湿家电移峰 (%)")));
+      const axis = marks(svg, "line").filter((mark) => mark.attrs.x1 === "66");
+      const plotHeight = +axis[0].attrs.y1 - +axis.at(-1).attrs.y1;
+      groups.forEach((g, arm) => {
+        const bars = marks(g, "rect").filter((mark) => mark.attrs["data-series"]);
+        assert.deepEqual(bars.map((bar) => bar.attrs["data-series"]), ["conflict", "wet-shift", "exposure"]);
+        const appliance = entry.arms[arms[arm]].kpis.appliances;
+        const wetPct = 100 * appliance.wet_kwh_shifted / entry.baseline_wet_kwh_week;
+        close(+bars[1].attrs.height / plotHeight * 100, wetPct);
+        g.events.focus();
+        const tip = descendants(get("#comparison-comfort")).find((n) => n.className === "chart-tooltip" && !n.hidden);
+        assert.match(tip.innerHTML, en ? /Wet-appliance load shifted \(%\)/ : /湿家电移峰占比 \(%\)/);
+        assert.match(tip.innerHTML, en ? /Cumulative task delay/ : /累计任务延迟/);
+        assert.ok(tip.innerHTML.includes(number(appliance.chore_delay_total_task_h / data.meta.weighted_dwellings, 2)
+          + (en ? " h/dw·wk" : " h/户·周")));
+        assert.match(tip.innerHTML, en ? /Median delay per shifted task/ : /每项移峰任务延迟中位数/);
+        assert.ok(tip.innerHTML.includes(number(appliance.chore_delay_median_h, 1) + " h"));
+        assert.doesNotMatch(tip.innerHTML, /undefined|NaN/);
+        g.events.blur();
+      });
+    }
+    const comfortLegend = get("#comparison-comfort-legend");
+    legendMatches(comfortLegend, chart("comparison-comfort"), Array(3).fill("bar"));
+    assert.deepEqual(comfortLegend.children.map((entry) => entry.children[0].children[0].attrs.fill),
+      ["#864a3d", "#1b8a5a", "#b54826"]);
+    assert.deepEqual(comfortLegend.children.map((entry) => entry.children[1].textContent.match(/\((Left axis|Right axis|左轴|右轴)\)$/)[1]),
+      en ? ["Left axis", "Left axis", "Right axis"] : ["左轴", "左轴", "右轴"]);
+    if (week === "winter") {
+      const entries = scenarios.map(({ weeks }) => weeks[week]);
+      const denominators = entries.map((entry) => entry.baseline_wet_kwh_week);
+      const wetBarHeight = (svg) => +marks(marks(svg, "g")[2], "rect")
+        .find((bar) => bar.attrs["data-series"] === "wet-shift").attrs.height;
+      const heights = pair("comparison-comfort").map(wetBarHeight);
+      entries.forEach((entry) => { delete entry.baseline_wet_kwh_week; });
+      click("comparison-season-tabs", week);
+      pair("comparison-comfort").map(wetBarHeight).forEach((height, i) => close(height, heights[i]));
+      entries.forEach((entry, i) => { entry.baseline_wet_kwh_week = denominators[i]; });
+    }
+    const conflictSeason = en ? {winter: "Winter", spring: "Spring", summer: "Summer"}[week]
+      : {winter: "冬季", spring: "春季", summer: "夏季"}[week];
+    assert.ok(legendText(get("#comparison-equity-legend")).includes(en
+      ? "Willingness conflicts (" + conflictSeason + ", %)" : "意愿违背率（" + conflictSeason + "，%）"));
     for (const [i, svg] of pair("comparison-pv").entries()) {
-      const expected = (i ? state.core.overview_compare : state.core).weeks[week].dr_potential;
-      const dr = group(svg, 5);
+      const expected = scenarios[i].weeks[week].dr_potential;
+      assert.equal(marks(svg, "g").length, 4);
+      assert.equal(svg.children.find((mark) => mark.attrs["data-dr-divider"]).attrs["data-dr-divider"], "3");
+      const dr = group(svg, 3);
       const [hp, wet, preheat, midday] = marks(dr, "rect").filter((mark) => mark.attrs["data-series"]);
       assert.deepEqual([hp, wet, preheat, midday].map((mark) => mark.attrs.fill),
         ["#40648c", "#1b8a5a", "#c26d2c", "#5996bc"]);
@@ -1565,9 +1658,18 @@ for (const lang of ["zh", "en"]) {
       assert.ok(+net[0].attrs.y < zero && +net[1].attrs.y > zero);
       assert.deepEqual(ticks(svg, "left"), ["0", "25", "50", "75", "100"]);
       assert.ok(ticks(svg, "right").some((v) => v.startsWith("-")));
-      for (let arm = 0; arm < 5; arm++) {
-        const marksForArm = marks(group(svg, arm), "rect").filter((mark) => mark.attrs["data-axis"] === "left");
-        assert.ok(marksForArm.every((mark) => +mark.attrs.y <= zero));
+      for (let arm = 0; arm < arms.length; arm++) {
+        const g = group(svg, arm);
+        const bars = marks(g, "rect").filter((mark) => mark.attrs["data-series"]);
+        const labels = marks(g, "text").filter((mark) => mark.attrs["data-bar-label"]);
+        assert.deepEqual(labels.map((mark) => mark.attrs["data-bar-label"]), ["building-pv", "regional-pv", "added-regional-pv"]);
+        assert.ok(bars.slice(0, 2).every((bar) => +bar.attrs.y <= zero));
+        labels.forEach((label, j) => {
+          const bar = bars[j];
+          close(+label.attrs.x, +bar.attrs.x + +bar.attrs.width / 2);
+          assert.ok(+label.attrs.y < +bar.attrs.y);
+          assert.match(label.textContent, j < 2 ? /^\d+%$/ : arm === 0 ? /^0$/ : /^[+−]\d/);
+        });
       }
       dr.events.focus();
       const tip = descendants(get("#comparison-pv")).find((n) => n.className === "chart-tooltip" && !n.hidden);
@@ -1594,23 +1696,58 @@ for (const lang of ["zh", "en"]) {
     const tip = descendants(get("#comparison-diurnal-rows")).find((n) => n.className === "chart-tooltip" && !n.hidden);
     assert.match(tip.innerHTML, /10:15.*MWₑ/);
     hit.events.pointerleave();
+    const hpLegend = get("#comparison-diurnal-rows").children[1].children.at(-1);
+    assert.equal(hpLegend.children[1].children[1].textContent, en ? "Staggered 2h HP" : "2h 错峰热泵");
   }
-  for (const metric of ["winter_peak_shed_kw", "wet_shifted_kwh_week", "winter_cold_staggered_kh_per_dw", "pv_50_annual_mwh"]) {
+  assert.deepEqual(buttons("comparison-map-tabs").map((btn) => btn.dataset.value), mapMetrics);
+  for (const metric of mapMetrics) {
     click("comparison-map-tabs", metric);
     const maps = mapped("comparison-maps", "data-map-metric");
     assert.equal(maps.length, 2);
     assert.ok(maps.every((map) => map.tag === "canvas" && map.attrs["data-map-metric"] === metric));
     assert.equal(maps[0].attrs["data-domain"], maps[1].attrs["data-domain"]);
+    const values = scenarios.flatMap((s) => s.spatial_grids.map((g) => g[metric])).filter(Number.isFinite).sort((a, b) => a - b);
+    assert.deepEqual(maps[0].attrs["data-domain"].split(",").map(Number),
+      [Math.min(0, values[0]), Math.max(0.01, values[Math.floor(values.length * 0.96)])]);
   }
   const strips = mapped("comparison-location", "data-location-strip");
   assert.equal(strips.length, 2);
   assert.deepEqual(ticks(strips[0], "location"), ticks(strips[1], "location"));
-  assert.equal(marks(strips[0], "rect").filter((mark) => mark.attrs["data-series"]).length, 12);
+  for (const svg of strips) {
+    const tracks = marks(svg, "text").filter((mark) => "data-track" in mark.attrs);
+    assert.deepEqual(tracks.map((track) => +track.attrs.x), [98, 214, 330, 446]);
+    assert.deepEqual(tracks.map((track) => track.textContent),
+      en ? ["Mix", "Winter <19°C", "Summer >28°C", "Conflicts"] : ["建筑构成", "冬 <19°C", "夏 >28°C", "违背率"]);
+    const bars = marks(svg, "rect").filter((mark) => mark.attrs["data-series"]);
+    assert.equal(bars.length, 15);
+    assert.ok(bars.every((bar) => bar.children.some((title) => title.tag === "title" && title.textContent)));
+  }
   const tables = descendants(get("#comparison-location")).filter((n) => n.className?.includes("comparison-location-table"));
   assert.equal(tables.length, 2);
   assert.match(tables[0].innerHTML, lang === "en" ? /n=6 thin/ : /n=6 样本较少/);
-  assert.match(tables[1].innerHTML, lang === "en" ? /n=8 thin/ : /n=8 样本较少/);
-  for (const table of tables) assert.equal([...table.innerHTML.matchAll(/class="location-subrow"/g)].length, 6);
+  for (const [i, table] of tables.entries()) {
+    assert.match(table.innerHTML, en ? /Willingness conflicts \(Summer, %\)/ : /意愿违背率（夏季，%）/);
+    assert.match(table.innerHTML, en ? /Winter &lt;19°C.*Summer &gt;28°C/s : /冬 &lt;19°C.*夏 &gt;28°C/s);
+    assert.ok(table.innerHTML.includes("n = " + scenarios[i].meta.sample_buildings));
+    assert.deepEqual([...table.innerHTML.matchAll(/<col style="width: ([\d.]+)%">/g)]
+      .map(([, percent]) => Math.round(+percent * 6.2)), [94, 120, 58, 98, 84, 88, 78]);
+    assert.equal([...table.innerHTML.matchAll(/<th scope="col">/g)].length, 7);
+    assert.equal([...table.innerHTML.matchAll(/class="location-subrow"/g)].length, 6);
+    const data = scenarios[i].location_equity;
+    const outcomes = ["Urban", "Intermediate", "Rural"].flatMap((tier) =>
+      [null, "SFH", "MFH"].map((kind) => {
+        const members = data.filter((row) => row.location_tier === tier && (!kind || row.class === kind));
+        const dw = members.reduce((sum, row) => sum + row.weighted_dwellings, 0);
+        const total = (season, field) => members.reduce((sum, row) => sum + row.weeks[season].direct_2h_staggered[field], 0);
+        return [
+          number(total("winter", "occupied_cold_dwelling_K_h") / (7 * dw), 2),
+          number(total("summer", "occupied_hot_28_dwelling_K_h") / (7 * dw), 2),
+          (100 * total("summer", "willingness_violation_dwellings") / dw).toFixed(1) + "%",
+        ];
+      }));
+    const rows = [...table.innerHTML.matchAll(/<tr class="location-(?:total|subrow)">([\s\S]+?)<\/tr>/g)];
+    assert.deepEqual(rows.map(([, row]) => [...row.matchAll(/<td>(.*?)<\/td>/g)].slice(-3).map(([, value]) => value)), outcomes);
+  }
   if (lang === "en") noHan();
 }
 assert.deepEqual(requests, []);
@@ -1625,20 +1762,21 @@ def test_summary_switches_scenario_and_location_equity_rolls_up_exactly(node, bu
   clickTab("summary");
   assert.equal(get("#global-controls").hidden, false);
   const kpis = get("#overview-kpis").innerHTML;
-  assert.match(get("#summary-scorecard-stock").textContent, /32,145/);
+  assert.match(get("#summary-scorecard-stock").textContent, /32,145.*Sample n = 480/);
   const change = (value) => get("#ctrl-scenario").events.change({target: {value}});
   const loading = change("2pct_wfh");
   assert.equal(state.scenario2, null);
   assert.equal(get("#layer-summary").hidden, true);
-  assert.match(get("#scenario-status").textContent, /Loading the Expanded WFH scenario/);
+  assert.match(get("#scenario-status").textContent, /Loading Scenario B · 2% High Growth/);
   await loading;
   assert.equal(get("#layer-summary").hidden, false);
   assert.equal(get("#scenario-status").hidden, true);
-  assert.match(get("#summary-scorecard-stock").textContent, /40,704/);
+  assert.match(get("#summary-scorecard-stock").textContent, /40,704.*Sample n = 540/);
   assert.notEqual(get("#overview-kpis").innerHTML, kpis);
   assert.ok(chart("chart-overview-tradeoff"));
   assert.ok(chart("chart-overview-sensitivity"));
   assert.match(get("#table-overview-scorecard").innerHTML, /MWh/);
+  assert.equal([...get("#table-overview-scorecard").innerHTML.matchAll(/<tr class="clickable[^"]*" data-arm=/g)].length, 5);
   click("sens-tabs", "weekend", "sens");
   assert.ok(chart("chart-overview-sensitivity"));
   click("sens-tabs", "alpha", "sens");
@@ -1659,7 +1797,7 @@ def test_summary_switches_scenario_and_location_equity_rolls_up_exactly(node, bu
     for (const tier of tiers) assert.equal([...table.innerHTML.matchAll(new RegExp(`data-location-parent="${tier}" hidden`, "g"))].length, 2);
   };
   assertGroups(["Urban", "Intermediate", "Rural"]);
-  assert.match(table.innerHTML, /n=8 thin/);
+  assert.match(table.innerHTML, /Sample n/);
   click("equity-location-tabs", "two");
   assertGroups(["Urban", "Non-urban"]);
   const nonUrban = state.scenario2.location_equity.filter((row) => row.location_tier !== "Urban");
@@ -1691,6 +1829,23 @@ def test_summary_switches_scenario_and_location_equity_rolls_up_exactly(node, bu
   assert.ok(subrows.every((row) => row.hidden));
   get("#ctrl-week").events.change({target: {value: "summer"}});
   assert.match(table.innerHTML, /&gt;28°C/);
+
+  clickTab("spatial");
+  const grid = state.pinnedGrid;
+  const detail = get("#spatial-detail-body").innerHTML;
+  assert.match(detail, /Summer staggered HP cooling shed · 17–20h mean/);
+  assert.match(detail, /Summer staggered overheating &gt;28°C/);
+  assert.ok(detail.includes((grid.summer_overheat_28_staggered_kh_per_dw / 7).toFixed(2) + " K·h/dw·d"));
+  const selectSpatial = (value) => get("#ctrl-spatial-layer").events.change({target: {value}});
+  const originalShed = grid.summer_peak_shed_kw;
+  grid.summer_peak_shed_kw = -20;
+  selectSpatial("summer_peak_shed_kw");
+  assert.match(get("#spatial-legend").innerHTML, /-20.0 kWₑ\/grid/);
+  grid.summer_peak_shed_kw = originalShed;
+  selectSpatial("summer_overheat_28_staggered_kh_per_dw_day");
+  assert.match(get("#spatial-legend").innerHTML, /K·h\/dw·d/);
+  clickTab("inspector");
+  await loadAndRenderInspector(state.inspEgid);
 
   for (const layer of ["overview", "method-thermal", "method-nonhvac", "method-dr", "validation"]) {
     clickTab(layer);
@@ -1802,6 +1957,26 @@ async function exercise(frame, width) {
       if (axis.getClientRects().length) check(fits(axis.getBoundingClientRect(), axis.ownerSVGElement.getBoundingClientRect()),
         `Axis clips at ${context}: ${axis.textContent}`);
     });
+    if (width === 1440) {
+      click('[data-layer="overview"]');
+      for (const tab of doc.querySelectorAll("#comparison-season-tabs button")) {
+        tab.click();
+        check(doc.documentElement.scrollWidth === doc.documentElement.clientWidth, `Dashboard overflows at ${context}`);
+        for (const wrap of doc.querySelectorAll(".comparison-location-table")) {
+          check(wrap.scrollWidth === wrap.clientWidth, `Equity table overflows at ${context}`);
+        }
+        for (const svg of doc.querySelectorAll("#comparison-pv svg")) {
+          const labels = [...svg.querySelectorAll(".bar-value")];
+          check(labels.length === 11, `PV labels missing at ${context}`);
+          labels.forEach((label, i) => {
+            const bounds = label.getBoundingClientRect();
+            check(fits(bounds, svg.getBoundingClientRect()), `PV label clips at ${context}: ${label.textContent}`);
+            check(labels.slice(0, i).every((other) => !intersect(bounds, other.getBoundingClientRect())),
+              `PV labels overlap at ${context}: ${label.textContent}`);
+          });
+        }
+      }
+    }
     click('[data-layer="summary"]');
     for (const control of doc.querySelectorAll("#tradeoff-metric-tabs button, #sens-tabs button")) {
       control.click();
@@ -1821,7 +1996,7 @@ async function exercise(frame, width) {
         });
       }
     }
-    for (const layer of ["overview", "summary", "method-thermal", "method-nonhvac", "method-dr", "temporal", "validation"]) {
+    for (const layer of ["overview", "summary", "spatial", "temporal", "inspector", "method-thermal", "method-nonhvac", "method-dr", "validation"]) {
       click(`[data-layer="${layer}"]`);
       if (layer === "temporal") click('#annual-mode-tabs [data-mode="thermal"]');
       for (const node of doc.querySelectorAll(".layer.active .flow-node")) {

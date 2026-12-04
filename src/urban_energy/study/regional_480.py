@@ -8,7 +8,7 @@ import hashlib
 import json
 import math
 import shutil
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -24,7 +24,8 @@ from ..parameters.thermal.r2c2_iso import build_iso_2r2c_params
 from ..thermal.rc import step_2r2c
 from ..thermal.solar_gains import DEFAULT_SHADING_FACTORS
 from .cohort import EngineeringPriors
-from .herus_sampler import STRATUM_FIELDS, load_herus_population
+from .herus_sampler import COUPLED_EXISTING, STRATUM_FIELDS, load_herus_population
+from .location_tiers import LOCATION_BY_COMMUNE, STALAN2012
 from .weekend_scenario import apply_weekend_daytime_presence
 
 STEPS_DAY = 96
@@ -51,20 +52,10 @@ SURVEY = Path("outputs/postal_matching_2026-11-25/assignments_final/households_w
 RAW_SURVEY = Path("data/local/raw/households/data_survey_for_llm.csv")
 CROSSWALK = Path("data/local/derived/entity_crosswalk.csv")
 EPW = Path("data/local/raw/weather/CHE_VD_Lausanne.Intl.AP.067100_TMYx.epw")
+DEFAULT_WEATHER_LABEL = "TMYx (Lausanne AP)"
 SWISSTOPO = "https://www.swisstopo.admin.ch/dam/en/sd-web/KLRCX9XIdXDu/ch1903wgs84-EN.pdf"
 COP = CarrierComponent(carrier="electricity", cop_model="carnot_supply", cop=3.0,
                        cop_min=1.8, cop_max=5.5)
-
-# BFS urban–rural typology for the 27 study communes. Cugy (VD), 5516,
-# is Intermediate in STALAN2012 and Urban in STALAN2020.
-STALAN2012 = {
-    "Urban": (5581, 5583, 5584, 5585, 5586, 5587, 5588, 5589, 5590, 5591, 5592,
-              5606, 5624, 5627, 5635, 5648, 5651),
-    "Intermediate": (5515, 5516, 5523, 5527, 5582, 5806),
-    "Rural": (5514, 5611, 5792, 5799),
-}
-LOCATION_BY_COMMUNE = {str(commune): tier for tier, communes in STALAN2012.items() for commune in communes}
-
 
 def csv_rows(path: Path) -> list[dict]:
     with path.open(newline="", encoding="utf-8-sig") as stream:
@@ -1412,11 +1403,27 @@ def winter_peak_shed(stock, winter):
     return result
 
 
-def spatial_grids(stock, population, metrics, winter, annual_pv):
+def summer_peak_shed(stock, summer):
+    """Active-window mean cooling power shed per building, in electrical kW."""
+    base = summer["baseline"].physics
+    stagger = summer["direct_2h_staggered"].physics
+    slots = np.arange(WEEK) % STEPS_DAY
+    stag_window = (slots >= 68) & (slots < 80)
+    return (base.cool[:WEEK][stag_window] - stagger.cool[:WEEK][stag_window]).mean(axis=0) / 1000.0
+
+
+def spatial_grids(stock, population, metrics, winter, summer, annual_pv):
     sample_index = {r["egid"]: i for i, r in enumerate(stock.rows)}
+    coupled = any(row.get("sampling_component") == COUPLED_EXISTING for row in stock.rows)
     groups = defaultdict(list)
+    thermal_groups = defaultdict(list)
+    pv_groups = defaultdict(list)
     for i, row in enumerate(stock.rows):
-        groups[stratum(row)].append(i)
+        key = stratum(row)
+        groups[key].append(i)
+        if coupled:
+            thermal_groups[key[:3]].append(i)
+            pv_groups[key[:2] + key[3:]].append(i)
     shed = winter_peak_shed(stock, winter)
     values = np.column_stack((
         shed["HeatPump"], shed["DistrictHeating"], shed["Other"],
@@ -1429,15 +1436,24 @@ def spatial_grids(stock, population, metrics, winter, annual_pv):
         metrics["winter"]["direct_2h_staggered"]["wet_kwh_shifted"],
         metrics["winter"]["voluntary_dual"]["wet_kwh_shifted"],
         metrics["winter"]["direct_2h_staggered"]["occupied_cold_K_h_per_dw"],
+        summer_peak_shed(stock, summer),
+        metrics["summer"]["direct_2h_staggered"]["occupied_hot_28_K_h_per_dw"],
     ))
+
     # Per-building power/PV/wet-shift, per-dwelling comfort, for cells with little
     # or no sample support. The known frame supplies the exact cell mix.
-    means = {key: np.r_[
-        np.average(values[indices, :3], axis=0, weights=stock.weight[indices]),
-        np.average(values[indices, 3:6], axis=0, weights=stock.dw_weight[indices]),
-        np.average(values[indices, 6:11], axis=0, weights=stock.weight[indices]),
-        np.average(values[indices, 11], weights=stock.dw_weight[indices]),
-    ] for key, indices in groups.items()}
+    def weighted_means(indices):
+        return np.r_[
+            np.average(values[indices, :3], axis=0, weights=stock.weight[indices]),
+            np.average(values[indices, 3:6], axis=0, weights=stock.dw_weight[indices]),
+            np.average(values[indices, 6:11], axis=0, weights=stock.weight[indices]),
+            np.average(values[indices, 11], weights=stock.dw_weight[indices]),
+            np.average(values[indices, 12], weights=stock.weight[indices]),
+            np.average(values[indices, 13], weights=stock.dw_weight[indices]),
+        ]
+
+    means = {key: weighted_means(indices) for key, indices in groups.items()}
+    fallback_means = {}
     cells = defaultdict(list)
     for row in population:
         cells[row["grid_x"], row["grid_y"]].append(row)
@@ -1448,17 +1464,30 @@ def spatial_grids(stock, population, metrics, winter, annual_pv):
         estimates = np.zeros(values.shape[1])
         observed = []
         unresolved = 0
+        fallback_imputed = 0
         for row in rows:
             if (index := sample_index.get(row["egid"])) is not None:
                 prediction = values[index]
                 observed.append(row["egid"])
             else:
-                prediction = means.get(stratum(row))
+                key = stratum(row)
+                prediction = means.get(key)
+                if prediction is None and coupled:
+                    if key not in fallback_means:
+                        thermal = thermal_groups.get(key[:3])
+                        pv = pv_groups.get(key[:2] + key[3:])
+                        fallback_means[key] = None
+                        if thermal and pv:
+                            fallback = weighted_means(thermal)
+                            fallback[6] = np.average(annual_pv[pv], weights=stock.weight[pv])
+                            fallback_means[key] = fallback
+                    prediction = fallback_means[key]
+                    fallback_imputed += prediction is not None
             if prediction is None:
                 unresolved += 1
                 continue
             dw = row["dwelling_count"]
-            estimates += prediction * [1, 1, 1, dw, dw, dw, 1, 1, 1, 1, 1, dw]
+            estimates += prediction * [1, 1, 1, dw, dw, dw, 1, 1, 1, 1, 1, dw, 1, dw]
         x, y = gx * 250 + 125, gy * 250 + 125
         lat, lon = lv95_to_wgs84(x, y)
         output.append(dict(
@@ -1481,6 +1510,9 @@ def spatial_grids(stock, population, metrics, winter, annual_pv):
             wet_shifted_voluntary_kwh_week=estimates[10] if not unresolved else None,
             winter_cold_staggered_kh_per_dw=estimates[11] / dwellings if not unresolved else None,
             n_without_stratum_estimate=unresolved,
+            summer_peak_shed_kw=estimates[12] if not unresolved else None,
+            summer_overheat_28_staggered_kh_per_dw=estimates[13] / dwellings if not unresolved else None,
+            n_fallback_imputed=fallback_imputed,
         ))
     return output
 
@@ -1681,6 +1713,17 @@ def sensitivity_summary(stock, branches, pv):
 def run_study(args):
     started = perf_counter()
     sample = load_sample(args.sample_csv, args.limit)
+    provenance = {key: str(getattr(args, key)) for key in (
+        "sample_csv", "herus_root", "epw", "solar_csv", "appliance_root",
+        "survey_csv", "raw_survey_csv", "crosswalk_csv", "wfh_twins_dir",
+    ) if getattr(args, key) is not None}
+    provenance["weather_label"] = getattr(args, "weather_label", DEFAULT_WEATHER_LABEL)
+    weather_summary = getattr(args, "weather_summary_json", None)
+    if weather_summary is not None:
+        provenance["weather_summary"] = json.loads(weather_summary.read_text(encoding="utf-8"))
+    components = Counter(row["sampling_component"] for row in sample if row.get("sampling_component"))
+    if components:
+        provenance["sampling_design"] = dict(components)
     population = load_herus_population(args.herus_root, growth=args.growth,
                                       scenario=args.scenario, herus_seed=args.herus_seed)
     frame = {r["egid"]: r for r in population}
@@ -1774,7 +1817,7 @@ def run_study(args):
     )
     table = building_table(stock, metrics, annual_pv)
     inspector, supplemental = inspector_records(stock, table, metrics, full_weeks, snapshots, weather)
-    grids = spatial_grids(stock, population, metrics, full_weeks["winter"][0], annual_pv)
+    grids = spatial_grids(stock, population, metrics, full_weeks["winter"][0], full_weeks["summer"][0], annual_pv)
     equity = equity_table(stock, full_weeks)
     locations = location_equity(stock, population, full_weeks, metrics)
     meta = dict(
@@ -1790,10 +1833,7 @@ def run_study(args):
         annual_runtime_s=annual_seconds, weeks_and_reporting_runtime_s=perf_counter() - stage,
         propagator_parity=stock.parity, annual_week_final_replay_max_error_K=float(max_replay_error),
         alpha=ALPHA, weekend_enabled=args.weekend_enabled, pv_coverages=COVERAGES,
-        provenance={key: str(getattr(args, key)) for key in (
-            "sample_csv", "herus_root", "epw", "solar_csv", "appliance_root",
-            "survey_csv", "raw_survey_csv", "crosswalk_csv", "wfh_twins_dir")
-                    if getattr(args, key) is not None},
+        provenance=provenance,
         assumptions=dict(
             thermal="ISO 13790 split-loss 2R2C, one thermal zone per building",
             equipment=PRIORS.version,
@@ -1852,8 +1892,12 @@ def run_study(args):
                            "from 19:00 through 20:00 (2h arms) or at 22:00 (5h). Carrier-specific units.",
             spatial="Known population shares by building. Unsampled building estimates from matching study strata. "
                     "Winter staggered HVAC shed is the mean over 17:00–20:00. "
-                    "Winter cold uses direct_5h and direct_2h_staggered. Summer overheating uses baseline. "
-                    "Winter HVAC shed in kW_e is HP-only.",
+                    "Summer cooling shed uses the same active window. Winter cold uses direct_5h and "
+                    "direct_2h_staggered. Summer overheating uses baseline and direct_2h_staggered. "
+                    "Winter HVAC shed in kW_e is HP-only. When a coupled analysis stratum is empty, "
+                    "thermal, comfort and appliance estimates pool by heating system across PV adoption, "
+                    "and PV estimates pool by adoption across heating systems within the same dwelling "
+                    "class and stock vintage.",
             district_inspection="Sampled buildings close to approximate reference points in 17 urban districts, "
                                 "prioritizing representation of additional strata.",
             inspectors="36 curated primary buildings. Supplemental buildings cover strata outside the primary roster.",
@@ -1906,7 +1950,9 @@ def write_bundle(bundle, out):
     out.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".regional-480-", dir=out) as directory:
         staging = Path(directory)
+        provenance = bundle["meta"]["provenance"]
         bundle = json_numbers(bundle)
+        bundle["meta"]["provenance"] = provenance
         target = staging / "dashboard_data.json"
         with target.open("w", encoding="utf-8") as stream:
             # Bulk encoding keeps the inspector arrays inexpensive to serialize.
@@ -1957,6 +2003,8 @@ def add_study_input_arguments(parser):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     add_study_input_arguments(parser)
+    parser.add_argument("--weather-label", default=DEFAULT_WEATHER_LABEL)
+    parser.add_argument("--weather-summary-json", type=Path)
     parser.add_argument("--herus-root", type=Path, default=Path("HERUS_ABM_data"))
     parser.add_argument("--growth", choices=("1pct", "2pct"), default="1pct")
     parser.add_argument("--scenario", choices=("TE", "M1M2M3"), default="M1M2M3")

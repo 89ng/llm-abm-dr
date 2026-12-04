@@ -308,6 +308,62 @@ def test_lv95_official_conversion_example():
     assert lon == pytest.approx(8 + 43 / 60 + 49.80 / 3600, abs=2e-6)
 
 
+def test_summer_shed_uses_only_active_window_and_keeps_negative_values():
+    slots = np.arange(study.WEEK + study.RECOVERY) % study.STEPS_DAY
+    active = (slots >= 68) & (slots < 80)
+    base = np.full((len(slots), 2), 4000.0)
+    stagger = np.zeros_like(base)
+    stagger[active] = [3000, 5000]
+    stagger[study.WEEK:] = 9999
+    summer = {arm: SimpleNamespace(physics=SimpleNamespace(cool=values))
+              for arm, values in (("baseline", base), ("direct_2h_staggered", stagger))}
+    np.testing.assert_array_equal(study.summer_peak_shed(None, summer), [1, -1])
+
+
+@pytest.mark.parametrize("coupled", [True, False])
+def test_spatial_fallback_uses_separate_thermal_and_pv_donors(monkeypatch, coupled):
+    def building(egid, grid_x, heating, pv, dwellings, kind="MFH_medium"):
+        return dict(egid=egid, grid_x=grid_x, grid_y=0, is_new_build=False,
+                    dwelling_class=kind, heatingSystem=heating, pvAdopted=pv, dwelling_count=dwellings)
+
+    rows = [building("a", 1, "DistrictHeating", False, 8), building("b", 2, "DistrictHeating", False, 12),
+            building("c", 3, "HeatPump", True, 8), building("d", 4, "Other", True, 10)]
+    if coupled:
+        for row in rows:
+            row["sampling_component"] = "coupled_existing"
+    weight = np.array([1, 3, 2, 6])
+    stock = SimpleNamespace(rows=rows, weight=weight, dw_weight=weight * [8, 12, 8, 10])
+    population = rows + [
+        building("fallback", 5, "DistrictHeating", True, 11),
+        building("exact", 6, "HeatPump", True, 9),
+        building("unknown", 7, "DistrictHeating", True, 16, "MFH_large"),
+    ]
+    powers = np.array([-2.0, 2.0, 11.0, 13.0])
+    hot = np.array([2.0, 6.0, 15.0, 17.0])
+    monkeypatch.setattr(study, "winter_peak_shed", lambda *_: {
+        key: powers for key in (*study.CARRIERS, "HeatPump_5h", "wet_evening_kw")
+    })
+    monkeypatch.setattr(study, "summer_peak_shed", lambda *_: powers)
+    values = dict(occupied_cold_K_h_per_dw=hot, occupied_hot_K_h_per_dw=hot,
+                  occupied_hot_28_K_h_per_dw=hot, wet_kwh_shifted=powers)
+    metrics = {season: {arm: values for arm in study.ARMS} for season in ("winter", "summer")}
+    annual_pv = np.array([0.0, 0.0, 40.0, 80.0])
+    cells = {g["grid_x"]: g for g in study.spatial_grids(stock, population, metrics, None, None, annual_pv)}
+    assert cells[1]["summer_peak_shed_kw"] == -2.0
+    fallback, exact, unknown = (cells[i] for i in (5, 6, 7))
+    assert exact["summer_peak_shed_kw"] == 11.0 and exact["pv_50_annual_mwh"] == 40.0
+    assert exact["n_fallback_imputed"] == 0 and exact["n_without_stratum_estimate"] == 0
+    assert unknown["n_fallback_imputed"] == 0 and unknown["n_without_stratum_estimate"] == 1
+    assert fallback["n_fallback_imputed"] == int(coupled)
+    assert fallback["n_without_stratum_estimate"] == int(not coupled)
+    if coupled:
+        assert fallback["summer_peak_shed_kw"] == fallback["wet_shifted_kwh_week"] == 1.0
+        assert fallback["summer_overheat_28_staggered_kh_per_dw"] == pytest.approx((2 * 8 + 6 * 36) / 44)
+        assert fallback["pv_50_annual_mwh"] == 70.0
+    else:
+        assert fallback["summer_peak_shed_kw"] is None
+
+
 def test_24_building_dashboard_smoke(tmp_path, monkeypatch):
     root = Path(__file__).resolve().parents[2]
     monkeypatch.chdir(root)
@@ -324,6 +380,7 @@ def test_24_building_dashboard_smoke(tmp_path, monkeypatch):
     assert {"meta", "annual_baseline", "weeks", "sensitivities", "equity", "spatial_grids",
             "buildings_table", "inspector_buildings"} <= data.keys()
     assert data["meta"]["sample_buildings"] == 24
+    assert data["meta"]["provenance"]["weather_label"] == "TMYx (Lausanne AP)"
     assert data["meta"]["population_buildings"] == 32145
     assert data["meta"]["survey_rows"] == 985
     assert data["meta"]["appliance_trajectories_per_season"] == {"winter": 160, "spring": 160}

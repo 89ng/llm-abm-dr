@@ -41,8 +41,8 @@
         <label class="ctrl-group">
           <span data-i18n="Scenario">情景</span>
           <select id="ctrl-scenario">
-            <option value="1pct_base" data-i18n="1% growth · Baseline">1% 增长 · 常规作息</option>
-            <option value="2pct_wfh" data-i18n="2% growth · Expanded WFH">2% 增长 · 扩大 WFH</option>
+            <option value="1pct_base" data-i18n="1% Low Growth · Routine (TMYx)">1% 低增长 · 常规作息（TMYx）</option>
+            <option value="2pct_wfh" data-i18n="2% High Growth · Expanded WFH (CH2025 GWL 2.5)">2% 高增长 · 扩大 WFH（CH2025 GWL 2.5）</option>
           </select>
         </label>
         <label class="ctrl-group">
@@ -60,7 +60,7 @@
             <option value="direct_2h_sync" data-i18n="Direct 2h (Sync)">直接控制 2h 同步停机</option>
             <option value="direct_2h_staggered" selected data-i18n="Direct 2h (Staggered)">直接控制 2h 错峰停机</option>
             <option value="direct_5h" data-i18n="Direct 5h Stop">直接控制 5h 全晚停机</option>
-            <option value="baseline" data-i18n="Baseline (No DR)">无干预基准</option>
+            <option value="baseline" data-i18n="No-DR Baseline">无干预基准</option>
           </select>
         </label>
       </div>
@@ -89,7 +89,7 @@
         </div>
         <div class="comparison-pair" id="comparison-monthly"></div>
         <div class="legend-row" id="comparison-energy-legend"></div>
-        <p class="comparison-note" data-i18n="2024 uses historical weather and commissioned PV, with resistance heating included. 2050 uses TMYx weather and PV50. Electricity covers private meters.">2024 年采用实况天气和已投运光伏，计入直热电暖。2050 年采用 TMYx 天气和 PV50。用电量按住户电表统计。</p>
+        <p class="comparison-note" data-i18n="2024 uses historical weather and commissioned PV, with resistance heating included. In 2050, Scenario A uses TMYx weather and Scenario B uses weather morphed with official MeteoSwiss CH2025 GWL 2.5 (Pully) data. Both use PV50. Electricity covers private meters.">2024 年采用历史天气和已投运光伏，计入直热电暖。2050 年情景 A 采用 TMYx 天气，情景 B 采用瑞士联邦气象局（MeteoSwiss）官方 CH2025 GWL 2.5（Pully）数据变形生成的天气。两种情景均采用 PV50。用电量按住户电表统计。</p>
         <div class="table-wrap" id="comparison-annual"></div>
       </article>
 
@@ -116,7 +116,7 @@
           <h2 data-i18n="Daily load and indoor temperature">日内负荷与室内温度</h2>
           <span class="comparison-season" id="comparison-season-label"></span>
         </div>
-        <p class="comparison-note" data-i18n="Each quarter-hour is averaged across the selected week. Change the week in the section above.">每个 15 分钟时段取所选周的平均值。可在上方切换评估周。</p>
+        <p class="comparison-note" data-i18n="Active wet-load, HP-load and temperature curves come from the same coupled direct_2h_staggered run (staggered 2h HP + direct wet); dashed curves show the paired No-DR Baseline. Quarter-hours are averaged across the week selected above.">三条实线均来自同一耦合 2h 错峰运行（2h 错峰热泵 + 强制湿家电），虚线为对应的无干预基准。各 15 分钟时段取所选评估周均值，可在上方切换评估周。</p>
         <div id="comparison-diurnal-rows"></div>
       </article>
 
@@ -126,8 +126,10 @@
         </div>
         <div class="seg-ctrl comparison-map-tabs" id="comparison-map-tabs" role="group" aria-label="地图指标" data-i18n-aria="Map metrics">
           <button class="seg-btn active" data-value="winter_peak_shed_kw" aria-pressed="true" data-i18n="Winter staggered HP shed (17–20h, kWₑ/cell)">冬季错峰热泵削峰（17–20 时，kWₑ/网格）</button>
+          <button class="seg-btn" data-value="summer_peak_shed_kw" aria-pressed="false" data-i18n="Summer staggered HP cooling shed (17–20h, kWₑ/cell)">夏季错峰热泵制冷削峰（17–20 时，kWₑ/网格）</button>
           <button class="seg-btn" data-value="wet_shifted_kwh_week" aria-pressed="false" data-i18n="Wet-appliance weekly shift (kWh/wk·cell)">湿家电周移峰（kWh/周·网格）</button>
           <button class="seg-btn" data-value="winter_cold_staggered_kh_per_dw" aria-pressed="false" data-i18n="Winter staggered cold &lt;19°C (K·h/dw·wk)">冬季错峰冷暴露 &lt;19°C（K·h/户·周）</button>
+          <button class="seg-btn" data-value="summer_overheat_28_staggered_kh_per_dw" aria-pressed="false" data-i18n="Summer staggered overheating &gt;28°C (K·h/dw·wk)">夏季错峰过热 &gt;28°C（K·h/户·周）</button>
           <button class="seg-btn" data-value="pv_50_annual_mwh" aria-pressed="false" data-i18n="Annual rooftop PV50 (MWh/yr·cell)">屋顶光伏年发电 PV50（MWh/年·网格）</button>
         </div>
         <div class="map-legend" id="comparison-map-legend"></div>
@@ -201,11 +203,13 @@
                   <option value="pv_share" data-i18n="Rooftop PV share (%)">屋顶光伏渗透率 (%)</option>
                   <option value="dh_share" data-i18n="District heating share (%)">区域热网渗透率 (%)</option>
                   <option value="winter_peak_shed_kw" data-i18n="Winter staggered HP shed · 17–20h mean (kW_e/grid)">冬季错峰热泵削峰潜力 · 17–20h 均值 (kWₑ/网格)</option>
+                  <option value="summer_peak_shed_kw" data-i18n="Summer staggered HP cooling shed · 17–20h mean (kW_e/grid)">夏季错峰热泵制冷削峰 · 17–20h 均值 (kWₑ/网格)</option>
                   <option value="winter_hp_shed_5h_kw" data-i18n="Winter 5h HP shed · 17–22h mean (kW_e/grid)">冬季 5h 热泵满额削峰潜力 · 17–22h 均值 (kWₑ/网格)</option>
                   <option value="wet_evening_shed_kw" data-i18n="Wet-appliance evening shed · 17–22h mean (kW_e/grid)">湿家电晚峰削减潜力 · 17–22h 直控均值 (kWₑ/网格)</option>
                   <option value="wet_shifted_kwh_week" data-i18n="Wet-appliance energy shifted · direct (kWh/grid·wk)">湿家电周移峰电量 · 直控 (kWh/网格·周)</option>
                   <option value="winter_cold_kh_per_dw_day" data-i18n="Winter 5h cold exposure &lt;19°C (K·h/dw·d)">冬季 5h 断供在室冷暴露 &lt;19°C (K·h/户·日)</option>
                   <option value="summer_overheat_28_kh_per_dw_day" data-i18n="Summer baseline overheating &gt;28°C (K·h/dw·d)">夏季基准在室过热 &gt;28°C (K·h/户·日)</option>
+                  <option value="summer_overheat_28_staggered_kh_per_dw_day" data-i18n="Summer staggered overheating &gt;28°C (K·h/dw·d)">夏季错峰在室过热 &gt;28°C (K·h/户·日)</option>
                   <option value="pv_50_annual_mwh" data-i18n="Annual rooftop PV output (MWh/grid)">屋顶光伏年发电量 PV50 (MWh/网格)</option>
                 </select>
               </label>
@@ -249,7 +253,7 @@
           <div class="card-head">
             <div>
               <h2 data-i18n="Annual load &amp; PV balance">全年负荷与光伏消纳</h2>
-              <p class="sub" data-i18n="8,760 h baseline">8,760 h 无干预基准</p>
+              <p class="sub" data-i18n="8,760 h No-DR Baseline">8,760 h 无干预基准</p>
             </div>
             <div class="seg-ctrl" id="annual-mode-tabs">
               <button class="seg-btn active" data-mode="electric" data-i18n="Electricity &amp; PV (GWh_e)">电力与光伏平衡 (GWhₑ)</button>
@@ -374,7 +378,7 @@
       <article class="card">
         <div class="card-head">
           <div>
-            <h2 data-i18n="All 480 sampled buildings">全部 480 栋抽样建筑检索表</h2>
+            <h2 data-i18n="All sampled buildings">全部抽样建筑检索表</h2>
             <p class="sub" data-i18n="Select a building marked “Inspectable” to view its 15-minute profiles.">点击带“深度检验”标记的建筑查看 15 分钟曲线。</p>
           </div>
           <div class="table-filters">
@@ -555,7 +559,7 @@
               <th scope="col" data-i18n="Wet appliances">湿家电</th>
             </tr></thead>
             <tbody>
-              <tr><th scope="row" data-i18n="Baseline (No DR)">无干预基准</th><td data-i18n="Normal temperature control">常规温控</td><td data-i18n="Normal temperature control">常规温控</td><td data-i18n="Original cycle schedule">原始运行时序</td></tr>
+              <tr><th scope="row" data-i18n="No-DR Baseline">无干预基准</th><td data-i18n="Normal temperature control">常规温控</td><td data-i18n="Normal temperature control">常规温控</td><td data-i18n="Original cycle schedule">原始运行时序</td></tr>
               <tr><th scope="row" data-i18n="Voluntary DR">自愿双窗口</th><td data-i18n="Raise heating or lower cooling setpoints within reported tolerance.">按申报容忍度提高供暖或降低制冷设定值。</td><td data-i18n="Reverse the setpoint change from 17:00–22:00. Respect evening refusal and reported tolerance. Indoor temperature must be 19–26°C.">17:00–22:00 反向调温。尊重晚间拒参与申报容忍度，室温须在 19–26°C 范围内。</td><td data-i18n="Shift eligible cycles for enrolled households with HEMS consent for each appliance.">参与住户的托管设备可按可行条件移峰。</td></tr>
               <tr><th scope="row" data-i18n="Direct 2h (Sync)">直控 2h 同步</th><td rowspan="3" data-i18n="Add 5 K to the heating supply temperature under WCC. Set summer heat pump precooling to 23°C.">气候补偿供暖供水温度提高 5 K。夏季热泵预冷设定为 23°C。</td><td>17:00–19:00 <span data-i18n="stop">停机</span></td><td rowspan="3" data-i18n="Shift eligible cycles toward midday PV. Defer feasible cycles across the full 17:00–22:00 window in all three direct cases.">可行周期向午间光伏高峰转移。三种直控均在完整的 17:00–22:00 窗口内推迟可行周期。</td></tr>
               <tr><th scope="row" data-i18n="Direct 2h (Staggered)">直控 2h 错峰</th><td data-i18n="Buildings are split into three equal groups, each off for two hours: 17:00–19:00, 17:30–19:30, or 18:00–20:00. Each group can restart half an hour after the previous one, spreading the rise in citywide demand.">建筑按栋数均分为三组，分别在 17:00–19:00、17:30–19:30 和 18:00–20:00 停机。三组间隔半小时恢复运行，减缓了全城用电负荷的骤升。</td></tr>

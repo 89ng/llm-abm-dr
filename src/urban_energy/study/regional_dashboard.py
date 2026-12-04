@@ -612,6 +612,12 @@ def _fold_diurnal(values: list) -> list:
     return diurnal
 
 
+def _baseline_wet_kwh_week(week: dict) -> float | None:
+    """Integrate baseline wet power (MW) over the seven evaluation days."""
+    wet_mw = week["arms"]["baseline"].get("timeseries_15min", {}).get("wet_mw")
+    return 250.0 * sum(wet_mw[:672]) if wet_mw is not None else None
+
+
 def _overview_summary(bundle: dict) -> dict:
     diurnal_fields = (
         "wet_mw", "hp_elec_mw", "cool_elec_mw", "pv_50_mw",
@@ -619,7 +625,8 @@ def _overview_summary(bundle: dict) -> dict:
     )
     spatial_fields = (
         "grid_x", "grid_y", "lat", "lon", "n_buildings", "winter_peak_shed_kw",
-        "wet_shifted_kwh_week", "winter_cold_staggered_kh_per_dw", "pv_50_annual_mwh",
+        "summer_peak_shed_kw", "wet_shifted_kwh_week", "winter_cold_staggered_kh_per_dw",
+        "summer_overheat_28_staggered_kh_per_dw", "pv_50_annual_mwh",
     )
     weeks = {}
     for season, week in bundle["weeks"].items():
@@ -631,7 +638,11 @@ def _overview_summary(bundle: dict) -> dict:
                 arms[arm]["diurnal_96"] = {
                     field: _fold_diurnal(series.get(field, [])) for field in diurnal_fields
                 }
-        weeks[season] = {"dr_potential": week.get("dr_potential", {}), "arms": arms}
+        weeks[season] = {
+            "dr_potential": week.get("dr_potential", {}),
+            "baseline_wet_kwh_week": _baseline_wet_kwh_week(week),
+            "arms": arms,
+        }
     annual = bundle["annual_baseline"]
     return {
         "meta": bundle["meta"],
@@ -695,9 +706,13 @@ def _scenario_detail(bundle: dict, insp_dir: Path) -> dict:
 
     return {
         **{field: bundle[field] for field in (
-            "meta", "annual_baseline", "weeks", "sensitivities", "equity",
+            "meta", "annual_baseline", "sensitivities", "equity",
             "spatial_grids", "buildings_table",
         )},
+        "weeks": {
+            season: {**week, "baseline_wet_kwh_week": _baseline_wet_kwh_week(week)}
+            for season, week in bundle["weeks"].items()
+        },
         "location_equity": bundle.get("location_equity", []),
         "inspector_index": inspector_index,
     }

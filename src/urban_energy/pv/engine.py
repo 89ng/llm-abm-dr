@@ -45,6 +45,12 @@ class PreparedWeather:
     relative_airmass: np.ndarray
 
 
+def midpoint_solar_position(timestamps, latitude, longitude, elevation):
+    """Compute apparent solar position at the midpoint of each hourly interval."""
+    midpoints = timestamps + pd.Timedelta(minutes=30)
+    return solarposition.get_solarposition(midpoints, latitude, longitude, altitude=elevation)
+
+
 def prepare_weather(epw_path: str | Path, year: int) -> PreparedWeather:
     """Assign stitched EPW cells to a target year and compute midpoint geometry.
 
@@ -93,7 +99,7 @@ def prepare_weather(epw_path: str | Path, year: int) -> PreparedWeather:
         raise ValueError(f"{epw.path}: invalid or missing GHI/DNI/DHI at {timestamp.isoformat()}")
 
     midpoints = timestamps + pd.Timedelta(minutes=30)
-    solar = solarposition.get_solarposition(midpoints, latitude, longitude, altitude=elevation)
+    solar = midpoint_solar_position(timestamps, latitude, longitude, elevation)
     daylight = solar["apparent_zenith"].to_numpy() < 90.0
     apparent_zenith = solar["apparent_zenith"].to_numpy()[daylight]
     ghi, dni, dhi = radiation[daylight].T

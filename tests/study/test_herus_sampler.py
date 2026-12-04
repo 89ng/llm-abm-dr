@@ -10,9 +10,10 @@ from statistics import mean, stdev
 import pytest
 
 from urban_energy.study.herus_sampler import (
-    STRATUM_FIELDS, assign_proxy_thermal_parameters, effective_h_spec, era_per_dwelling_medians,
+    STRATUM_FIELDS, assign_proxy_thermal_parameters, coupled_sample, effective_h_spec, era_per_dwelling_medians,
     load_herus_population, main, stratified_sample, validate_sample,
 )
+from urban_energy.study.location_tiers import LOCATION_BY_COMMUNE
 
 
 @pytest.fixture
@@ -174,3 +175,90 @@ def test_cli_joins_one_snapshot_and_accepts_inventory_or_snapshot_override(tmp_p
     full = load_herus_population(root, households_table=hh, buildings_table=override)
     assert len(full) == 1
     assert full[0]["heatingSystem"] == "Other"
+
+
+@pytest.fixture
+def coupled_frames():
+    existing = [
+        dict(egid=str(i), is_new_build=False, dwelling_count=1, dwelling_class="SFH",
+             heatingSystem="Other", raw_heating_system="Oil", pvAdopted=True, renovationState="NotRenovated",
+             construction_year=1980, grid_x=1, grid_y=1, id_city="5581", matched_household_count=1,
+             **{"class": "SFH"})
+        for i in range(3)
+    ]
+    frozen = stratified_sample(existing, 2, seed=1)
+    target = [
+        dict(row, heatingSystem="HeatPump", raw_heating_system="HeatPump", pvAdopted=False,
+             renovationState="HR") if row["egid"] == frozen[0]["egid"] else dict(row)
+        for row in existing
+    ]
+    for commune in ("5581", "5582", "5514"):
+        for kind in ("SFH", "MFH"):
+            for i in range(6):
+                target.append(dict(existing[0], egid=f"SYNB_{commune}_{kind}_{i}", id_city=commune,
+                                   is_new_build=True, construction_year=2040, **{"class": kind}))
+    return target, existing, frozen
+
+
+def test_coupled_sample_keeps_reference_design_and_uses_target_building(coupled_frames):
+    target, reference, frozen = coupled_frames
+    sample = coupled_sample(target, reference, frozen, new_build_n=32, seed=87)
+    assert sample == coupled_sample(target[::-1], reference[::-1], frozen[::-1], new_build_n=32, seed=87)
+    existing = [row for row in sample if row["sampling_component"] == "coupled_existing"]
+    assert [row["egid"] for row in existing] == [row["egid"] for row in frozen]
+    assert {row["design_stratum"] for row in existing} == {"False|SFH|Other|True"}
+    for before, after in zip(frozen, existing, strict=True):
+        assert all(before[key] == after[key] for key in ("pi_h", "w_h", "N_h", "n_h"))
+    row = existing[0]
+    assert row["heatingSystem"] == row["raw_heating_system"] == "HeatPump"
+    assert not row["pvAdopted"] and row["renovationState"] == "HR"
+    assert row["cooling_enabled"]
+    assert row["ua_W_K"] < row["ua_W_K_unrenovated"]
+    cells = Counter((LOCATION_BY_COMMUNE[row["id_city"]], row["class"]) for row in sample if row["is_new_build"])
+    assert len(cells) == 6
+    assert cells["Intermediate", "MFH"] == cells["Intermediate", "SFH"] == 6
+    assert sorted(cells.values()) == [5, 5, 5, 5, 6, 6]
+    assert math.fsum(row["w_h"] for row in existing) == len(reference)
+    assert math.fsum(row["w_h"] for row in sample) == len(target)
+    report = validate_sample(target, sample)
+    assert report["sampling_components"] == {"coupled_existing": 2, "new_build_stratified": 32}
+    assert all(group["weighted_buildings"] == group["N_h"] for group in report["design_strata"])
+    assert {row["design_stratum"] for row in sample if row["is_new_build"]} == {
+        f"{tier}|{kind}|True|SFH|Other|True" for tier, kind in cells
+    }
+
+
+@pytest.mark.parametrize("fault,expected", [
+    ("duplicate_target", "target population EGIDs must be nonempty and unique"),
+    ("duplicate_frozen", "frozen sample EGIDs must be nonempty and unique"),
+    ("missing_target", "existing EGID sets differ"),
+    ("frozen_weight", "invalid inclusion probabilities or weights"),
+    ("frozen_stratum", "frozen sample stratum disagrees"),
+])
+def test_coupled_sample_rejects_inconsistent_frames_and_designs(coupled_frames, fault, expected):
+    target, reference, frozen = coupled_frames
+    if fault == "duplicate_target":
+        target.append(target[0])
+    elif fault == "duplicate_frozen":
+        frozen.append(frozen[0])
+    elif fault == "missing_target":
+        target.pop(0)
+    elif fault == "frozen_weight":
+        frozen[0]["w_h"] = 2
+    else:
+        frozen[0]["pvAdopted"] = False
+    with pytest.raises(ValueError, match=expected):
+        coupled_sample(target, reference, frozen, new_build_n=32)
+
+
+@pytest.mark.parametrize("output_flag", ["--output", "--output-csv", "--validation-json"])
+def test_coupled_cli_refuses_to_overwrite_frozen_sample(tmp_path, capsys, output_flag):
+    frozen = tmp_path / "frozen.csv"
+    frozen.write_bytes(b"frozen sample")
+    linked = tmp_path / "alias.csv"
+    linked.symlink_to(frozen)
+    with pytest.raises(SystemExit) as exc:
+        main(["--couple-existing-from", str(frozen), output_flag, str(linked)])
+    assert exc.value.code == 2
+    assert "output must not overwrite --couple-existing-from" in capsys.readouterr().err
+    assert frozen.read_bytes() == b"frozen sample"

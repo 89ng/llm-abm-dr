@@ -588,6 +588,7 @@ tbody tr.clickable { cursor: pointer; }
 .comparison-chart .axis-title { font-size: 10px; }
 .comparison-chart svg { color: var(--ink-soft); }
 .comparison-chart svg text:not([fill]):not(.bar-value) { fill: currentColor; }
+#comparison-pv .bar-value { font-size: 10px; fill: #334442; }
 .comparison-chart .chart-plot-scroll { margin: 0; }
 .comparison-section .legend-row { gap: 4px 13px; margin: 4px 0 7px; }
 .comparison-note { margin: 5px 0 9px; font-size: 12px; color: var(--ink-muted); }
@@ -595,17 +596,21 @@ tbody tr.clickable { cursor: pointer; }
 .comparison-diurnal-row + .comparison-diurnal-row { border-top: 1px solid var(--line); margin-top: 9px; }
 .comparison-diurnal-row .comparison-note { margin: 0 0 4px; }
 .comparison-crosshair { cursor: crosshair; }
-.comparison-map-tabs { margin: 2px 0 8px; }
+.comparison-map-tabs { margin: 2px 0 8px; flex-wrap: wrap; }
 #comparison-map-legend { display: flex; align-items: center; gap: 7px; font-size: 12px; margin: 0 0 8px; }
 .comparison-map-stage { height: clamp(260px, 36vw, 405px); }
 .comparison-map-stage canvas { display: block; width: 100%; height: 100%; cursor: crosshair; }
 #comparison-annual td small { display: block; color: var(--ink-muted); font-size: 11px; }
 .comparison-unit { color: var(--ink-muted); }
 .comparison-total { font-weight: 700; background: #edf4f0; }
-.comparison-location-table table { white-space: normal; }
-.comparison-location-table th, .comparison-location-table td { padding: 4px 4.5px; font-size: 11.5px; }
-.comparison-location-table td { white-space: nowrap; }
-.comparison-location-table thead { white-space: normal; }
+.comparison-location-table table { width: 100%; table-layout: fixed; box-sizing: border-box; white-space: normal; }
+.comparison-location-table th, .comparison-location-table td {
+  padding: 4px 4.5px;
+  font-size: 11.5px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.comparison-location-table .thin-support { white-space: normal; }
 .location-total { background: #eef4f0; font-weight: 670; }
 .location-subrow th { padding-left: 14px; }
 .thin-support {
