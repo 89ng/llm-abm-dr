@@ -20,11 +20,12 @@
         <div class="tab-group">
           <span class="tab-group-label" data-i18n="Results">研究结果</span>
           <div class="layer-tabs" role="tablist" aria-label="研究结果" data-i18n-aria="Results">
-            <button class="tab-btn active" data-layer="overview" role="tab" aria-selected="true" aria-controls="layer-overview" data-i18n="01 Overview">01 核心总览</button>
+            <button class="tab-btn active" data-layer="project-overview" role="tab" aria-selected="true" aria-controls="layer-project-overview" data-i18n="01 Project Overview">01 项目总览</button>
             <button class="tab-btn" data-layer="summary" role="tab" aria-selected="false" aria-controls="layer-summary" data-i18n="02 Summary">02 情景汇总</button>
-            <button class="tab-btn" data-layer="spatial" role="tab" aria-selected="false" aria-controls="layer-spatial" data-i18n="03 Spatial Map">03 空间热力图</button>
+            <button class="tab-btn" data-layer="spatial" role="tab" aria-selected="false" aria-controls="layer-spatial" data-i18n="03 Spatial Map">03 空间对比</button>
             <button class="tab-btn" data-layer="temporal" role="tab" aria-selected="false" aria-controls="layer-temporal" data-i18n="04 Profiles &amp; Equity">04 时序与公平性</button>
             <button class="tab-btn" data-layer="inspector" role="tab" aria-selected="false" aria-controls="layer-inspector" data-i18n="05 Building Inspector">05 单栋建筑检验</button>
+            <button class="tab-btn" data-layer="overview" role="tab" aria-selected="false" aria-controls="layer-overview" data-i18n="Legacy Overview">旧版总览</button>
           </div>
         </div>
         <div class="tab-group">
@@ -76,7 +77,59 @@
 
     <div id="scenario-status" class="loading-banner" role="status" hidden></div>
 
-    <section id="layer-overview" class="layer active" role="tabpanel" aria-label="核心总览" data-i18n-aria="Scenario comparison overview">
+    <section id="layer-project-overview" class="layer active" hidden role="tabpanel" aria-label="项目总览" data-i18n-aria="Project Overview">
+      <article class="card project-intro">
+        <div class="card-head"><h2 data-i18n="Lausanne 2050 · Eight residential futures">洛桑 2050 · 八种住宅发展情景</h2></div>
+        <p data-i18n="How do climate, technology and time spent at home shape demand, reliance on external supply and resilience? We compare eight scenarios by combining two choices on each of three dimensions (2 × 2 × 2).">气候、技术扩散和居民在家时间如何影响住宅能耗、对外部供应的依赖和系统韧性？研究将三个维度各自的两种设定组合成八个情景（2 × 2 × 2）。</p>
+        <div class="project-factors" id="po-factors"></div>
+        <p class="comparison-note" id="po-exclusions"></p>
+        <details class="v1-drawer"><summary data-i18n="Metric definitions, formulas and primary energy factors">指标定义、计算公式与一次能源系数</summary>
+          <div id="po-definitions"></div>
+        </details>
+      </article>
+      <article class="card">
+        <div class="card-head">
+          <h2 data-i18n="Eight scenarios at a glance">八种情景对照</h2>
+          <div class="matrix-key">
+            <span data-i18n="Routine occupancy">常规作息</span>
+            <span data-i18n="Expanded WFH">扩大居家办公</span>
+            <span data-i18n="Water placeholder">水系统示意数据</span>
+          </div>
+        </div>
+        <div class="matrix" id="po-matrix"></div>
+      </article>
+      <div class="po-comparisons">
+        <div class="pair-controls" id="po-pair">
+          <label><span data-i18n="Scenario A">情景 A</span><select class="compact-select" id="po-pair-a"></select></label>
+          <button type="button" id="po-pair-swap" aria-label="交换情景" data-i18n-aria="Swap scenarios">⇄</button>
+          <label><span data-i18n="Scenario B">情景 B</span><select class="compact-select" id="po-pair-b"></select></label>
+        </div>
+        <div id="po-cards"></div>
+      </div>
+      <article id="po-technology" class="card comparison-section">
+        <div class="card-head"><h2 data-i18n="Technology diffusion · TE vs. M1+M2+M3">技术扩散对比 · TE 与 M1+M2+M3</h2></div>
+        <div class="pair-controls">
+          <label><span data-i18n="Left context">左侧条件</span><select class="compact-select" id="tech-ctx-left"></select></label>
+          <button type="button" id="tech-ctx-swap" aria-label="交换条件" data-i18n-aria="Swap contexts">⇄</button>
+          <label><span data-i18n="Right context">右侧条件</span><select class="compact-select" id="tech-ctx-right"></select></label>
+        </div>
+        <div class="legend-row" id="tech-legend"></div>
+        <div class="tech-grid" id="tech-bars"></div>
+        <h3 data-i18n="Spatial distribution · 250 m cells">空间分布 · 250 米网格</h3>
+        <div id="tech-metrics" class="seg-ctrl comparison-map-tabs" role="group" aria-label="技术扩散图层" data-i18n-aria="Technology map layers"></div>
+        <div class="map-legend" id="tech-map-legend"></div>
+        <div class="tech-grid" id="tech-maps"></div>
+      </article>
+      <article class="card" id="po-water">
+        <div class="card-head"><h2 data-i18n="Water System Module (Pending Integration)">水系统模块（待数据接入）</h2>
+          <span class="placeholder" data-i18n="Placeholder · Pending">Placeholder · 待接入</span>
+        </div>
+        <p data-i18n="Planned indicators include domestic water consumption [L/(inhabitant·day)], water reuse [%], runoff [m³] and flood risk [water depth in m].">计划接入生活用水量 [L/(人·日)]、水回用率 [%]、径流量 [m³] 和内涝风险 [积水深度，m]。</p>
+        <div class="water-slot" data-i18n="Water charts and maps will appear here when results are available.">水系统模拟完成后，此处将展示相关图表和地图。</div>
+      </article>
+    </section>
+    <div id="metric-popover" role="tooltip" hidden></div>
+    <section id="layer-overview" class="layer" role="tabpanel" aria-label="旧版总览" data-i18n-aria="Legacy Overview">
       <div class="comparison-pair" id="comparison-banner"></div>
 
       <article class="card comparison-section" id="comparison-energy">
@@ -89,7 +142,7 @@
         </div>
         <div class="comparison-pair" id="comparison-monthly"></div>
         <div class="legend-row" id="comparison-energy-legend"></div>
-        <p class="comparison-note" data-i18n="2024 uses historical weather and commissioned PV, with resistance heating included. In 2050, Scenario A uses TMYx weather and Scenario B uses weather morphed with official MeteoSwiss CH2025 GWL 2.5 (Pully) data. Both use PV50. Electricity covers private meters.">2024 年采用历史天气和已投运光伏，计入直热电暖。2050 年情景 A 采用 TMYx 天气，情景 B 采用瑞士联邦气象局（MeteoSwiss）官方 CH2025 GWL 2.5（Pully）数据变形生成的天气。两种情景均采用 PV50。用电量按住户电表统计。</p>
+        <p id="comparison-weather" class="comparison-note" data-i18n="2024 uses historical weather and commissioned PV, with resistance heating included. In 2050, Scenario A uses TMYx weather and Scenario B uses weather morphed with official MeteoSwiss CH2025 GWL 2.5 (Pully) data. Both use PV50. Electricity covers private meters.">2024 年采用历史天气和已投运光伏，计入直热电暖。2050 年情景 A 采用 TMYx 天气，情景 B 采用瑞士联邦气象局（MeteoSwiss）官方 CH2025 GWL 2.5（Pully）数据变形生成的天气。两种情景均采用 PV50。用电量按住户电表统计。</p>
         <div class="table-wrap" id="comparison-annual"></div>
       </article>
 
@@ -196,6 +249,8 @@
               <p class="sub" data-i18n="Technology shares from HERUS stock; shedding and comfort from stratified simulation. Click a cell to inspect.">渗透率来自 HERUS 建筑底账，削峰与舒适指标来自分层模拟。点击锁定网格。</p>
             </div>
             <div class="spatial-controls">
+              <label class="ctrl-group portal-only"><span data-i18n="Scenario A">情景 A</span><select id="ctrl-spatial-a"></select></label>
+              <button type="button" class="portal-only" id="ctrl-spatial-swap" aria-label="交换地图情景" data-i18n-aria="Swap map scenarios">⇄</button>
               <label class="ctrl-group">
                 <span data-i18n="Map layer">空间图层</span>
                 <select id="ctrl-spatial-layer">
@@ -213,6 +268,7 @@
                   <option value="pv_50_annual_mwh" data-i18n="Annual rooftop PV output (MWh/grid)">屋顶光伏年发电量 PV50 (MWh/网格)</option>
                 </select>
               </label>
+              <label class="ctrl-group portal-only"><span data-i18n="Scenario B">情景 B</span><select id="ctrl-spatial-b"></select></label>
               <label class="check-pill">
                 <input type="checkbox" id="ctrl-spatial-boundaries" checked>
                 <span data-i18n="Show municipality borders">显示市镇边界与分区</span>
@@ -222,6 +278,12 @@
                 <span data-i18n="Highlight cells with deep-inspected buildings">高亮含深度检验建筑网格</span>
               </label>
             </div>
+          </div>
+          <div class="spatial-compare portal-only">
+            <div id="spatial-a"></div>
+            <div id="spatial-b"></div>
+            <aside id="dual-cell" aria-live="polite"></aside>
+            <div class="map-legend" id="dual-legend"></div>
           </div>
           <div class="map-stage" id="spatial-map-stage">
             <canvas id="spatial-canvas" role="img" aria-label="洛桑 250 m 地图" data-i18n-aria="Lausanne 250 m map"></canvas>
@@ -322,7 +384,7 @@
           </div>
           <div class="inspector-controls">
             <label class="ctrl-group">
-              <span data-i18n="Building (54 sample cases)">选择检验建筑 (54 栋代表)</span>
+              <span id="inspector-count" data-i18n="Building">选择检验建筑</span>
               <select id="ctrl-insp-egid"></select>
             </label>
             <label class="ctrl-group">
@@ -405,7 +467,7 @@
             </select>
             <label class="check-pill">
               <input type="checkbox" id="flt-insp-only">
-              <span data-i18n="Only 54 inspectable buildings">仅看 54 栋可深度检验</span>
+              <span id="inspectable-count" data-i18n="Inspectable buildings only">仅看可深度检验的建筑</span>
             </label>
           </div>
         </div>

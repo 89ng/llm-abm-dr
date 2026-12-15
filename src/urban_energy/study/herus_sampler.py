@@ -25,6 +25,7 @@ from .thermal_recipes import (
 
 STRATUM_FIELDS = ("is_new_build", "dwelling_class", "heatingSystem", "pvAdopted")
 DESIGN_FIELDS = ("N_h", "n_h", "pi_h", "w_h")
+TRANSFERRED_DESIGN = "transferred_design"
 COUPLED_EXISTING = "coupled_existing"
 NEW_BUILD_STRATIFIED = "new_build_stratified"
 _AREA_PER_DWELLING_M2 = {"SFH": 128.0, "MFH_small": 100.0, "MFH_medium": 88.0, "MFH_large": 80.0}
@@ -295,6 +296,11 @@ def _new_build_cell(row):
     return tier, kind
 
 
+def _design_values(row):
+    return {field: parse(str(row[field])) for field, parse in
+            zip(DESIGN_FIELDS, (int, int, float, float), strict=True)}
+
+
 def _check_design_weights(frame_sizes, sampled_groups):
     if frame_sizes.keys() != sampled_groups.keys():
         raise ValueError("the sample must represent every design stratum in the frame")
@@ -345,8 +351,7 @@ def coupled_sample(
         key = _stratum(dict(row, is_new_build=False, pvAdopted=_bool(str(row["pvAdopted"]))))
         if key != _stratum(reference[egid]):
             raise ValueError(f"frozen sample stratum disagrees with the reference frame for EGID {egid}")
-        weights = {field: parse(str(row[field])) for field, parse in
-                   zip(DESIGN_FIELDS, (int, int, float, float), strict=True)}
+        weights = _design_values(row)
         sampled = dict(target[egid], **weights, design_stratum=_design_stratum(*key),
                        sampling_component=COUPLED_EXISTING)
         draw.append(sampled)
@@ -488,8 +493,8 @@ def assign_proxy_thermal_parameters(building: dict, *, thermal_seed: int = 0,
     )
 
 
-def validate_sample(population: Sequence[dict], sample: Sequence[dict]) -> dict:
-    """Compare known frame totals with their Horvitz–Thompson estimates."""
+def _validated_design(population, sample):
+    """Validate the design in the frame on which the draw was made."""
     frame = _index_egids(population, "population")
     _index_egids(sample, "sample")
     population_sizes = Counter(map(_stratum, population))
@@ -520,11 +525,16 @@ def validate_sample(population: Sequence[dict], sample: Sequence[dict]) -> dict:
             raise ValueError("existing design stratum sizes do not cover the existing frame")
         design_sizes.update(existing_sizes)
         _check_design_weights(design_sizes, sampled_groups)
-        if math.fsum(row["w_h"] for row in sample) != len(population):
-            raise ValueError("coupled sample weights do not sum to the population size")
     else:
         _check_design_weights(population_sizes, sampled_groups)
+    return population_sizes, sample_sizes, coupled, sampled_groups
 
+
+def validate_sample(population: Sequence[dict], sample: Sequence[dict]) -> dict:
+    """Compare known frame totals with their Horvitz–Thompson estimates."""
+    population_sizes, sample_sizes, coupled, sampled_groups = _validated_design(population, sample)
+    if coupled and math.fsum(row["w_h"] for row in sample) != len(population):
+        raise ValueError("coupled sample weights do not sum to the population size")
     measures = {
         "buildings": lambda r: 1,
         "matched_households": lambda r: r["matched_household_count"],
@@ -567,6 +577,91 @@ def validate_sample(population: Sequence[dict], sample: Sequence[dict]) -> dict:
                                           sample_n=cell_samples[tier, kind])
                                      for (tier, kind), size in sorted(cell_sizes.items())]
     return report
+
+
+def _transfer_frames(target_population, reference_population):
+    target = _index_egids(target_population, "target population")
+    reference = _index_egids(reference_population, "reference population")
+    if not target or target.keys() != reference.keys():
+        raise ValueError("target and reference population EGID sets differ or are empty")
+    return target, reference
+
+
+def transfer_sample(target_population, reference_population, frozen_sample, *, thermal_seed=0):
+    """Move an entire frozen draw to another adoption frame, without redrawing new builds."""
+    target, reference = _transfer_frames(target_population, reference_population)
+    frozen = _index_egids(frozen_sample, "frozen sample")
+    medians = era_per_dwelling_medians(target_population)
+    sample = []
+    for egid, row in frozen.items():
+        source = reference.get(egid)
+        if source is None or any(str(row[k]) != str(source[k]) for k in STRATUM_FIELDS):
+            raise ValueError(f"frozen sample disagrees with reference frame for EGID {egid}")
+        if ("sampling_component" in row) != ("design_stratum" in row):
+            raise ValueError(f"incomplete frozen design provenance for EGID {egid}")
+        draw = dict(target[egid], **_design_values(row), sampling_component=TRANSFERRED_DESIGN,
+                    design_origin=row.get("sampling_component", "stratified"),
+                    design_stratum=row.get("design_stratum", _design_stratum(*_stratum(source))))
+        sample.append(assign_proxy_thermal_parameters(draw, thermal_seed=thermal_seed,
+                                                      era_per_dw_medians=medians))
+    validate_transferred_sample(target_population, reference_population, sample)
+    return sample
+
+
+def validate_transferred_sample(target_population, reference_population, sample):
+    """Check inclusion probabilities on the original design and estimate target totals.
+
+    The coupled existing-stock stratum predates even the 2% reference snapshot.
+    Reconstruct the reference draw so its recorded strata survive both transfers.
+    Accept typed rows as well as rows read back with csv.DictReader.
+    """
+    target, reference = _transfer_frames(target_population, reference_population)
+    _index_egids(sample, "transferred sample")
+    original, draw = [], []
+    for row in sample:
+        egid = row["egid"]
+        if egid not in target or row.get("sampling_component") != TRANSFERRED_DESIGN:
+            raise ValueError(f"invalid transferred sample for EGID {egid}")
+        for field in (*STRATUM_FIELDS, "raw_heating_system", "renovationState", "dwelling_count",
+                      "grid_x", "grid_y"):
+            if field in target[egid] and str(row.get(field)) != str(target[egid][field]):
+                raise ValueError(f"transferred {field} disagrees with target for EGID {egid}")
+        weights = _design_values(row)
+        source = dict(reference[egid], **weights)
+        origin = row.get("design_origin")
+        if origin == "stratified":
+            if row.get("design_stratum") != _design_stratum(*_stratum(source)):
+                raise ValueError(f"invalid reference design stratum for EGID {egid}")
+        elif origin in (COUPLED_EXISTING, NEW_BUILD_STRATIFIED):
+            source.update(sampling_component=origin, design_stratum=row["design_stratum"])
+        else:
+            raise ValueError(f"invalid design origin for EGID {egid}")
+        original.append(source)
+        draw.append(dict(target[egid], **weights))
+
+    _validated_design(reference_population, original)
+    if abs(math.fsum(r["w_h"] for r in draw) - len(target)) > math.ulp(len(target)):
+        raise ValueError("transferred weights do not expand to the target population")
+    measures = {
+        "buildings": lambda r: 1,
+        "dwellings": lambda r: r["dwelling_count"],
+        "pv_buildings": lambda r: r["pvAdopted"],
+        "renovated_buildings": lambda r: r.get("renovationState") in {"LR", "HR"},
+    }
+    for heating in ("HeatPump", "DistrictHeating", "Other"):
+        measures[heating] = lambda r, heating=heating: r["heatingSystem"] == heating
+    totals = {}
+    for name, measure in measures.items():
+        truth = sum(map(measure, target_population))
+        estimate = math.fsum(row["w_h"] * measure(row) for row in draw)
+        totals[name] = dict(population=truth, weighted=estimate, error=estimate - truth,
+                            relative_error=(estimate - truth) / truth if truth else None)
+    sizes = Counter(map(_stratum, target_population))
+    counts = Counter(map(_stratum, draw))
+    return dict(population_n=len(target), sample_n=len(draw), totals=totals,
+                design_origins=dict(Counter(r["design_origin"] for r in sample)),
+                strata=[dict(zip(STRATUM_FIELDS, key), N_h=size, n_h=counts[key])
+                        for key, size in sorted(sizes.items())])
 
 
 def main(argv: Sequence[str] | None = None) -> None:

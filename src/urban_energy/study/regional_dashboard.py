@@ -795,6 +795,213 @@ def build_dashboard(
     }
 
 
+# Union of the fields used by the overview and the twelve-layer spatial map.
+SPATIAL_OUTCOMES = (
+    "winter_peak_shed_kw", "summer_peak_shed_kw", "winter_hp_shed_5h_kw",
+    "wet_evening_shed_kw", "wet_shifted_kwh_week", "winter_cold_kh_per_dw",
+    "winter_cold_staggered_kh_per_dw", "summer_overheat_28_kh_per_dw",
+    "summer_overheat_28_staggered_kh_per_dw", "pv_50_annual_mwh",
+)
+STAGGERED = "direct_2h_staggered"
+OVERVIEW_ARMS = ("baseline", "voluntary_dual", STAGGERED)
+
+
+def _pick(row, *fields):
+    return {k: row[k] for k in fields if k in row}
+
+
+def _overview_energy(row, *, annual=False):
+    values = _pick(row, "non_hvac_mwh_e", "hp_heating_mwh_e", "hp_cooling_mwh_e",
+                   "total_electric_mwh_e", "dh_mwh_th", "other_mwh_th")
+    values["pv_50"] = _pick(row["pv_50"], "generation_mwh")
+    if annual:
+        values["pv_50"].update(_pick(row["pv_50"], "private_self_consumption", "regional_self_consumption",
+                                     "regional_absorption_mwh", "regional_self_sufficiency"))
+    return values
+
+
+def _portal_arm(arm, data):
+    kpis = data["kpis"]
+    result = {"kpis": {
+        "pv_50": _pick(kpis["pv_50"], "private_self_consumption", "regional_self_consumption", "delta_E_reg_mwh"),
+        "comfort": {"all": _pick(kpis["comfort"]["all"], "occupied_cold_dwelling_K_h_per_dwelling_day",
+                                 "occupied_hot_28_dwelling_K_h_per_dwelling_day")},
+        "willingness_violations": _pick(kpis["willingness_violations"], "share_any_violation"),
+        "appliances": _pick(kpis["appliances"], "wet_kwh_shifted", "chore_delay_total_task_h", "chore_delay_median_h"),
+    }}
+    if arm in ("baseline", STAGGERED):
+        fields = ("wet_mw", "hp_elec_mw", "cool_elec_mw", "mean_t_air_hp",
+                  "t_out_C" if arm == "baseline" else "mean_t_air_dh")
+        # Only presentation profiles are rounded. Preserve the underlying 15-minute series in detail.
+        result["diurnal_96"] = {
+            k: [round(x, 4) if x is not None else None for x in _fold_diurnal(data["timeseries_15min"][k])]
+            for k in fields
+        }
+    return result
+
+
+def _portal_summary(bundle):
+    meta = bundle["meta"]
+    header = _pick(meta, "scenario", "occupancy_scenario", "target_cluster0_share", "achieved_cluster0_share",
+                   "realized_weekday_daytime_presence_09_17", "sample_buildings", "sample_dwellings",
+                   "population_buildings", "population_dwellings", "weighted_buildings", "weighted_dwellings")
+    header["provenance"] = _pick(meta["provenance"], "weather_label", "sampling_design", "sample_csv")
+    annual = bundle["annual_baseline"]
+    weeks = {
+        season: dict(baseline_wet_kwh_week=_baseline_wet_kwh_week(week), dr_potential=week["dr_potential"],
+                     arms={arm: _portal_arm(arm, week["arms"][arm]) for arm in OVERVIEW_ARMS})
+        for season, week in bundle["weeks"].items()
+    }
+    locations = []
+    for row in bundle.get("location_equity", []):
+        item = _pick(row, "location_tier", "class", "pop_buildings", "pop_dwellings", "pop_hp_buildings",
+                     "pop_pv_buildings", "n_sampled_buildings", "n_sampled_dwellings", "weighted_dwellings")
+        item["weeks"] = {
+            season: {STAGGERED: _pick(arms[STAGGERED], "occupied_cold_dwelling_K_h",
+                                      "occupied_hot_28_dwelling_K_h", "willingness_violation_dwellings")}
+            for season, arms in row["weeks"].items()
+        }
+        locations.append(item)
+    return dict(meta=header, weeks=weeks, location_equity=locations, annual_baseline={
+        "total": _overview_energy(annual["total"], annual=True),
+        "monthly": {month: _overview_energy(row) for month, row in annual["monthly"].items()},
+    })
+
+
+def _portal_frame(population, sample_path):
+    """Build exact counts and identify empty analysis strata independently of simulated outcomes."""
+    from .regional_480 import csv_rows, stratum
+    from .regional_portal_metrics import stock_counts
+
+    sample = csv_rows(sample_path)
+    ids = {row["egid"] for row in sample}
+    supported = {stratum(row) for row in population if row["egid"] in ids}
+    groups = defaultdict(list)
+    for row in population:
+        groups[row["grid_x"], row["grid_y"]].append(row)
+    growth, stock = {}, {}
+    for key, rows in groups.items():
+        counts = stock_counts(rows)
+        growth[key] = dict(_pick(counts, "n_buildings", "n_dwellings", "new_n"),
+                           sampled_egids=sorted(r["egid"] for r in rows if r["egid"] in ids))
+        stock[key] = dict(_pick(counts, "hp_n", "pv_n", "dh_n", "renovated_n", "lr_n", "hr_n"),
+                          fallback_n=sum(stratum(r) not in supported for r in rows))
+    if len(ids) != len(sample) or sum(len(r["sampled_egids"]) for r in growth.values()) != len(sample):
+        raise ValueError(f"duplicate or unknown sample EGID in {sample_path}")
+    return stock_counts(population), growth, stock
+
+
+def _portal_outcomes(key, grids, growth, geo):
+    results = {}
+    for grid in grids:
+        coord = grid["grid_x"], grid["grid_y"]
+        if coord in results or coord not in growth:
+            raise ValueError(f"{key}: duplicate or unexpected grid {coord}")
+        if grid.get("n_without_stratum_estimate", 0) or any(grid.get(k) is None for k in SPATIAL_OUTCOMES):
+            raise ValueError(f"{key}: unresolved spatial estimates at {coord}")
+        expected = growth[coord]
+        if any(expected[k] != grid[k] for k in ("n_buildings", "n_dwellings", "sampled_egids")):
+            raise ValueError(f"{key}: grid stock or sampled EGIDs disagree at {coord}")
+        geometry = _pick(grid, "grid_x", "grid_y", "lat", "lon")
+        if geo.setdefault(coord, geometry) != geometry:
+            raise ValueError(f"{key}: inconsistent geometry at {coord}")
+        results[coord] = _pick(grid, *SPATIAL_OUTCOMES)
+    if growth.keys() != results.keys():
+        raise ValueError(f"{key}: incomplete spatial coverage")
+    return results
+
+
+def _spatial_columns(geo, growth, stock, outcomes):
+    coords = sorted(geo)
+
+    def columns(rows):
+        return {field: [rows[c][field] if c in rows else None for c in coords]
+                for field in next(iter(rows.values()))}
+
+    return dict(schema_version=2, geo=columns(geo),
+                growth={k: columns(v) for k, v in growth.items()},
+                stock={k: columns(v) for k, v in stock.items()},
+                outcomes={k: columns(v) for k, v in outcomes.items()})
+
+
+def _portal_methods(bundle, output_dir, thermal_map_json):
+    reference = load_method_reference(bundle, thermal_map_json)
+    diagrams = output_dir / "diagrams"
+    diagrams.mkdir(exist_ok=True)
+    for name, filename in DIAGRAM_FILES.items():
+        (diagrams / filename).write_bytes(_drawio_xml(name, reference["flowcharts"][name]))
+    _write_json(output_dir / "data/methods.json", {
+        "method_reference": reference, "meta": bundle["meta"],
+        "sensitivities": {"alpha_winter": bundle["sensitivities"]["alpha_winter"]},
+    })
+
+
+def build_portal(study_dir: Path, output_dir: Path, *, scenario_ids=None,
+                 boundary_geojson: Path = DEFAULT_BOUNDARY, communes_csv: Path = DEFAULT_COMMUNES,
+                 thermal_map_json: Path = DEFAULT_THERMAL_MAP, herus_root: Path = Path("HERUS_ABM_data")) -> dict:
+    """Package schema v2, retaining only compact summaries and keyed arrays between bundles."""
+    from .herus_sampler import load_herus_population
+    from .regional_portal_metrics import METRIC_DEFINITIONS, PRIMARY_ENERGY_PROFILE, WATER, quadrant_kpis
+    from .regional_scenarios import BUNDLE, LEGACY_PAIR, S1, S2, SCENARIO_ORDER, SCENARIO_SPECS
+
+    study_dir, output_dir = Path(study_dir), Path(output_dir)
+    ids = list(SCENARIO_ORDER if scenario_ids is None else scenario_ids)
+    if not ids or len(set(ids)) != len(ids) or set(ids).difference(SCENARIO_ORDER):
+        raise ValueError("expected distinct registered scenario IDs")
+    if (output_dir.resolve() == study_dir.resolve()
+            or output_dir.resolve().is_relative_to((study_dir / SCENARIO_SPECS[S2].directory).resolve())):
+        raise ValueError("refusing frozen portal destination")
+    sources = {key: study_dir / SCENARIO_SPECS[key].directory / BUNDLE for key in dict.fromkeys([*ids, S1])}
+    for path in sources.values():
+        if not path.is_file():
+            raise FileNotFoundError(f"missing scenario bundle: {path}")
+    data = output_dir / "data"
+    (data / "scenarios").mkdir(parents=True, exist_ok=True)
+    core = dict(schema_version=2, default_id=S1 if S1 in ids else ids[0], legacy_pair=list(LEGACY_PAIR),
+                scenario_order=ids, scenarios={}, baseline_2024=load_baseline_2024(study_dir),
+                map_boundaries=load_map_boundaries(boundary_geojson, communes_csv),
+                primary_energy_profile=PRIMARY_ENERGY_PROFILE, water=WATER, metric_definitions=METRIC_DEFINITIONS,
+                spatial_url="data/spatial_overview.json", methods_url="data/methods.json",
+                validation_url="data/validation.json")
+    geo, growth, stocks, totals, outcomes = {}, {}, {}, {}, {}
+    inspector_count = 0
+    for key, path in sources.items():
+        spec = SCENARIO_SPECS[key]
+        if key in ids and spec.stock_key not in stocks:
+            population = load_herus_population(herus_root, growth=spec.growth, scenario=spec.technology.upper())
+            counts, frame, cells = _portal_frame(population, spec.sample_path(study_dir))
+            del population
+            if growth.setdefault(spec.growth, frame) != frame:
+                raise ValueError(f"inconsistent stock geometry or sample within {spec.growth}")
+            totals[spec.stock_key], stocks[spec.stock_key] = counts, cells
+        bundle = json.loads(path.read_bytes())
+        if key == S1:
+            _portal_methods(bundle, output_dir, thermal_map_json)
+        if key in ids:
+            outcomes[key] = _portal_outcomes(key, bundle["spatial_grids"], growth[spec.growth], geo)
+            stock = totals[spec.stock_key]
+            entry = dict(spec.labels(), stock=stock, kpis=quadrant_kpis(bundle, spec.sample_path(study_dir), stock),
+                         summary=_portal_summary(bundle), detail_url=f"data/scenarios/{key}.json",
+                         inspectors_dir=f"data/inspectors_{key}")
+            core["scenarios"][key] = entry
+            detail = _scenario_detail(bundle, output_dir / entry["inspectors_dir"])
+            # The spatial tab needs membership without downloading multi-MB detail files.
+            entry["inspector_egids"] = [item["egid"] for item in detail["inspector_index"]]
+            del detail["spatial_grids"]
+            inspector_count += len(detail["inspector_index"])
+            _write_json(output_dir / entry["detail_url"], detail)
+            del detail
+        del bundle
+    _write_json(data / "spatial_overview.json", _spatial_columns(geo, growth, stocks, outcomes))
+    _write_json(data / "validation.json", load_validation_summary(study_dir))
+    _write_json(data / "core.json", core)
+    for name in ("index.html", "styles.css", "app.js"):
+        shutil.copy2(ASSETS_DIR / name, output_dir / name)
+    return dict(core_bytes=(data / "core.json").stat().st_size,
+                spatial_bytes=(data / "spatial_overview.json").stat().st_size,
+                grid_count=len(geo), inspector_count=inspector_count, scenario_count=len(ids))
+
+
 def serve_dashboard(directory: Path, host: str, port: int) -> None:
     handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(directory))
     socketserver.TCPServer.allow_reuse_address = True
@@ -805,9 +1012,11 @@ def serve_dashboard(directory: Path, host: str, port: int) -> None:
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--portal", action="store_true", help="package the schema-v2 eight-scenario portal")
+    parser.add_argument("--study-dir", type=Path, default=DEFAULT_INPUT.parent)
     parser.add_argument("--input-json", type=Path, default=DEFAULT_INPUT)
     parser.add_argument("--scenario2-json", type=Path, help="second scenario bundle (defaults to scenario_2pct_wfh/dashboard_data.json beside the primary input)")
-    parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT)
+    parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--boundary-geojson", type=Path, default=DEFAULT_BOUNDARY)
     parser.add_argument("--communes-csv", type=Path, default=DEFAULT_COMMUNES)
     parser.add_argument("--thermal-map-json", type=Path, default=DEFAULT_THERMAL_MAP)
@@ -816,6 +1025,16 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--port", type=int, default=8890)
     args = parser.parse_args(argv)
 
+    if args.portal:
+        output = args.output_dir or args.study_dir / "portal"
+        stats = build_portal(args.study_dir, output, boundary_geojson=args.boundary_geojson,
+                             communes_csv=args.communes_csv, thermal_map_json=args.thermal_map_json)
+        print(f"Built portal in {output}: {stats}", flush=True)
+        if args.serve:
+            serve_dashboard(output, args.host, args.port)
+        return
+
+    args.output_dir = args.output_dir or DEFAULT_OUTPUT
     stats = build_dashboard(args.input_json, args.output_dir, args.boundary_geojson, args.communes_csv,
                             args.thermal_map_json, args.scenario2_json)
     print(

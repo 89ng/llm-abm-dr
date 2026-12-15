@@ -24,7 +24,7 @@ from ..parameters.thermal.r2c2_iso import build_iso_2r2c_params
 from ..thermal.rc import step_2r2c
 from ..thermal.solar_gains import DEFAULT_SHADING_FACTORS
 from .cohort import EngineeringPriors
-from .herus_sampler import COUPLED_EXISTING, STRATUM_FIELDS, load_herus_population
+from .herus_sampler import COUPLED_EXISTING, STRATUM_FIELDS, TRANSFERRED_DESIGN, load_herus_population
 from .location_tiers import LOCATION_BY_COMMUNE, STALAN2012
 from .weekend_scenario import apply_weekend_daytime_presence
 
@@ -1412,16 +1412,19 @@ def summer_peak_shed(stock, summer):
     return (base.cool[:WEEK][stag_window] - stagger.cool[:WEEK][stag_window]).mean(axis=0) / 1000.0
 
 
-def spatial_grids(stock, population, metrics, winter, summer, annual_pv):
+def spatial_grids(stock, population, metrics, winter, summer, annual_pv, *,
+                  allow_factorized_fallback: bool = False):
     sample_index = {r["egid"]: i for i, r in enumerate(stock.rows)}
-    coupled = any(row.get("sampling_component") == COUPLED_EXISTING for row in stock.rows)
+    fallback_enabled = allow_factorized_fallback or any(
+        row.get("sampling_component") in {COUPLED_EXISTING, TRANSFERRED_DESIGN} for row in stock.rows
+    )
     groups = defaultdict(list)
     thermal_groups = defaultdict(list)
     pv_groups = defaultdict(list)
     for i, row in enumerate(stock.rows):
         key = stratum(row)
         groups[key].append(i)
-        if coupled:
+        if fallback_enabled:
             thermal_groups[key[:3]].append(i)
             pv_groups[key[:2] + key[3:]].append(i)
     shed = winter_peak_shed(stock, winter)
@@ -1472,7 +1475,7 @@ def spatial_grids(stock, population, metrics, winter, summer, annual_pv):
             else:
                 key = stratum(row)
                 prediction = means.get(key)
-                if prediction is None and coupled:
+                if prediction is None and fallback_enabled:
                     if key not in fallback_means:
                         thermal = thermal_groups.get(key[:3])
                         pv = pv_groups.get(key[:2] + key[3:])
@@ -1496,6 +1499,9 @@ def spatial_grids(stock, population, metrics, winter, summer, annual_pv):
             hp_share=sum(r["heatingSystem"] == "HeatPump" for r in rows) / n,
             dh_share=sum(r["heatingSystem"] == "DistrictHeating" for r in rows) / n,
             pv_share=sum(r["pvAdopted"] for r in rows) / n,
+            renovated_share=sum(r.get("renovationState") in {"LR", "HR"} for r in rows) / n,
+            lr_share=sum(r.get("renovationState") == "LR" for r in rows) / n,
+            hr_share=sum(r.get("renovationState") == "HR" for r in rows) / n,
             new_share=sum(r["is_new_build"] for r in rows) / n,
             winter_peak_shed_kw=estimates[0] if not unresolved else None,
             winter_dh_peak_shed_kw_th=estimates[1] if not unresolved else None,
@@ -1817,7 +1823,8 @@ def run_study(args):
     )
     table = building_table(stock, metrics, annual_pv)
     inspector, supplemental = inspector_records(stock, table, metrics, full_weeks, snapshots, weather)
-    grids = spatial_grids(stock, population, metrics, full_weeks["winter"][0], full_weeks["summer"][0], annual_pv)
+    grids = spatial_grids(stock, population, metrics, full_weeks["winter"][0], full_weeks["summer"][0], annual_pv,
+                          allow_factorized_fallback=getattr(args, "allow_factorized_fallback", False))
     equity = equity_table(stock, full_weeks)
     locations = location_equity(stock, population, full_weeks, metrics)
     meta = dict(
@@ -1894,7 +1901,7 @@ def run_study(args):
                     "Winter staggered HVAC shed is the mean over 17:00–20:00. "
                     "Summer cooling shed uses the same active window. Winter cold uses direct_5h and "
                     "direct_2h_staggered. Summer overheating uses baseline and direct_2h_staggered. "
-                    "Winter HVAC shed in kW_e is HP-only. When a coupled analysis stratum is empty, "
+                    "Winter HVAC shed in kW_e is HP-only. For empty strata with fallback enabled, "
                     "thermal, comfort and appliance estimates pool by heating system across PV adoption, "
                     "and PV estimates pool by adoption across heating systems within the same dwelling "
                     "class and stock vintage.",
@@ -2003,6 +2010,7 @@ def add_study_input_arguments(parser):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     add_study_input_arguments(parser)
+    parser.add_argument("--allow-factorized-fallback", action="store_true")
     parser.add_argument("--weather-label", default=DEFAULT_WEATHER_LABEL)
     parser.add_argument("--weather-summary-json", type=Path)
     parser.add_argument("--herus-root", type=Path, default=Path("HERUS_ABM_data"))

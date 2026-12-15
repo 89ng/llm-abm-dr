@@ -447,3 +447,41 @@ def test_24_building_dashboard_smoke(tmp_path, monkeypatch):
     for file, expected in expected_csv_rows.items():
         with (tmp_path / f"{file}.csv").open(newline="") as stream:
             assert sum(1 for _ in csv.DictReader(stream)) == expected
+
+
+@pytest.mark.parametrize("growth,technology,fallback,cells", [
+    ("1pct", "M1M2M3", 0, 0), ("1pct", "TE", 571, 253),
+    ("2pct", "M1M2M3", 147, 82), ("2pct", "TE", 500, 194),
+])
+def test_full_frame_spatial_coverage_and_renovations(monkeypatch, growth, technology, fallback, cells):
+    """Use real frames and the approved draws, with zero outcomes and no physical replay."""
+    from urban_energy.study.regional_scenarios import SCENARIO_SPECS
+
+    spec = SCENARIO_SPECS[f"{growth}_{technology.lower()}_routine"]
+    path = spec.sample_path(study.OUTPUT)
+    if not path.is_file():
+        pytest.skip("Requires the local study and prepared TE designs")
+    population = study.load_herus_population(growth=growth, scenario=technology)
+    rows = study.load_sample(path, None)
+    weight = np.array([r["w_h"] for r in rows])
+    stock = SimpleNamespace(rows=rows, weight=weight, dw_weight=weight * [r["dwelling_count"] for r in rows])
+    zeros = np.zeros(len(rows))
+    monkeypatch.setattr(study, "winter_peak_shed", lambda *_: {
+        key: zeros for key in (*study.CARRIERS, "HeatPump_5h", "wet_evening_kw")
+    })
+    monkeypatch.setattr(study, "summer_peak_shed", lambda *_: zeros)
+    values = dict(occupied_cold_K_h_per_dw=zeros, occupied_hot_K_h_per_dw=zeros,
+                  occupied_hot_28_K_h_per_dw=zeros, wet_kwh_shifted=zeros)
+    metrics = {season: {arm: values for arm in study.ARMS} for season in ("winter", "summer")}
+    grids = study.spatial_grids(stock, population, metrics, None, None, zeros)
+    assert sum(g["n_fallback_imputed"] for g in grids) == fallback
+    assert sum(bool(g["n_fallback_imputed"]) for g in grids) == cells
+    assert all(g["n_without_stratum_estimate"] == 0 and g["pv_50_annual_mwh"] == 0 for g in grids)
+    for field, states in (("lr_share", {"LR"}), ("hr_share", {"HR"}), ("renovated_share", {"LR", "HR"})):
+        assert math.fsum(g["n_buildings"] * g[field] for g in grids) == pytest.approx(
+            sum(r["renovationState"] in states for r in population))
+    if technology == "TE":
+        for row in rows:
+            del row["sampling_component"]
+        assert study.spatial_grids(stock, population, metrics, None, None, zeros,
+                                   allow_factorized_fallback=True) == grids

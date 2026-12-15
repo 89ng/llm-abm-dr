@@ -11,7 +11,7 @@ import pytest
 
 from urban_energy.study.herus_sampler import (
     STRATUM_FIELDS, assign_proxy_thermal_parameters, coupled_sample, effective_h_spec, era_per_dwelling_medians,
-    load_herus_population, main, stratified_sample, validate_sample,
+    load_herus_population, main, stratified_sample, transfer_sample, validate_sample, validate_transferred_sample,
 )
 from urban_energy.study.location_tiers import LOCATION_BY_COMMUNE
 
@@ -262,3 +262,55 @@ def test_coupled_cli_refuses_to_overwrite_frozen_sample(tmp_path, capsys, output
     assert exc.value.code == 2
     assert "output must not overwrite --couple-existing-from" in capsys.readouterr().err
     assert frozen.read_bytes() == b"frozen sample"
+
+
+def test_transfer_preserves_frozen_design_and_regenerates_physics(coupled_frames):
+    target, reference, frozen = coupled_frames
+    target = target[:len(reference)]
+    before = [dict(r) for r in frozen]
+    original = assign_proxy_thermal_parameters(frozen[0])
+    sample = transfer_sample(target, reference, frozen)
+    assert frozen == before
+    assert len(sample) == 2
+    for row, source in zip(sample, frozen, strict=True):
+        assert row["sampling_component"] == "transferred_design"
+        assert row["design_origin"] == "stratified"
+        for field in ("egid", "N_h", "n_h", "pi_h", "w_h"):
+            assert row[field] == source[field]
+    assert sample[0]["ua_W_K"] < original["ua_W_K"]
+    assert sample[0]["cooling_capacity_W"] > original["cooling_capacity_W"] == 0
+    assert sample[0]["heatingSystem"] == sample[0]["raw_heating_system"] == "HeatPump"
+    assert sample[0]["pvAdopted"] is False and sample[0]["renovationState"] == "HR"
+    report = validate_transferred_sample(target, reference, sample)
+    assert report["totals"]["buildings"]["weighted"] == 3
+    assert report["totals"]["renovated_buildings"]["error"] == 0.5
+    assert report["totals"]["HeatPump"]["population"] == 1
+    assert report["totals"]["pv_buildings"]["weighted"] == 1.5
+
+
+def test_transfer_coupled_draw_checks_reference_not_target_strata(coupled_frames):
+    reference, first, original = coupled_frames
+    frozen = coupled_sample(reference, first, original, new_build_n=32, seed=87)
+    target = [dict(r, pvAdopted=not r["pvAdopted"]) for r in reference]
+    sample = transfer_sample(target, reference, frozen)
+    assert len(sample) == len(frozen)
+    for row, source in zip(sample, frozen, strict=True):
+        assert row["design_origin"] == source["sampling_component"]
+        assert row["design_stratum"] == source["design_stratum"]
+        assert row["w_h"] == source["w_h"]
+    for field, bad in (("N_h", 4), ("n_h", 0), ("pi_h", 0.25), ("w_h", 1.5000000000000002),
+                       ("design_origin", "invalid"), ("sampling_component", "coupled_existing"),
+                       ("design_stratum", "invalid"), ("renovationState", "unrelated")):
+        with pytest.raises(ValueError):
+            validate_transferred_sample(target, reference, [dict(sample[0], **{field: bad}), *sample[1:]])
+
+
+def test_transfer_egid_and_frozen_weight_guards(population):
+    frozen = stratified_sample(population)
+    for target, reference, draw in (
+        (population[1:], population, frozen), (population, population + population[:1], frozen),
+        (population + population[:1], population, frozen), (population, population, frozen + frozen[:1]),
+        (population, population, [dict(frozen[0], w_h=0), *frozen[1:]]),
+    ):
+        with pytest.raises(ValueError):
+            transfer_sample(target, reference, draw)

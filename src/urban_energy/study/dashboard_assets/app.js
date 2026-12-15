@@ -129,10 +129,12 @@
         apply(button.dataset.lang);
         try { window.localStorage.setItem("lausanne_lang", language); } catch { /* Storage may be disabled. */ }
         if (url.searchParams.has("lang")) {
-          url.searchParams.set("lang", language);
-          window.history.replaceState(null, "", url);
+          const current = new URL(window.location.href);
+          current.searchParams.set("lang", language);
+          if (current.protocol !== "file:") window.history.replaceState(null, "", current);
         }
         if (state.core) {
+          if (isPortal()) { hideMetricHelp(); renderPortalControls(); }
           renderStudySetup();
           if (activeScenarioData() && state.visitedLayers.has("inspector")) setupInspectorPicker();
           renderScenarioStatus();
@@ -234,7 +236,176 @@
   /* =========================================================================
    * BOOTSTRAP & EVENT WIRING
    * ========================================================================= */
+  const isPortal = () => state.core?.schema_version === 2;
+  const needsDetail = (layer) => DETAIL_LAYERS.has(layer) && !(isPortal() && layer === "spatial");
+  const localized = (record, key) => record[`${key}_${language}`];
+  const scenarioLabel = (id) => localized(state.core.scenarios[id], "label");
+  const cellKey = (g) => `${g.grid_x}:${g.grid_y}`;
+  const portal = {
+    details: new Map(), pending: new Map(), errors: new Set(), grids: new Map(),
+    comparison: { energy: "electric", week: "winter", spatial: "winter_peak_shed_kw" },
+    contexts: ["1pct_routine", "2pct_wfh"], techMetric: "hp_share",
+    pinned: null, hovered: null, spatial: null,
+  };
+
+  function getSpatialGrids(scenarioId) {
+    if (portal.grids.has(scenarioId)) return portal.grids.get(scenarioId);
+    if (!portal.spatial) return [];
+    const { growth, technology } = state.core.scenarios[scenarioId];
+    const { geo, growth: frames, stock, outcomes } = portal.spatial;
+    const frame = frames[growth], counts = stock[`${growth}_${technology}`];
+    const fields = Object.entries(outcomes[scenarioId]);
+    const grids = [];
+    frame.n_buildings.forEach((n, i) => {
+      if (!n) return;
+      const grid = {
+        grid_x: geo.grid_x[i], grid_y: geo.grid_y[i], lat: geo.lat[i], lon: geo.lon[i],
+        n_buildings: n, n_dwellings: frame.n_dwellings[i], new_share: frame.new_n[i] / n,
+        sampled_egids: frame.sampled_egids[i] || [], n_fallback_imputed: counts.fallback_n[i],
+      };
+      for (const key of ["hp", "pv", "dh", "renovated", "lr", "hr"]) {
+        grid[`${key}_share`] = counts[`${key}_n`][i] / n;
+      }
+      for (const [key, values] of fields) grid[key] = values[i];
+      grids.push(grid);
+    });
+    portal.grids.set(scenarioId, grids);
+    return grids;
+  }
+
+  function missingResource(layer) {
+    if (needsDetail(layer) && !activeScenarioData()) return state.scenario;
+    if (layer.startsWith("method-") && !state.core.method_reference) return "methods";
+    if (layer === "validation" && !("validation_summary" in state.core)) return "validation";
+    if (layer === "spatial" && !portal.spatial) return "spatial";
+    return null;
+  }
+
+  function loadResource(key) {
+    if (portal.pending.has(key)) return portal.pending.get(key);
+    const url = state.core.scenarios[key]?.detail_url || state.core[`${key}_url`];
+    portal.errors.delete(key);
+    const request = fetch(url).then((response) => {
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      return response.json();
+    }).then((data) => {
+      if (key === "spatial") {
+        portal.spatial = data;
+        portal.extent = data.geo.grid_x.map((grid_x, i) => ({ grid_x, grid_y: data.geo.grid_y[i] }));
+      } else if (key === "methods") Object.assign(state.core, data);
+      else if (key === "validation") state.core.validation_summary = data;
+      else portal.details.set(key, data);
+    }).catch(() => portal.errors.add(key)).finally(() => portal.pending.delete(key)).then(() => {
+      // Cache late responses, but only refresh the view that still owns this request.
+      if (key === "spatial") {
+        if (state.layer === "project-overview") {
+          renderComparisonMaps(comparisonScope(true));
+          renderTechMaps();
+        } else if (state.layer === "overview") renderComparisonMaps();
+        else if (state.layer === "spatial") renderActiveLayer();
+      } else if (key === state.scenario && needsDetail(state.layer)) {
+        indexScenarioBuildings();
+        renderActiveLayer();
+      } else if ((key === "methods" && state.layer.startsWith("method-")) ||
+                 (key === "validation" && state.layer === "validation")) renderActiveLayer();
+    });
+    portal.pending.set(key, request);
+    return request;
+  }
+
+  function resourceMessage(node, key) {
+    const failed = portal.errors.has(key);
+    const name = state.core.scenarios[key] ? scenarioLabel(key) : {
+      methods: t("研究方法", "methods"), validation: t("验证数据", "validation data"), spatial: t("空间数据", "map data"),
+    }[key];
+    node.textContent = failed ? t("无法加载{0}。", "Could not load {0}.", name) : t("正在加载{0}…", "Loading {0}…", name);
+    if (failed) {
+      const retry = document.createElement("button");
+      retry.className = "seg-btn";
+      retry.textContent = t("重试", "Retry");
+      retry.addEventListener("click", () => { loadResource(key); resourceMessage(node, key); });
+      node.appendChild(retry);
+    }
+  }
+
+  function fillSelect(id, options, value, disabled) {
+    const select = $(`#${id}`);
+    select.innerHTML = options.map(([key, label]) =>
+      `<option value="${esc(key)}"${key === disabled ? " disabled" : ""}>${esc(label)}</option>`).join("");
+    select.value = value;
+  }
+
+  const scenarioOptions = () => state.core.scenario_order.map((id) => [id, scenarioLabel(id)]);
+  const pairControls = [
+    ["pair", "po-pair-a", "po-pair-b", "po-pair-swap", () => renderOverview(comparisonScope(true))],
+    ["contexts", "tech-ctx-left", "tech-ctx-right", "tech-ctx-swap", () => renderTechnology()],
+    ["mapPair", "ctrl-spatial-a", "ctrl-spatial-b", "ctrl-spatial-swap", () => renderSpatial()],
+  ];
+
+  function renderPortalControls() {
+    const options = scenarioOptions();
+    fillSelect("ctrl-scenario", options, state.scenario);
+    for (const [key, left, right] of pairControls) {
+      const [a, b] = portal[key];
+      const choices = key === "contexts" ? contextOptions() : options;
+      fillSelect(left, choices, a, b);
+      fillSelect(right, choices, b, a);
+    }
+  }
+
+  function selectScenario(value) {
+    const id = isPortal() ? ({ [BASE_SCENARIO]: state.core.legacy_pair[0], [WFH_SCENARIO]: state.core.legacy_pair[1] }[value] || value) : value;
+    if (isPortal() && !state.core.scenarios[id]) return;
+    if (state.scenario !== id) {
+      state.scenario = id;
+      state.pinnedGrid = state.hoveredGrid = state.inspEgid = state.inspectorRecord = null;
+      indexScenarioBuildings();
+    }
+    $("#ctrl-scenario").value = id;
+  }
+
+  function setupPortal() {
+    document.documentElement.classList.add("portal");
+    portal.pair = [...state.core.legacy_pair];
+    portal.mapPair = [...portal.pair];
+    selectScenario(state.core.default_id);
+    renderPortalControls();
+    for (const [key, left, right, swap, render] of pairControls) {
+      const update = () => { renderPortalControls(); render(); };
+      [left, right].forEach((id, i) => $(`#${id}`).addEventListener("change", (event) => {
+        const next = event.target.value;
+        if (next !== portal[key][1 - i]) portal[key][i] = next;
+        update();
+      }));
+      $(`#${swap}`).addEventListener("click", () => { portal[key].reverse(); update(); });
+    }
+    const route = () => {
+      const url = new URL(window.location.href);
+      selectScenario(url.searchParams.get("scenario") || state.scenario);
+      const layer = url.hash.slice(1).replace(/^layer-/, "");
+      switchLayer($$(".tab-btn").some((tab) => tab.dataset.layer === layer) ? layer : "project-overview");
+    };
+    window.addEventListener("hashchange", route);
+    setupMetricHelp();
+    const header = $(".topbar");
+    const offset = () => { $("#po-pair").style.top = `${header.offsetHeight}px`; };
+    if (window.ResizeObserver) new window.ResizeObserver(offset).observe(header);
+    offset();
+    loadResource("spatial");
+    route();
+  }
+
+  function updateRoute() {
+    if (!isPortal()) return;
+    const url = new URL(window.location.href);
+    url.hash = state.layer;
+    if (url.protocol !== "file:") url.searchParams.set("scenario", state.scenario);
+    window.history.replaceState(null, "", url);
+  }
+
   async function init() {
+    // Copy the four bilingual cards before setupLanguage captures their original Chinese text.
+    $("#po-cards").innerHTML = $("#layer-overview").innerHTML.replaceAll('id="comparison-', 'id="po-comparison-');
     setupLanguage();
     try {
       const resp = await fetch("data/core.json");
@@ -242,11 +413,15 @@
       state.core = await resp.json();
       $("#loading-banner").hidden = true;
 
-      indexScenarioBuildings();
-      $("#ctrl-scenario").value = state.scenario;
-      $("#ctrl-scenario").disabled = !state.core.overview_compare;
       setupControls();
-      renderActiveLayer();
+      if (isPortal()) setupPortal();
+      else {
+        $('[data-layer="project-overview"]').hidden = true;
+        indexScenarioBuildings();
+        $("#ctrl-scenario").value = state.scenario;
+        $("#ctrl-scenario").disabled = !state.core.overview_compare;
+        switchLayer("overview");
+      }
     } catch (err) {
       state.loadError = err.message;
       renderLoadError();
@@ -261,7 +436,22 @@
   }
 
   function renderStudySetup() {
-    const data = DETAIL_LAYERS.has(state.layer) ? activeScenarioData() : state.core;
+    if (isPortal() && !needsDetail(state.layer)) {
+      const frames = ["1pct", "2pct"].map((growth) => {
+        const entry = Object.values(state.core.scenarios).find((s) => s.growth === growth);
+        const { population_buildings, population_dwellings, sample_buildings } = entry.summary.meta;
+        return [climateLabel(growth === "2pct"), t("{0} 栋建筑 · {1} 户 · 抽样 {2} 栋", "{0} buildings · {1} dwellings · Sample n = {2}",
+          fmtInt(population_buildings), fmtInt(population_dwellings), fmtInt(sample_buildings))];
+      });
+      frames.push([t("气象与统计口径", "Weather and weighting"),
+        t("CH2025 采用 Pully 在全球升温 2.5°C 时的气候变化量调整洛桑 TMYx。技术普及率按 HERUS 全部建筑计算，用能和需求响应按抽样权重估算。",
+          "CH2025 applies Pully climate changes at 2.5°C global warming to Lausanne TMYx. Adoption uses the full HERUS stock. Energy and demand response use sampling weights.")],
+        [t("方法参考情景", "Reference for methods"), scenarioLabel(state.core.default_id)]);
+      $("#study-setup").innerHTML = frames.map(([title, text]) =>
+        `<div><dt>${esc(title)}</dt><dd>${esc(text)}</dd></div>`).join("");
+      return;
+    }
+    const data = needsDetail(state.layer) ? activeScenarioData() : state.core;
     if (!data) {
       $("#study-setup").replaceChildren();
       return;
@@ -284,6 +474,7 @@
   }
 
   function activeScenarioData() {
+    if (isPortal()) return portal.details.get(state.scenario);
     return state.scenario === WFH_SCENARIO ? state.scenario2 : state.core;
   }
 
@@ -295,6 +486,14 @@
 
   function renderScenarioStatus() {
     const banner = $("#scenario-status");
+    if (isPortal()) {
+      const key = missingResource(state.layer);
+      banner.hidden = !key;
+      banner.replaceChildren();
+      banner.classList.toggle("loading-error", portal.errors.has(key));
+      if (key) resourceMessage(banner, key);
+      return;
+    }
     const pending = DETAIL_LAYERS.has(state.layer) && !activeScenarioData();
     banner.hidden = !pending;
     banner.classList.toggle("loading-error", pending && state.scenarioError);
@@ -344,20 +543,32 @@
     });
     $("#ctrl-scenario").addEventListener("change", (event) => {
       if (state.scenario === event.target.value) return;
-      state.scenario = event.target.value;
-      state.pinnedGrid = state.hoveredGrid = state.inspEgid = state.inspectorRecord = null;
-      indexScenarioBuildings();
+      selectScenario(event.target.value);
+      updateRoute();
       renderActiveLayer();
-      if (!activeScenarioData()) return loadScenario2();
+      if (!isPortal() && !activeScenarioData()) return loadScenario2();
+      return portal.pending.get(state.scenario);
     });
+    for (const project of isPortal() ? [false, true] : [false]) {
+      const prefix = project ? "po-" : "";
+      const controls = project ? portal.comparison : state.comparison;
+      for (const [group, key, draw] of [
+        ["energy", "energy", renderComparisonEnergy],
+        ["season", "week", (scope) => { renderComparisonWeek(scope); renderComparisonLocation(scope); }],
+        ["map", "spatial", renderComparisonMaps],
+      ]) {
+        const buttons = $$(`#${prefix}comparison-${group}-tabs .seg-btn`);
+        for (const button of buttons) button.addEventListener("click", () => {
+          for (const other of buttons) {
+            other.classList.toggle("active", other === button);
+            other.setAttribute("aria-pressed", String(other === button));
+          }
+          controls[key] = button.dataset.value;
+          draw(comparisonScope(project));
+        });
+      }
+    }
     [
-      ["comparison-energy-tabs", (value) => { state.comparison.energy = value; renderComparisonEnergy(); }],
-      ["comparison-season-tabs", (value) => {
-        state.comparison.week = value;
-        renderComparisonWeek();
-        renderComparisonLocation();
-      }],
-      ["comparison-map-tabs", (value) => { state.comparison.spatial = value; renderComparisonMaps(); }],
       ["equity-location-tabs", (value) => {
         state.locationRollup = value;
         state.expandedLocationTiers.clear();
@@ -443,12 +654,12 @@
     });
     $("#ctrl-spatial-sampled-only").addEventListener("change", (e) => {
       state.spatialHighlightInsp = e.target.checked;
-      drawSpatialCanvas();
+      if (isPortal()) renderSpatial(); else drawSpatialCanvas();
     });
 
     $("#ctrl-spatial-boundaries").addEventListener("change", (e) => {
       state.spatialShowBoundaries = e.target.checked;
-      drawSpatialCanvas();
+      if (isPortal()) renderSpatial(); else drawSpatialCanvas();
     });
     setupThermalMap();
 
@@ -493,7 +704,9 @@
 
     window.addEventListener("resize", () => {
       if (state.layer === "overview" && state.core) renderComparisonMaps();
-      if (state.layer === "spatial" && activeScenarioData()) renderSpatial();
+      if (isPortal() ? missingResource(state.layer) : needsDetail(state.layer) && !activeScenarioData()) return;
+      if (state.layer === "project-overview") { renderComparisonMaps(comparisonScope(true)); renderTechMaps(); }
+      if (state.layer === "spatial") renderSpatial();
       if (state.layer === "inspector" && state.inspEgid) loadAndRenderInspector(state.inspEgid);
       if (state.layer.startsWith("method-")) renderMethodLayer();
       if (state.layer === "validation") renderValidation();
@@ -508,7 +721,8 @@
       b.setAttribute("aria-selected", String(on));
     });
     $$(".layer").forEach((sec) => sec.classList.toggle("active", sec.id === `layer-${layer}`));
-    $("#global-controls").hidden = !DETAIL_LAYERS.has(layer);
+    $("#global-controls").hidden = !needsDetail(layer);
+    if (isPortal()) { hideMetricHelp(); updateRoute(); }
     renderActiveLayer();
   }
 
@@ -516,7 +730,9 @@
     if (!state.core) return;
     renderStudySetup();
     renderScenarioStatus();
-    if (DETAIL_LAYERS.has(state.layer) && !activeScenarioData()) {
+    const key = isPortal() && missingResource(state.layer);
+    if (key || (needsDetail(state.layer) && !activeScenarioData())) {
+      if (key && !portal.errors.has(key)) loadResource(key);
       $(`#layer-${state.layer}`).hidden = true;
       return;
     }
@@ -526,7 +742,8 @@
   }
 
   function renderLayer(layer) {
-    if (DETAIL_LAYERS.has(layer) && !activeScenarioData()) return;
+    if (isPortal() ? missingResource(layer) : needsDetail(layer) && !activeScenarioData()) return;
+    if (layer === "project-overview") return renderProjectOverview();
     if (layer === "overview") renderOverview();
     else if (layer === "summary") renderSummary();
     else if (layer === "spatial") renderSpatial();
@@ -543,8 +760,252 @@
   }
 
   /* =========================================================================
-   * TWO-SCENARIO OVERVIEW
+   * PROJECT OVERVIEW
    * ========================================================================= */
+  const growthLabel = (high) => high ? t("2% 最坏情景", "2% Worst-case") : t("1% 照常发展", "1% BAU");
+  const climateLabel = (high) => `${growthLabel(high)} (${high ? "CH2025 GWL 2.5" : "TMYx"})`;
+  const diffusionLabel = (te) => te ? t("纯经济性技术扩散 (TE)", "Purely Techno-Economic (TE)")
+    : t("综合社会经济效应 (M1+M2+M3)", "Socio-Technical (M1+M2+M3)");
+  const occupancyLabel = (wfh) => wfh ? t("扩大居家办公", "Expanded WFH") : t("常规作息", "Routine occupancy");
+  const evNote = () => t("EV 暂未建模", "EV not modeled");
+  const metric = (key) => state.core.metric_definitions[key];
+  const metricName = (key) => localized(metric(key), "label");
+
+  function metricFormula(key) {
+    const f = state.core.primary_energy_profile.factors;
+    return ({
+      heating_cooling_primary_energy_kwh_m2_yr: "PE = PEₕ + PE꜀",
+      heating_primary_energy_kwh_m2_yr: `PEₕ = 1000 × (${f.electricity} E_HP + ${f.DistrictHeating} Q_DH + ${f.Gas} Q_gas + ${f.Oil} Q_oil + ${f.Wood} Q_wood) / A`,
+      cooling_primary_energy_kwh_m2_yr: `PE꜀ = 1000 × ${f.electricity} E_cool / A`,
+      ht_conditioned_era_m2: "A = Σ wᵢ Aᵢ",
+      domestic_peak_kw: "maxₜ P_non-HVAC(t)",
+      hp_peak_kw: "maxₜ [P_heat(t) + P_cool(t)]",
+      annual_pv_demand_ratio: "100 × G / D",
+      regional_self_sufficiency: "100 × C / D",
+      regional_self_consumption: "100 × C / G",
+      domestic_consumption_l_person_day: t("V / 总人日数", "V / resident-days"),
+      water_reuse_pct: "100 × V_reused / V",
+      runoff_m3_event: "0.020 × 0.5 × 250² = 625",
+      flood_depth_m: "max h",
+      winter_flexibility_kwh_per_step: "1000 × ΔE_winter / 140",
+      summer_flexibility_kwh_per_step: "1000 × ΔE_summer / 140",
+    })[key] ?? (key.endsWith("_share") ? `100 × N_${key.split("_")[0].toUpperCase()} / N`
+      : key.includes("_per_") ? `P_${key.split("_")[0]} / ${key.endsWith("_dw") ? "Σ wᵢ nᵢ" : "N"}` : "");
+  }
+
+  function definition(key) {
+    const item = metric(key);
+    return `<strong>${esc(metricName(key))} · ${esc(item.unit)}</strong>
+      <p>${esc(localized(item, "definition"))}</p><code>${esc(metricFormula(key))}</code>`;
+  }
+
+  function renderProjectOverview() {
+    const { primary_energy_profile: profile, water, metric_definitions: definitions } = state.core;
+    $("#po-factors").innerHTML = [
+      [t("气候与人口增长", "Climate and population growth"), climateLabel(false), climateLabel(true)],
+      [t("技术扩散", "Technology diffusion"), diffusionLabel(true), diffusionLabel(false)],
+      [t("居民作息", "Occupancy behaviour"), occupancyLabel(false), occupancyLabel(true)],
+    ].map(([title, a, b]) => `<div><strong>${title}</strong><p>${a}</p><p>${b}</p></div>`).join("");
+    $("#po-exclusions").textContent = `${evNote()} · ${localized(metric("ev_peak_kw"), "definition")} ${localized(water, "note")}`;
+    const carriers = { electricity: t("电力", "Electricity"), DistrictHeating: t("区域供热", "District heat"),
+      Gas: t("天然气", "Gas"), Oil: t("燃油", "Oil"), Wood: t("木材", "Wood") };
+    $("#po-definitions").innerHTML = `
+      <p><strong>${esc(profile.version)}</strong> · ${esc(localized(profile, "assumptions"))}</p>
+      <p>${Object.entries(profile.factors).map(([carrier, factor]) =>
+        `${carriers[carrier]} (${profile.ids[carrier]}) × ${factor}`).join(" · ")}</p>
+      <p>${t("E 和 Q 以 MWh 计，P 以 kW 计。N 为建筑总数，w 为抽样权重。G 为全年发电量，D 为全年用电量，C 为每 15 分钟区域发电与用电较小值的全年总和。",
+        "E and Q are in MWh and P in kW. N counts buildings and w denotes sampling weights. G is annual PV generation, D is annual demand and C sums the smaller of regional generation and demand in each 15-minute interval.")}</p>
+      <div class="definition-list">${Object.keys(definitions).map((key) => `<div>${definition(key)}</div>`).join("")}</div>`;
+    renderMatrix();
+    renderOverview(comparisonScope(true));
+    renderTechnology();
+  }
+
+  function hideMetricHelp() {
+    const popover = $("#metric-popover");
+    popover.hidden = true;
+    popover.replaceChildren();
+    portal.helpTarget = null;
+  }
+
+  function setupMetricHelp() {
+    window.addEventListener("keydown", (event) => { if (event.key === "Escape") hideMetricHelp(); });
+    window.addEventListener("pointerdown", (event) => { if (event.target !== portal.helpTarget) hideMetricHelp(); });
+    window.addEventListener("scroll", hideMetricHelp);
+    window.addEventListener("resize", hideMetricHelp);
+  }
+
+  function bindMetricHelp(target, html) {
+    const show = () => {
+      const popover = $("#metric-popover");
+      portal.helpTarget = target;
+      popover.innerHTML = html;
+      popover.hidden = false;
+      const rect = target.getBoundingClientRect();
+      const left = Math.min(window.innerWidth - popover.offsetWidth - 10, rect.left + rect.width / 2 - popover.offsetWidth / 2);
+      const above = rect.top - popover.offsetHeight - 8;
+      const below = Math.min(rect.bottom + 8, window.innerHeight - popover.offsetHeight - 10);
+      popover.style.left = `${Math.max(10, left)}px`;
+      popover.style.top = `${Math.max(10, above >= 10 ? above : below)}px`;
+    };
+    const hide = () => { if (portal.helpTarget === target) hideMetricHelp(); };
+    target.setAttribute("aria-describedby", "metric-popover");
+    for (const event of ["pointerenter", "focus", "click"]) target.addEventListener(event, show);
+    target.addEventListener("pointerleave", () => { if (document.activeElement !== target) hide(); });
+    target.addEventListener("blur", hide);
+  }
+
+  function matrixSpecs() {
+    const m = (key, zh, en, scale = 1, axis = 0) => ({ key, label: t(zh, en), scale, axis });
+    return [
+      { row: t("消耗", "Consumption"), units: ["kWh/m²·yr", "×10³ kWₑ"], floors: [125, 125], metrics: [
+        m("heating_cooling_primary_energy_kwh_m2_yr", "供暖与制冷|一次能源", "Heating +|cooling PE"),
+        m("domestic_peak_kw", "住户峰值", "Domestic|peak", 0.001, 1), m("hp_peak_kw", "热泵峰值", "HP peak", 0.001, 1),
+      ] },
+      { water: true, units: ["L/person·day"], floors: [200], metrics: [
+        m("domestic_consumption_l_person_day", "生活用水量", "Domestic water"),
+      ] },
+      { row: t("依赖度", "Dependency"), units: ["%"], floors: [100], metrics: [
+        m("annual_pv_demand_ratio", "年度光伏供需比", "Self-cons. (vol.)", 100),
+        m("regional_self_sufficiency", "区域自给率", "Self-sufficiency", 100),
+      ] },
+      { water: true, units: ["%"], floors: [100], metrics: [m("water_reuse_pct", "水回用率", "Water reuse")] },
+      { row: t("韧性", "Resilience"), units: ["kWh/15 min", "%"], floors: [3500, 100], metrics: [
+        m("winter_flexibility_kwh_per_step", "冬季灵活性", "Winter flex."),
+        m("summer_flexibility_kwh_per_step", "夏季灵活性", "Summer flex."),
+        m("pv_adoption_share", "光伏普及率", "PV adoption", 100, 1),
+        m("hp_adoption_share", "热泵普及率", "HP adoption", 100, 1),
+      ] },
+      { water: true, units: ["m³/event", "m"], floors: [800, 0.2], metrics: [
+        m("runoff_m3_event", "径流量", "Runoff"), m("flood_depth_m", "积水深度", "Flood depth", 1, 1),
+      ] },
+    ];
+  }
+
+  function matrixValue(id, { key, scale }) {
+    return (state.core.scenarios[id].kpis[key] ?? state.core.water[key]) * scale;
+  }
+
+  function matrixDomain(spec) {
+    return spec.floors.map((floor, i) => {
+      const values = spec.metrics.filter((m) => m.axis === i)
+        .flatMap((m) => state.core.scenario_order.map((id) => matrixValue(id, m)));
+      const upper = Math.max(...values) * 1.10;
+      const lower = Math.min(0, ...values);
+      return [lower < 0 ? -niceMax(-1.1 * lower) : 0, upper <= floor ? floor : niceMax(upper, floor)];
+    });
+  }
+
+  function metricReading(id, m, unit) {
+    const k = state.core.scenarios[id].kpis;
+    const reading = `${esc(scenarioLabel(id))} · ${esc(metricName(m.key))} · ${fmt(matrixValue(id, m), 2)} ${unit}`;
+    let extra = "";
+    if (m.key === "heating_cooling_primary_energy_kwh_m2_yr") {
+      extra = t("供暖 {0}，制冷 {1} kWh/m²·yr", "Heating {0}, cooling {1} kWh/m²·yr",
+        fmt(k.heating_primary_energy_kwh_m2_yr, 2), fmt(k.cooling_primary_energy_kwh_m2_yr, 2));
+    } else if (m.key.endsWith("_peak_kw")) {
+      extra = t("每户 {0} kW · 每栋 {1} kW", "{0} kW per dwelling · {1} kW per building",
+        fmt(k[`${m.key}_per_dw`], 3), fmt(k[`${m.key}_per_bldg`], 3)) + " · " + evNote();
+    } else if (["regional_self_sufficiency", "annual_pv_demand_ratio"].includes(m.key)) {
+      extra = `${metricName("regional_self_consumption")} (C/G) · ${fmtPct(k.regional_self_consumption, 2)}`;
+    } else if (m.key in state.core.water) extra = localized(state.core.water, "note");
+    return `<strong>${reading}</strong><p>${extra}</p>`;
+  }
+
+  function element(tag, className, text) {
+    const node = document.createElement(tag);
+    node.className = className;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
+  function matrixChart(spec, ids, index) {
+    const { water, units, metrics, domain } = spec;
+    const width = water ? 212 : 376, left = water ? 32 : 40, right = width - (water ? 32 : 38);
+    const chart = element("div", "matrix-chart");
+    chart.dataset.chart = String(index);
+    chart.dataset.domain = JSON.stringify(domain);
+    const header = element("div", "matrix-head");
+    header.appendChild(element("strong", "", water ? t("水", "Water") : `${spec.row} · ${t("能源", "Energy")}`));
+    if (water) header.appendChild(element("span", "placeholder", t(state.core.water.badge, "Placeholder · Water")));
+    else if (index === 0) header.appendChild(element("span", "matrix-ev", evNote()));
+    const svg = svgEl("svg", { viewBox: `0 0 ${width} 150`, role: "group",
+      "aria-label": metrics.map((m) => metricName(m.key)).join(" · "), "data-domain": chart.dataset.domain });
+    const hatch = `hatch-${ids[0]}-${index}`;
+    if (water) {
+      const pattern = svgEl("pattern", { id: hatch, width: 6, height: 6, patternUnits: "userSpaceOnUse" });
+      pattern.appendChild(svgEl("path", { d: "M-1 1L1 -1M0 6L6 0M5 7L7 5", stroke: "#526e76", "stroke-width": 1.2 }));
+      const defs = svgEl("defs");
+      defs.appendChild(pattern);
+      svg.appendChild(defs);
+    }
+    const y = (value, axis) => {
+      const [min, max] = domain[axis];
+      return 108 - 85 * (value - min) / (max - min);
+    };
+    for (let i = 0; i <= 4; i++) {
+      const cy = 108 - i * 85 / 4;
+      svg.appendChild(svgEl("line", { x1: left, x2: right, y1: cy, y2: cy, stroke: i ? "#dfe9e6" : "#90a8a4" }));
+      domain.forEach(([min, max], axis) => {
+        const value = min + (max - min) * i / 4;
+        svg.appendChild(svgEl("text", { x: axis ? right + 4 : left - 4, y: cy + 4,
+          "text-anchor": axis ? "start" : "end", fill: axis ? "#906225" : "#486062" }, String(+value.toFixed(3))));
+      });
+    }
+    units.forEach((unit, i) => svg.appendChild(svgEl("text", { x: i ? width - 4 : 4, y: 12,
+      fill: i ? "#906225" : "#486062", "text-anchor": i ? "end" : "start" }, unit)));
+    const help = element("div", "matrix-help");
+    help.style.marginInline = `${100 * left / width}% ${100 * (width - right) / width}%`;
+    metrics.forEach((m, i) => {
+      const x = left + (right - left) * (i + 0.5) / metrics.length;
+      ids.forEach((id, j) => {
+        const value = matrixValue(id, m), top = y(value, m.axis), zero = y(0, m.axis);
+        const bounds = { x: x + (j ? 2 : -19), y: Math.min(top, zero), width: 17, height: Math.abs(top - zero) };
+        const bar = svgEl("rect", { ...bounds, fill: j ? "#0b6e72" : "#40648c", opacity: water ? 0.32 : 1,
+          tabindex: 0, "data-scenario": id, "data-metric": m.key, "data-value": value,
+          "aria-label": `${scenarioLabel(id)} · ${metricName(m.key)} · ${fmt(value, 2)} ${units[m.axis]}` });
+        bindMetricHelp(bar, metricReading(id, m, units[m.axis]));
+        svg.appendChild(bar);
+        if (water) svg.appendChild(svgEl("rect", { ...bounds, fill: `url(#${hatch})`, "pointer-events": "none" }));
+      });
+      if (water) svg.appendChild(svgEl("text", { x, y: y(matrixValue(ids[0], m), m.axis) - 4,
+        "text-anchor": "middle", fill: "#334442" }, fmt(matrixValue(ids[0], m), m.key === "flood_depth_m" ? 2 : 0)));
+      m.label.split("|").forEach((line, row) => svg.appendChild(svgEl("text", { x, y: 124 + row * 13,
+        "text-anchor": "middle", fill: m.axis ? "#906225" : "#314b4b" }, line)));
+      const button = element("button", "metric-help-btn", "?");
+      button.type = "button";
+      button.dataset.metric = m.key;
+      button.setAttribute("aria-label", t("查看{0}定义", "Define {0}", metricName(m.key)));
+      bindMetricHelp(button, definition(m.key));
+      help.appendChild(button);
+    });
+    chart.append(header, svg, help);
+    return chart;
+  }
+
+  function renderMatrix() {
+    const matrix = $("#po-matrix");
+    const specs = matrixSpecs();
+    for (const spec of specs) spec.domain = matrixDomain(spec);
+    matrix.replaceChildren(element("div", "matrix-axis", t("← 技术扩散维度 →", "← Technology Diffusion →")),
+      element("div", "matrix-column", diffusionLabel(true)), element("div", "matrix-column", diffusionLabel(false)));
+    for (const high of [true, false]) {
+      matrix.appendChild(element("div", "matrix-climate", `${high ? "↑" : "↓"} ${climateLabel(high)}`));
+      for (const te of [true, false]) {
+        const prefix = `${high ? "2pct" : "1pct"}_${te ? "te" : "m1m2m3"}`;
+        const ids = [`${prefix}_routine`, `${prefix}_wfh`];
+        const quadrant = element("section", "quadrant");
+        quadrant.dataset.scenarios = ids.join(" ");
+        const heading = `${climateLabel(high)} · ${diffusionLabel(te)}`;
+        quadrant.setAttribute("aria-label", heading);
+        quadrant.appendChild(element("h3", "quadrant-heading", heading));
+        specs.forEach((spec, i) => quadrant.appendChild(matrixChart(spec, ids, i)));
+        matrix.appendChild(quadrant);
+      }
+    }
+  }
+
+  /* Shared comparison cards for the fixed and selectable pairs. */
   function comparisonScenarios() {
     const scenarios = [{
       id: "a", data: state.core,
@@ -559,11 +1020,27 @@
     return scenarios;
   }
 
-  function comparisonPair(target, draw, showLabels = true) {
-    const panels = comparisonScenarios().map((scenario) => {
+  function comparisonScope(project = false) {
+    const entries = isPortal() ? [] : comparisonScenarios();
+    if (isPortal()) {
+      const ids = project ? portal.pair : state.core.legacy_pair;
+      ids.forEach((key, i) => {
+        const entry = state.core.scenarios[key];
+        const side = i === 0 ? "A" : "B";
+        entries[i] = { id: side.toLowerCase(), key, data: entry.summary,
+          short: `${side} · ${localized(entry, "short")}`, title: `${side} · ${scenarioLabel(key)}` };
+      });
+    }
+    return { project, entries, controls: project ? portal.comparison : state.comparison,
+      node: (part) => $(`#${project ? "po-" : ""}comparison-${part}`) };
+  }
+
+  function comparisonPair(scope, target, draw, showLabels = true) {
+    const panels = scope.entries.map((scenario) => {
       const panel = document.createElement("div");
       panel.className = "comparison-panel";
       panel.dataset.scenario = scenario.id;
+      if (scenario.key) panel.dataset.scenarioId = scenario.key;
       if (showLabels) {
         const heading = document.createElement("h4");
         heading.className = "comparison-column-label";
@@ -573,8 +1050,7 @@
       return { panel, scenario };
     });
     // Mount both stages before measuring Canvas or SVG geometry.
-    const container = typeof target === "string" ? $(target) : target;
-    container.replaceChildren(...panels.map(({ panel }) => panel));
+    target.replaceChildren(...panels.map(({ panel }) => panel));
     for (const { panel, scenario } of panels) draw(panel, scenario);
   }
 
@@ -585,8 +1061,16 @@
     return box;
   }
 
-  function renderOverview() {
-    comparisonPair("#comparison-banner", (panel, { data, title }) => {
+  function renderOverview(scope = comparisonScope()) {
+    if (scope.project) {
+      const weather = scope.entries.map(({ key }) => state.core.scenarios[key].growth === "1pct"
+        ? t("洛桑机场 TMYx", "Lausanne AP TMYx")
+        : t("按 CH2025 GWL 2.5（Pully）调整的洛桑机场 TMYx", "Lausanne AP TMYx adjusted with CH2025 GWL 2.5 (Pully)"));
+      scope.node("weather").textContent = t(
+        "2024 年采用历史天气和已投运光伏，计入直热电暖。2050 年两种情景均采用 PV50，用电量按住户电表统计。情景 A 气象数据为 {0}，情景 B 为 {1}。",
+        "The 2024 baseline includes historical weather, commissioned PV and resistance heating. Both 2050 cases use PV50 and private meters. Weather for A is {0} and for B is {1}.", ...weather);
+    }
+    comparisonPair(scope, scope.node("banner"), (panel, { data, title, key }) => {
       const meta = data.meta;
       panel.className = "comparison-banner";
       const target = meta.target_cluster0_share;
@@ -598,11 +1082,12 @@
         weatherLabel = t("TMYx 天气", "TMYx weather");
       }
       const n = fmtInt(meta.sample_buildings);
-      const sample = design
+      const sample = design?.coupled_existing != null
         ? t("耦合样本 n = {0}（{1} 既有 + {2} 新建）", "Coupled sample n = {0} ({1} existing + {2} new)",
           n, fmtInt(design.coupled_existing), fmtInt(design.new_build_stratified))
         : t("样本 n = {0}", "Sample n = {0}", n);
-      const assumptions = [t("技术扩散 M1+M2+M3", "M1+M2+M3 adoption"), weatherLabel, sample].filter(Boolean);
+      const technology = key && state.core.scenarios[key].technology === "te" ? "TE" : "M1+M2+M3";
+      const assumptions = [t("技术扩散 {0}", "{0} adoption", technology), weatherLabel, sample].filter(Boolean);
       panel.innerHTML = `
         <h2>${esc(title)}</h2>
         <p class="comparison-stock">
@@ -613,14 +1098,14 @@
           ${Number.isFinite(target) ? esc(t(" · 聚类 0 目标 {0}", " · Cluster 0 target {0}", fmtPct(target))) : ""}</p>
         <p class="comparison-assumptions">${esc(assumptions.join(" · "))}</p>`;
     }, false);
-    renderComparisonEnergy();
-    renderComparisonWeek();
-    renderComparisonMaps();
-    renderComparisonLocation();
+    renderComparisonEnergy(scope);
+    renderComparisonWeek(scope);
+    renderComparisonMaps(scope);
+    renderComparisonLocation(scope);
   }
 
-  function comparisonStackChart(box, { labels, columns, lines = [], left, right, title, divider, height = 252 }) {
-    const W = 560, H = height, M = { t: divider === undefined ? 22 : 26, b: divider === undefined ? 34 : 55, l: 58, r: right ? 60 : 18 };
+  function comparisonStackChart(box, { labels, columns, lines = [], left, right, title, divider, height = 252, width = 560, labelFormat }) {
+    const W = width, H = height, M = { t: divider === undefined ? 22 : 26, b: divider === undefined ? 34 : 55, l: 58, r: right ? 60 : 18 };
     const svg = svgEl("svg", { viewBox: `0 0 ${W} ${H}`, role: "group", "aria-label": title });
     const scroller = document.createElement("div");
     scroller.className = "chart-plot-scroll";
@@ -668,7 +1153,7 @@
             ...(year ? { "data-year": year } : {}),
           }));
           if (labelValues) {
-            const label = unit === "%" ? `${fmtInt(value)}%` : value === 0 ? "0" : fmtSign(value, 0).replace("-", "−");
+            const label = labelFormat ? labelFormat(value) : unit === "%" ? `${fmtInt(value)}%` : value === 0 ? "0" : fmtSign(value, 0).replace("-", "−");
             group.appendChild(svgEl("text", {
               x: cx + groupWidth * offset, y: Math.min(y1, y2) - 5, class: "bar-value",
               "text-anchor": "middle", "data-bar-label": mark.id,
@@ -717,9 +1202,9 @@
     scroller.addEventListener("scroll", () => { tip.hidden = true; });
   }
 
-  function renderComparisonEnergy() {
+  function renderComparisonEnergy(scope = comparisonScope()) {
     const baseline = state.core.baseline_2024;
-    const energy = state.comparison.energy === "electric";
+    const energy = scope.controls.energy === "electric";
     const months = Array.from({ length: 12 }, (_, i) => String(i + 1));
     const makeMark = (key, zh, en, color, historical) => barMark({
       id: key, name: `${historical ? "2024" : "2050"} · ${t(zh, en)}`, color,
@@ -750,7 +1235,7 @@
     const pv = (row) => row.pv_generation_mwh ?? row.pv_50?.generation_mwh;
     const allMonths = [
       ...Object.values(baseline?.monthly || {}),
-      ...comparisonScenarios().flatMap(({ data }) => Object.values(data.annual_baseline.monthly)),
+      ...scope.entries.flatMap(({ data }) => Object.values(data.annual_baseline.monthly)),
     ];
     const leftMax = niceMax(1.08 * Math.max(0, ...allMonths.map((row) => energy
       ? Math.max(row.total_electric_mwh_e, pv(row)) : row.dh_mwh_th + row.other_mwh_th)) / 1000);
@@ -759,7 +1244,7 @@
       max: niceMax(1.08 * Math.max(0, ...allMonths.map(electricHeat)) / 1000),
     };
     const left = { title: energy ? t("电量 (GWhₑ)", "Electricity (GWhₑ)") : t("供热 (GWhₜₕ)", "Delivered heat (GWhₜₕ)"), max: leftMax };
-    comparisonPair("#comparison-monthly", (panel, { data, short }) => {
+    comparisonPair(scope, scope.node("monthly"), (panel, { data, short }) => {
       const monthly = data.annual_baseline.monthly;
       const columns = months.map((month) => [
         { year: 2024, row: baseline?.monthly[month], marks: historicalMarks, offset: -0.20, width: 0.25 },
@@ -785,14 +1270,14 @@
         labels: months.map((month) => [month]), columns, lines, left, right, title: `${short} · ${left.title}`,
       });
     });
-    renderLegend($("#comparison-energy-legend"), axisQualified([...historicalMarks, ...projectedMarks, ...(energy ? pvMarks : [])], right));
-    renderComparisonAnnual(electricHeat, pv);
+    renderLegend(scope.node("energy-legend"), axisQualified([...historicalMarks, ...projectedMarks, ...(energy ? pvMarks : [])], right));
+    renderComparisonAnnual(scope, electricHeat, pv);
   }
 
-  function renderComparisonAnnual(electricHeat, pv) {
+  function renderComparisonAnnual(scope, electricHeat, pv) {
     const historical = state.core.baseline_2024?.annual;
-    const a = state.core.annual_baseline.total;
-    const b = state.core.overview_compare?.annual_baseline.total;
+    const a = scope.entries[0].data.annual_baseline.total;
+    const b = scope.entries[1]?.data.annual_baseline.total;
     const rows = [
       [t("住户非暖通用电", "Private non-HVAC electricity"), (row) => row.non_hvac_mwh_e],
       [t("电气化供暖（热泵）", "Electrified heating (HP)"), electricHeat],
@@ -816,11 +1301,11 @@
     const pvShare = (row) => [row.pv_50?.regional_self_consumption, row.pv_50?.private_self_consumption];
     const pair = (values) => values.map((value) => fmtPct(value)).join(" / ");
     const points = (row) => pvShare(row).map((value, i) => fmtSign((value - pvShare(a)[i]) * 100)).join(" / ");
-    $("#comparison-annual").innerHTML = `
+    scope.node("annual").innerHTML = `
       <table><thead><tr>
         <th scope="col">${t("指标", "Metric")}</th><th scope="col">${t("2024 基准", "2024 Baseline")}</th>
-        <th scope="col">${t("2050 · 1% 低增长", "2050 · 1% Low Growth")}</th>
-        ${b ? `<th scope="col">2050 · 2% WFH · GWL2.5</th><th scope="col">${t("情景 B 对比 情景 A", "Scenario B vs. A")}</th>` : ""}
+        <th scope="col">${scope.project ? esc(scope.entries[0].short) : t("2050 · 1% 低增长", "2050 · 1% Low Growth")}</th>
+        ${b ? `<th scope="col">${scope.project ? esc(scope.entries[1].short) : "2050 · 2% WFH · GWL2.5"}</th><th scope="col">${t("情景 B 对比 情景 A", "Scenario B vs. A")}</th>` : ""}
       </tr></thead><tbody>${totals.join("")}
         <tr><th scope="row">${t("区域光伏消纳率 / 单体光伏自用率", "Regional PV use / Building PV self-consumption")}</th>
         <td>${pair([null, historical?.pv_private_self_consumption])}</td><td>${pair(pvShare(a))}</td>
@@ -843,10 +1328,10 @@
       ?? (diurnal ? 250 * WEEK_DAYS * diurnal.reduce((a, b) => a + b, 0) : null);
   }
 
-  function renderComparisonWeek() {
-    const week = state.comparison.week;
-    $("#comparison-season-label").textContent = WEEK_LABELS[week];
-    const scenarios = comparisonScenarios().map(({ data }) => data.weeks[week]);
+  function renderComparisonWeek(scope = comparisonScope()) {
+    const week = scope.controls.week;
+    scope.node("season-label").textContent = WEEK_LABELS[week];
+    const scenarios = scope.entries.map(({ data }) => data.weeks[week]);
     if (!scenarios.every((entry) => entry?.arms.baseline?.kpis?.pv_50)) return;
 
     const pvMarks = [
@@ -874,7 +1359,7 @@
     const right = { title: t("光伏增量与 DR (MWh)", "Added PV and DR (MWh)"), color: "#906225", max,
       negativeIntervals: Math.ceil((-min * 1.13) / (max / 4)) };
     const potentialLabel = t(["DR 潜力汇总", "2h 错峰热泵", "＋ 强制湿家电"], ["DR potential", "Staggered 2h HP", "+ Direct wet"]);
-    comparisonPair("#comparison-pv", (panel, { data, short }) => {
+    comparisonPair(scope, scope.node("pv"), (panel, { data, short }) => {
       const entry = data.weeks[week];
       const columns = OVERVIEW_ARMS.map((arm) => pvMarks.map((mark, i) => ({
         offset: (i - 1) * 0.23, width: 0.19, labelValues: true,
@@ -887,7 +1372,7 @@
         title: `${short} · ${t("光伏与 DR 潜力", "PV use and DR potential")}`, divider: 3, height: 325,
       });
     });
-    renderLegend($("#comparison-pv-legend"), axisQualified([...pvMarks, ...potentialMarks], right));
+    renderLegend(scope.node("pv-legend"), axisQualified([...pvMarks, ...potentialMarks], right));
 
     const summer = week === "summer";
     const exposure = (kpis) => kpis.comfort.all[summer ? HOT28 : COLD19];
@@ -901,7 +1386,7 @@
       barSeries("wet-shift", `${wetTitle} (%)`, "#1b8a5a", "%", (kpis) => baselineWet > 0 ? 100 * kpis.appliances.wet_kwh_shifted / baselineWet : NaN),
       barSeries("exposure", `${comfortTitle} (${comfortUnit()})`, "#b54826", comfortUnit(), exposure, { axis: "right", comfort: true }),
     ];
-    comparisonPair("#comparison-comfort", (panel, { data, short }) => {
+    comparisonPair(scope, scope.node("comfort"), (panel, { data, short }) => {
       const entry = data.weeks[week];
       drawGroupedMiniBars(comparisonChartBox(panel), {
         W: 560, H: 252, minWidth: 410, cats: OVERVIEW_ARMS.map((arm) => entry.arms[arm].kpis),
@@ -915,12 +1400,12 @@
         ],
       });
     });
-    renderLegend($("#comparison-comfort-legend"), axisQualified(comfortSeries(), comfortRight));
-    renderComparisonDiurnal();
+    renderLegend(scope.node("comfort-legend"), axisQualified(comfortSeries(), comfortRight));
+    renderComparisonDiurnal(scope);
   }
 
-  function renderComparisonDiurnal() {
-    const week = state.comparison.week;
+  function renderComparisonDiurnal(scope = comparisonScope()) {
+    const week = scope.controls.week;
     const baseline = ARM_META.baseline.label;
     const baseLine = profileMark({ id: "baseline", name: baseline, color: "#5a6f72", dash: "5 4" });
     const activeLine = (name, color) => profileMark({ id: STAGGERED, name, color, width: 2.4 });
@@ -938,11 +1423,13 @@
       { id: "temp", title: t("室内均温", "Mean indoor air temperature"), unit: "°C", field: "mean_t_air_hp",
         lines: [
           { ...baseLine, name: t("基准热泵建筑均温", "Baseline HP buildings") },
-          activeLine(t("2h 错峰热泵建筑均温", "Staggered 2h HP buildings"), "#b54826"),
-          profileMark({ id: "dh", name: t("区域供热建筑均温（2h 错峰）", "District-heated buildings (staggered case)"), color: "#b87a1c" }),
+          activeLine(t("2h 错峰热泵建筑均温", "Staggered 2h HP buildings"), "#0b6e72"),
+          profileMark({ id: "dh", name: week === "summer"
+            ? t("区域供热建筑均温（无制冷）", "District-heated buildings (no cooling)")
+            : t("区域供热建筑均温（2h 错峰）", "District-heated buildings (staggered case)"), color: "#b87a1c" }),
         ] },
     ];
-    const root = $("#comparison-diurnal-rows");
+    const root = scope.node("diurnal-rows");
     root.replaceChildren();
     for (const row of rows) {
       const wrapper = document.createElement("div");
@@ -962,7 +1449,7 @@
       legend.className = "legend-row";
       wrapper.append(pair, legend);
       root.appendChild(wrapper);
-      const perScenario = new Map(comparisonScenarios().map(({ data, id }) => {
+      const perScenario = new Map(scope.entries.map(({ data, id }) => {
         const arms = data.weeks[week].arms;
         const get = (arm, field) => arms[arm].diurnal_96?.[field] ?? foldDiurnal(arms[arm].timeseries_15min[field]);
         const series = row.lines.map((line) => {
@@ -978,7 +1465,7 @@
       }));
       const values = [...perScenario.values()].flatMap(({ series }) => series.flatMap((line) => line.data)).filter(Number.isFinite);
       const domain = row.id === "temp" && values.length ? temperatureRange(values) : [0, niceMax(Math.max(0, ...values) * 1.1, 0.1)];
-      comparisonPair(pair, (panel, { id, short }) => {
+      comparisonPair(scope, pair, (panel, { id, short }) => {
         const { series, outdoors } = perScenario.get(id);
         drawComparisonDiurnal(comparisonChartBox(panel), row, domain, series, outdoors, windows, short);
       });
@@ -1042,38 +1529,63 @@
     };
   }
 
-  function renderComparisonMaps() {
-    const key = state.comparison.spatial;
+  function renderComparisonMaps(scope = comparisonScope()) {
+    const key = scope.controls.spatial;
     const metric = comparisonSpatialSpecs()[key];
     const spec = { ...metric, get: (grid) => grid[key], fmt: (value) => `${fmt(value, 1)} ${metric.unit}` };
-    const extent = comparisonScenarios().flatMap(({ data }) => data.spatial_grids);
-    const values = extent.map(spec.get).filter(Number.isFinite).sort((a, b) => a - b);
-    const min = Math.min(0, values[0] ?? 0);
-    // The pooled P96 keeps low and mid-range cells legible in the presence of dense outliers.
-    const max = Math.max(0.01, values[Math.floor(values.length * 0.96)] ?? 0);
-    gridColorLegend("#comparison-map-legend", spec, min, max, values.at(-1) > max);
-    comparisonPair("#comparison-maps", (panel, { data, short }) => {
-      const stage = document.createElement("div");
-      stage.className = "map-stage comparison-map-stage";
-      const canvas = document.createElement("canvas");
-      canvas.setAttribute("role", "img");
-      canvas.setAttribute("aria-label", `${short} · ${spec.label} (${spec.unit})`);
-      canvas.setAttribute("data-map-metric", key);
-      canvas.setAttribute("data-domain", `${min},${max}`);
-      stage.appendChild(canvas);
-      panel.appendChild(stage);
-      const geom = drawGridMap(stage, canvas, data.spatial_grids, spec, { min, max, extent });
-      const tip = makeTooltip(stage);
-      canvas.addEventListener("pointermove", (event) => {
-        const cell = hitTestGrid(canvas, geom, event);
-        if (!cell) { tip.hidden = true; return; }
-        tip.innerHTML = `<div class="tt-title">${t("网格 {0}, {1}", "Cell {0}, {1}", cell.grid_x, cell.grid_y)}</div>
-          <div class="tt-row"><span>${esc(spec.label)}</span><strong>${Number.isFinite(spec.get(cell)) ? esc(spec.fmt(spec.get(cell))) : "—"}</strong></div>
-          <div class="tt-row"><span>${t("建筑", "Buildings")}</span><strong>${fmtInt(cell.n_buildings)}</strong></div>`;
-        positionTooltip(stage, tip, event.clientX, event.clientY);
-      });
-      canvas.addEventListener("pointerleave", () => { tip.hidden = true; });
+    if (isPortal() && !portal.spatial) return resourceMessage(scope.node("maps"), "spatial");
+    const grids = scope.entries.map(({ key, data }) => key ? getSpatialGrids(key) : data.spatial_grids);
+    const domain = mapDomain(grids, spec);
+    gridColorLegend(scope.node("map-legend"), spec, domain.min, domain.max, domain.capped);
+    comparisonPair(scope, scope.node("maps"), (panel, { id, short }) => {
+      mountMap(panel, short, key, grids[id === "a" ? 0 : 1], spec, domain);
     });
+  }
+
+  function mapDomain(groups, spec) {
+    const pooled = groups.flat();
+    const values = pooled.map(spec.get).filter(Number.isFinite).sort((a, b) => a - b);
+    const min = spec.share ? 0 : Math.min(0, values[0] ?? 0);
+    const max = spec.share ? 100 : Math.max(isPortal() ? 0.0001 : 0.01, values[Math.floor(values.length * 0.96)] ?? 0);
+    return { min, max, capped: values.at(-1) > max, extent: portal.extent || pooled };
+  }
+
+  function mountMap(panel, short, key, grids, spec, domain, sync) {
+    const stage = document.createElement("div");
+    stage.className = "map-stage comparison-map-stage";
+    const canvas = document.createElement("canvas");
+    canvas.setAttribute("role", "img");
+    canvas.setAttribute("aria-label", `${short} · ${spec.label} (${spec.unit})`);
+    canvas.setAttribute("data-map-metric", key);
+    canvas.setAttribute("data-domain", `${domain.min},${domain.max}`);
+    stage.appendChild(canvas);
+    panel.appendChild(stage);
+    let geom;
+    const draw = () => {
+      const options = sync?.options() || {};
+      geom = drawGridMap(stage, canvas, grids, spec, { ...domain, ...options });
+      if (sync) {
+        canvas.dataset.pinned = portal.pinned || "";
+        canvas.dataset.hovered = portal.hovered || "";
+      }
+    };
+    draw();
+    const tip = makeTooltip(stage);
+    canvas.addEventListener("pointermove", (event) => {
+      const cell = hitTestGrid(canvas, geom, event);
+      sync?.hover(cell);
+      if (!cell) { tip.hidden = true; return; }
+      tip.innerHTML = `<div class="tt-title">${t("网格 {0}, {1}", "Cell {0}, {1}", cell.grid_x, cell.grid_y)}</div>
+        <div class="tt-row"><span>${esc(spec.label)}</span><strong>${Number.isFinite(spec.get(cell)) ? esc(spec.fmt(spec.get(cell))) : "—"}</strong></div>
+        <div class="tt-row"><span>${t("建筑", "Buildings")}</span><strong>${fmtInt(cell.n_buildings)}</strong></div>`;
+      positionTooltip(stage, tip, event.clientX, event.clientY);
+    });
+    canvas.addEventListener("pointerleave", () => { tip.hidden = true; sync?.hover(null); });
+    if (sync) canvas.addEventListener("click", (event) => {
+      const cell = hitTestGrid(canvas, geom, event);
+      if (cell) sync.pin(cell);
+    });
+    return draw;
   }
 
   const LOCATION_TIERS = ["Urban", "Intermediate", "Rural"];
@@ -1098,14 +1610,16 @@
     const stock = Object.fromEntries(LOCATION_STOCK_FIELDS.map((field) => [field, sum(rows, field)]));
     const dw = stock.weighted_dwellings;
     const exposureKey = week === "summer" ? "occupied_hot_28_dwelling_K_h" : "occupied_cold_dwelling_K_h";
-    const arms = Object.fromEntries(ARMS.map((arm) => {
+    // Compact overview rows carry only the staggered arm. Detail rows carry all five.
+    const available = Object.keys(rows[0]?.weeks[week] || {});
+    const arms = Object.fromEntries(available.map((arm) => {
       const records = rows.map((row) => row.weeks[week][arm]);
-      const totals = Object.fromEntries(LOCATION_OUTCOME_FIELDS.map((field) => [field, sum(records, field)]));
+      const totals = Object.fromEntries(LOCATION_OUTCOME_FIELDS.map((field) => [field, field in records[0] ? sum(records, field) : null]));
       return [arm, {
         exposure: locationRatio(totals[exposureKey], WEEK_DAYS * dw),
         conflicts: locationRatio(totals.willingness_violation_dwellings, dw),
-        wetMwh: totals.wet_kwh_shifted / 1000,
-        delay: locationRatio(totals.chore_delay_total_task_h, dw),
+        wetMwh: totals.wet_kwh_shifted == null ? null : totals.wet_kwh_shifted / 1000,
+        delay: totals.chore_delay_total_task_h == null ? null : locationRatio(totals.chore_delay_total_task_h, dw),
       }];
     }));
     return { ...stock, arms, thin_support: stock.n_sampled_buildings < 10 };
@@ -1130,9 +1644,9 @@
       : fmtInt(row.n_sampled_buildings);
   }
 
-  function renderComparisonLocation() {
-    const week = state.comparison.week;
-    const summary = new Map(comparisonScenarios().map(({ id, data }) => {
+  function renderComparisonLocation(scope = comparisonScope()) {
+    const week = scope.controls.week;
+    const summary = new Map(scope.entries.map(({ id, data }) => {
       const rows = data.location_equity;
       if (!rows?.length) return [id, []];
       const winter = locationGroups(rows, "winter");
@@ -1175,8 +1689,8 @@
       { x: 330, title: summerLabel, max: exposureMax("summerExposure") },
       { x: 446, title: t("违背率", "Conflicts"), max: 100, percent: true },
     ];
-    renderLegend($("#comparison-equity-legend"), marks);
-    comparisonPair("#comparison-location", (panel, { id, short, data }) => {
+    renderLegend(scope.node("equity-legend"), marks);
+    comparisonPair(scope, scope.node("location"), (panel, { id, short, data }) => {
       const groups = summary.get(id);
       if (!groups.length) return;
       drawLocationStrip(comparisonChartBox(panel), groups, tracks, marks, short);
@@ -1726,7 +2240,7 @@
    * ========================================================================= */
   function spatialSpec(label, field, unit, palette, digits = 1, scale = 1) {
     return {
-      label,
+      label, unit, share: unit === "%",
       palette,
       get: (grid) => Number.isFinite(grid[field]) ? grid[field] * scale : null,
       fmt: (v) => Number.isFinite(v) ? `${fmt(v, digits)}${unit === "%" ? "" : " "}${unit}` : "—",
@@ -1824,9 +2338,198 @@
     return `rgb(${Math.round(a[0] + (b[0] - a[0]) * f)},${Math.round(a[1] + (b[1] - a[1]) * f)},${Math.round(a[2] + (b[2] - a[2]) * f)})`;
   }
 
+  function contextOptions() {
+    return ["1pct_routine", "1pct_wfh", "2pct_routine", "2pct_wfh"].map((key) => {
+      const high = key.startsWith("2");
+      const occupancy = key.endsWith("wfh") ? occupancyLabel(true) : t("常规作息", "Routine");
+      return [key, `${growthLabel(high)} · ${occupancy} (${high ? "CH2025 GWL 2.5" : "TMYx"})`];
+    });
+  }
+
+  function techPairs() {
+    const labels = new Map(contextOptions());
+    return portal.contexts.map((key) => {
+      const [growth, occupancy] = key.split("_");
+      return { label: labels.get(key), ids: ["te", "m1m2m3"].map((tech) => `${growth}_${tech}_${occupancy}`) };
+    });
+  }
+
+  function techMapSpecs() {
+    const specs = spatialSpecs();
+    const share = (field, label, palette) => spatialSpec(label, field, "%", palette, 1, 100);
+    const layers = {
+      hp_share: share("hp_share", t("热泵普及率", "HP adoption share"), "teal"),
+      pv_share: share("pv_share", t("光伏普及率", "PV adoption share"), "amber"),
+      renovated_share: share("renovated_share", t("改造率", "Renovation share"), "teal"),
+      dh_share: specs.dh_share,
+    };
+    const metrics = comparisonSpatialSpecs();
+    for (const key of ["pv_50_annual_mwh", "winter_peak_shed_kw", "summer_peak_shed_kw", "wet_shifted_kwh_week"]) {
+      const { label, unit, palette } = metrics[key];
+      layers[key] = spatialSpec(label, key, unit, palette);
+    }
+    return layers;
+  }
+
+  function renderTechnology() {
+    const pairs = techPairs();
+    const marks = [barMark({ id: "te", name: "TE", color: "#66788b" }),
+      barMark({ id: "m1m2m3", name: "M1+M2+M3", color: "#0b6e72" })];
+    renderLegend($("#tech-legend"), marks);
+    const labels = t([["热泵", "普及率"], ["光伏", "普及率"], ["改造率", "LR+HR"], ["区域", "自给率"],
+      ["总用电量"], ["PV50", "发电量"], ["区域光伏", "消纳量"]],
+    [["HP", "adoption"], ["PV", "adoption"], ["Renovation", "LR+HR"], ["Regional", "self-suff."],
+      ["Gross", "electricity"], ["PV50", "generation"], ["Regional PV", "absorption"]]);
+    const values = (id) => {
+      const { kpis: k, summary } = state.core.scenarios[id];
+      const total = summary.annual_baseline.total;
+      return [100 * k.hp_adoption_share, 100 * k.pv_adoption_share, 100 * k.renovated_share,
+        100 * k.regional_self_sufficiency, total.total_electric_mwh_e / 1000,
+        total.pv_50.generation_mwh / 1000, total.pv_50.regional_absorption_mwh / 1000];
+    };
+    const max = niceMax(1.1 * Math.max(...pairs.flatMap(({ ids }) => ids.flatMap((id) => values(id).slice(4)))));
+    const target = $("#tech-bars");
+    target.replaceChildren();
+    for (const { ids, label } of pairs) {
+      const column = element("div", "comparison-panel");
+      column.dataset.scenarios = ids.join(" ");
+      column.appendChild(element("h3", "comparison-column-label", label));
+      target.appendChild(column);
+      const series = ids.map(values);
+      const columns = labels.map((_, i) => marks.map((mark, j) => ({
+        width: 0.34, offset: j ? 0.215 : -0.215, labelValues: true,
+        marks: [{ mark: { ...mark, axis: i < 4 ? "left" : "right" }, value: series[j][i], unit: i < 4 ? "%" : "GWhₑ/yr" }],
+      })));
+      comparisonStackChart(comparisonChartBox(column), { labels, columns, title: label, divider: 4,
+        width: 650, height: 280, labelFormat: (value) => fmt(value, 1),
+        left: { max: 100, title: "%" }, right: { max, title: "GWhₑ/yr", color: "#906225" } });
+    }
+    const pills = $("#tech-metrics");
+    pills.replaceChildren();
+    for (const [key, spec] of Object.entries(techMapSpecs())) {
+      const button = element("button", "seg-btn", `${spec.label} (${spec.unit})`);
+      button.type = "button";
+      button.dataset.value = key;
+      button.addEventListener("click", () => { portal.techMetric = key; renderTechMaps(); });
+      pills.appendChild(button);
+    }
+    renderTechMaps();
+  }
+
+  function renderTechMaps() {
+    const key = portal.techMetric;
+    for (const button of $("#tech-metrics").children) {
+      const active = button.dataset.value === key;
+      button.classList.toggle("active", active);
+      button.setAttribute("aria-pressed", String(active));
+    }
+    const target = $("#tech-maps");
+    if (!portal.spatial) return resourceMessage(target, "spatial");
+    const spec = techMapSpecs()[key];
+    const pairs = techPairs();
+    const domain = mapDomain(pairs.flatMap(({ ids }) => ids.map(getSpatialGrids)), spec);
+    gridColorLegend("#tech-map-legend", spec, domain.min, domain.max, domain.capped);
+    target.replaceChildren();
+    for (const { ids, label } of pairs) {
+      const column = element("div", "comparison-panel");
+      target.appendChild(column);
+      ids.forEach((id, j) => {
+        const title = `${j ? "M1+M2+M3" : "TE"} · ${label}`;
+        const panel = element("div", "tech-map");
+        panel.dataset.scenario = id;
+        column.appendChild(panel);
+        panel.appendChild(element("h3", "comparison-column-label", title));
+        mountMap(panel, title, key, getSpatialGrids(id), spec, domain);
+      });
+    }
+  }
+
+  function renderDualSpatial() {
+    const key = state.spatialLayer, spec = spatialSpecs()[key];
+    if (spec.share) spec.fmt = (v) => `${fmt(v, 2)}%`;
+    const sides = portal.mapPair.map((id, index) => {
+      const grids = getSpatialGrids(id);
+      const inspected = new Set(state.core.scenarios[id].inspector_egids);
+      const links = (cell) => cell?.sampled_egids.filter((egid) => inspected.has(egid)) || [];
+      return { id, grids, links, name: index ? "B" : "A", cells: new Map(grids.map((g) => [cellKey(g), g])) };
+    });
+    portal.hovered = null;
+    if (!portal.pinned) {
+      const first = sides[0];
+      const preferred = first.grids.filter((cell) => first.links(cell).length)
+        .sort((a, b) => b.n_dwellings - a.n_dwellings)[0];
+      portal.pinned = cellKey(preferred || first.grids[0]);
+    }
+    const domain = mapDomain(sides.map((s) => s.grids), spec);
+    gridColorLegend("#dual-legend", spec, domain.min, domain.max, domain.capped);
+    const lookup = (key) => sides[0].cells.get(key) || sides[1].cells.get(key);
+    const redraw = () => sides.forEach((side) => side.draw());
+    const hover = (cell) => {
+      const next = cell && cellKey(cell);
+      if (portal.hovered === next) return;
+      portal.hovered = next;
+      redraw();
+    };
+    const pin = (cell) => {
+      portal.pinned = cellKey(cell);
+      redraw();
+      renderDualCell(sides, spec);
+    };
+    for (const side of sides) {
+      const panel = $(`#spatial-${side.name.toLowerCase()}`);
+      const title = `${side.name} · ${scenarioLabel(side.id)}`;
+      panel.replaceChildren(element("h3", "comparison-column-label", title));
+      side.draw = mountMap(panel, title, key, side.grids, spec, domain, {
+        hover, pin, options: () => ({
+          showBoundaries: state.spatialShowBoundaries, pinned: lookup(portal.pinned), hovered: lookup(portal.hovered),
+          highlight: state.spatialHighlightInsp ? (cell) => side.links(cell).length > 0 : null,
+        }),
+      });
+    }
+    renderDualCell(sides, spec);
+  }
+
+  function renderDualCell(sides, spec) {
+    const target = $("#dual-cell");
+    target.dataset.cell = portal.pinned;
+    const cells = sides.map((side) => side.cells.get(portal.pinned));
+    const values = cells.map((cell) => cell ? spec.get(cell) : null);
+    const delta = values.every(Number.isFinite) ? values[1] - values[0] : null;
+    const diff = delta === null ? "—" : `${fmtSign(delta, 2)} ${spec.share ? t("百分点", "pp") : spec.unit}`;
+    const rows = [
+      [t("建筑", "Buildings"), (g) => fmtInt(g.n_buildings)], [t("住户", "Dwellings"), (g) => fmtInt(g.n_dwellings)],
+      [t("热泵", "HP"), (g) => fmtPct(g.hp_share)], [t("光伏", "PV"), (g) => fmtPct(g.pv_share)],
+      [t("区域供热", "DH"), (g) => fmtPct(g.dh_share)], [t("改造", "Renovation"), (g) => fmtPct(g.renovated_share)],
+      [t("抽样", "Sampled"), (g) => fmtInt(g.sampled_egids.length)],
+      [t("回退插补", "Fallback"), (g) => fmtInt(g.n_fallback_imputed)],
+    ];
+    target.innerHTML = `<h3>${t("网格", "Cell")} · ${esc(portal.pinned)}</h3>
+      <p>${esc(spec.label)}</p>
+      <dl>${values.map((v, i) => `<div><dt>${sides[i].name}</dt><dd>${cells[i] ? spec.fmt(v) : t("— 此情景无建筑", "— No stock in this scenario")}</dd></div>`).join("")}
+      <div><dt>Δ (B − A)</dt><dd>${diff}</dd></div></dl>
+      <table><thead><tr><th>${t("存量", "Stock")}</th><th>A</th><th>B</th></tr></thead><tbody>
+      ${rows.map(([label, get]) => `<tr><th scope="row">${label}</th>${cells.map((cell) => `<td>${cell ? get(cell) : "—"}</td>`).join("")}</tr>`).join("")}
+      </tbody></table><h4>${t("深度检验建筑", "Deep-inspected buildings")}</h4>`;
+    sides.forEach((side, i) => {
+      const ids = side.links(cells[i]);
+      const row = element("div", "cell-links");
+      row.appendChild(element("strong", "", side.name + (ids.length ? "" : "  —")));
+      for (const egid of ids) {
+        const button = element("button", "tag tag-insp", egid);
+        button.type = "button";
+        button.dataset.egid = egid;
+        button.dataset.scenario = side.id;
+        button.addEventListener("click", () => { selectScenario(side.id); jumpToInspector(egid); });
+        row.appendChild(button);
+      }
+      target.appendChild(row);
+    });
+  }
+
   let spatialWired = false;
 
   function renderSpatial() {
+    if (isPortal()) return renderDualSpatial();
     $("#spatial-tooltip").hidden = true;
     if (!spatialWired) {
       spatialWired = true;
@@ -2009,7 +2712,8 @@
 
   function gridColorLegend(id, spec, min, max, capped) {
     const grad = [0, 0.33, 0.67, 1].map((u) => colorForPalette(spec.palette, u)).join(",");
-    $(id).innerHTML = `
+    const legend = typeof id === "string" ? $(id) : id;
+    legend.innerHTML = `
       <span>${min === 0 ? "0" : esc(spec.fmt(min))}</span>
       <span class="legend-bar" style="background:linear-gradient(90deg, ${grad})"></span>
       <span>${esc(spec.fmt(max))}${capped ? " (P96+)" : ""}</span>
@@ -2508,6 +3212,8 @@
 
   function setupInspectorPicker() {
     const idx = activeScenarioData().inspector_index;
+    $("#inspector-count").textContent = t("选择检验建筑（{0} 栋）", "Building ({0} cases)", idx.length);
+    $("#inspectable-count").textContent = t("仅看 {0} 栋可深度检验的建筑", "Only {0} inspectable buildings", idx.length);
     const sel = $("#ctrl-insp-egid");
     sel.innerHTML = idx.map((it) => {
       const tag = it.selection.length ? inspectorSelectionLabel(it.selection[0]) : "";
@@ -2571,14 +3277,17 @@
     };
     const scenario = state.scenario;
     const key = `${scenario}:${egid}`;
-    const isCurrent = () => state.scenario === scenario && state.inspEgid === egid && state.layer === "inspector";
+    const token = Symbol();
+    state.inspectorToken = token;
+    const isCurrent = () => state.inspectorToken === token && state.scenario === scenario && state.inspEgid === egid && state.layer === "inspector";
     let record = state.inspCache.get(key);
     if (!record) {
       status.classList.remove("inspector-error");
       setStatus(t("正在加载建筑 {0} 的时序…", "Loading profiles for building {0}…", egid));
       let request = state.inspRequests.get(key);
       if (!request) {
-        const dir = scenario === WFH_SCENARIO ? state.core.overview_compare.scenario2_inspectors_dir : "data/inspectors";
+        const dir = isPortal() ? state.core.scenarios[scenario].inspectors_dir
+          : scenario === WFH_SCENARIO ? state.core.overview_compare.scenario2_inspectors_dir : "data/inspectors";
         request = fetch(`${dir}/${encodeURIComponent(egid)}.json`).then((response) => {
           if (!response.ok) throw new Error(`HTTP ${response.status}`);
           return response.json();

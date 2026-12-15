@@ -509,8 +509,8 @@ def test_bilingual_dashboard_assets():
     assets.feed((dash.ASSETS_DIR / "index.html").read_text(encoding="utf-8"))
     tabs = [attrs for _, attrs in assets.tags if attrs.get("role") == "tab"]
     assert [(attrs["data-layer"], attrs["data-i18n"]) for attrs in tabs] == [
-        ("overview", "01 Overview"), ("summary", "02 Summary"), ("spatial", "03 Spatial Map"),
-        ("temporal", "04 Profiles & Equity"), ("inspector", "05 Building Inspector"),
+        ("project-overview", "01 Project Overview"), ("summary", "02 Summary"), ("spatial", "03 Spatial Map"),
+        ("temporal", "04 Profiles & Equity"), ("inspector", "05 Building Inspector"), ("overview", "Legacy Overview"),
         ("method-thermal", "M1 Thermal Physics"), ("method-nonhvac", "M2 Non-HVAC Simulator"),
         ("method-dr", "M3 Framework & DR"), ("validation", "V1 Validation"),
     ]
@@ -578,7 +578,7 @@ class Element {
       contains: (name) => (this.className || "").split(" ").includes(name),
     };
   }
-  set innerHTML(value) { this.html = value; this.children = []; }
+  set innerHTML(value) { this.html = value; this.textContent = ""; this.children = []; }
   get innerHTML() { return this.html || ""; }
   setAttribute(key, value) {
     this.attrs[key] = value;
@@ -890,7 +890,7 @@ const markup = JSON.parse(fs.readFileSync(0, "utf8"));
 const output = process.argv[2];
 const source = fs.readFileSync(process.argv[1], "utf8").replace(
   /\binit\(\);\s*\}\)\(\);\s*$/,
-  "globalThis.view = { state, setupLanguage, setupControls, renderActiveLayer, renderInspectorDetail, indexScenarioBuildings, loadAndRenderInspector, locationGroups };\n})();"
+  "globalThis.view = { state, setupLanguage, setupControls, renderActiveLayer, renderInspectorDetail, indexScenarioBuildings, loadAndRenderInspector, locationGroups, init, portal, getSpatialGrids, spatialSpecs, cellKey };\n})();"
 );
 """ + _DASHBOARD_DOM + r"""
 const controls = Object.fromEntries(Object.entries(markup.controls).map(([group, buttons]) => [
@@ -940,6 +940,17 @@ const readLocationControls = () => {
     return row;
   });
 };
+const translatedText = (markup.staticText || []).map(([zh, en], i) => {
+  const node = get("#copy-" + i);
+  node.textContent = zh;
+  node.setAttribute("data-i18n", en);
+  return node;
+});
+const layers = tabs.map((tab) => {
+  const node = get("#layer-" + tab.dataset.layer);
+  node.id = "layer-" + tab.dataset.layer;
+  return node;
+});
 const windowEvents = {};
 get("#flt-search").value = "";
 const select = get("#ctrl-thermal-layer");
@@ -960,7 +971,8 @@ const document = {
     }
     if (selector === "#lang-switch .seg-btn") return languages;
     if (selector === ".tab-btn") return tabs;
-    if (selector === "[data-i18n]") return Object.values(controls).flat();
+    if (selector === ".layer") return layers;
+    if (selector === "[data-i18n]") return [...Object.values(controls).flat(), ...translatedText];
     if (selector === "[data-i18n-aria]") return localizedGroups;
     if (selector === ".chart-tooltip, .map-tooltip") return [...nodes.values()].flatMap(descendants)
       .filter((node) => node.className === "chart-tooltip" || node.className === "map-tooltip");
@@ -983,10 +995,13 @@ const sandbox = {document, URL, fetch: (url) => {
 vm.runInNewContext(source, sandbox);
 const { state, setupLanguage, setupControls, renderActiveLayer, renderInspectorDetail,
   indexScenarioBuildings, loadAndRenderInspector, locationGroups } = sandbox.view;
-state.core = JSON.parse(fs.readFileSync(path.join(output, "data", "core.json"), "utf8"));
-setupLanguage();
-setupControls();
-indexScenarioBuildings();
+const {init, portal, getSpatialGrids, spatialSpecs, cellKey} = sandbox.view;
+if (!markup.portal) {
+  state.core = JSON.parse(fs.readFileSync(path.join(output, "data", "core.json"), "utf8"));
+  setupLanguage();
+  setupControls();
+  indexScenarioBuildings();
+}
 const clickTab = (layer) => get("#tab-" + layer).events.click();
 const buttons = (group) => controls[group];
 const click = (group, value, key = "value") => {
@@ -1015,12 +1030,15 @@ const close = (a, b, epsilon = 1e-7) => assert.ok(Math.abs(a - b) <= epsilon, `$
 const noHan = () => {
   const visible = (node) => [node.textContent, node.innerHTML, ...Object.entries(node.attrs)
     .filter(([key]) => !key.startsWith("data-")).map(([, value]) => value), ...node.children.flatMap(visible)];
-  assert.doesNotMatch([...nodes.values()].flatMap(visible).join("\n"), /\p{Script=Han}/u);
+  for (const [id, node] of nodes) {
+    const leaked = visible(node).filter((text) => /\p{Script=Han}/u.test(text));
+    assert.deepEqual(leaked, [], id + " " + leaked.join(" ").slice(0, 240));
+  }
 };
 """
 
 
-def run_study_harness(node, built_dashboard, script):
+def run_study_harness(node, built_dashboard, script, *, portal=False):
     assets = DashboardMarkup()
     assets.feed((dash.ASSETS_DIR / "index.html").read_text(encoding="utf-8"))
     markup = {
@@ -1029,6 +1047,12 @@ def run_study_harness(node, built_dashboard, script):
         "groups": [attrs for _, attrs in assets.tags if attrs.get("id") in assets.controls and "data-i18n-aria" in attrs],
         "tabs": [attrs["data-layer"] for _, attrs in assets.tags if attrs.get("role") == "tab"],
     }
+    if portal:
+        markup["portal"] = True
+        markup["staticText"] = [(assets.text.get(id(attrs), ""), attrs["data-i18n"])
+                                for _, attrs in assets.tags if "data-i18n" in attrs]
+        markup["controls"].update({"po-" + key: buttons for key, buttons in markup["controls"].items()
+                                   if key.startswith("comparison-")})
     proc = subprocess.run([node, "-e", _STUDY_HARNESS + script, str(dash.ASSETS_DIR / "app.js"), str(built_dashboard)],
                           input=json.dumps(markup), capture_output=True, text=True, timeout=30)
     assert proc.returncode == 0, proc.stderr
@@ -1687,7 +1711,7 @@ for (const lang of ["zh", "en"]) {
         assert.equal(lines.length, i === 4 ? 3 : 2);
         assert.ok(lines.every((line) => line.attrs.points.split(" ").length === 96));
         assert.equal(lines[0].attrs["stroke-dasharray"], "5 4");
-        assert.equal(lines[1].attrs.stroke, ["#1b8a5a", "#0b6e72", "#b54826"][i / 2]);
+        assert.equal(lines[1].attrs.stroke, ["#1b8a5a", "#0b6e72", "#0b6e72"][i / 2]);
       }
     }
     const first = diurnal[0];
@@ -1904,12 +1928,14 @@ def test_inspector_records_and_pending_requests_are_scoped_to_scenario(node, bui
 """)
 
 
-def test_dashboard_browser_layout_at_audited_widths(tmp_path, built_dashboard):
+@pytest.mark.parametrize("package", ["built_dashboard", "built_portal"])
+def test_dashboard_browser_layout_at_audited_widths(tmp_path, request, package):
+    built_dashboard = request.getfixturevalue(package)
     browser = next((binary for name in ("chromium", "chromium-browser", "google-chrome", "chrome-headless-shell")
                     if (binary := shutil.which(name))), None)
     if not browser:
         pytest.skip("Chromium is required to measure browser SVG text and responsive layout")
-    # Embed three copies of the real dashboard to exercise its controls at exact CSS widths.
+    # Exercise each real package at exact CSS widths, including both sides of the matrix breakpoint.
     (tmp_path / "data").symlink_to(built_dashboard / "data", target_is_directory=True)
     for filename in ("index.html", "app.js", "styles.css"):
         shutil.copy2(dash.ASSETS_DIR / filename, tmp_path)
@@ -1930,7 +1956,7 @@ const ready = (doc) => new Promise((resolve, reject) => {
     if (banner?.classList.contains("loading-error")) {
       clearInterval(timer);
       reject(new Error(banner.textContent));
-    } else if (doc.querySelector("#comparison-monthly .bar-group")) {
+    } else if (doc.querySelector("#comparison-monthly .bar-group, #tech-maps canvas")) {
       clearInterval(timer);
       resolve();
     }
@@ -1942,6 +1968,18 @@ async function exercise(frame, width) {
   await doc.fonts.ready;
   check(frame.contentWindow.innerWidth === width, `Unexpected viewport at ${width}px`);
   const click = (selector) => doc.querySelector(selector).click();
+  const portal = doc.documentElement.classList.contains("portal");
+  const waitForLayer = async (layer) => {
+    click(`[data-layer="${layer}"]`);
+    for (let i = 0; i < 150; i++) {
+      const active = doc.querySelector(".layer.active");
+      if (active?.id === "layer-" + layer && !active.hidden &&
+          (layer !== "inspector" || active.querySelector("#chart-insp-temp svg") && active.querySelector("#inspector-status").hidden)) return;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    throw Error("Loading failed for " + layer + " " + doc.querySelector("#scenario-status").textContent);
+  };
+  if (portal) check(doc.querySelector(".layer.active").id === "layer-project-overview", "Default tab");
   for (const lang of ["zh", "en"]) {
     click(`#lang-switch [data-lang="${lang}"]`);
     const context = `${lang} ${width}px`;
@@ -1957,6 +1995,27 @@ async function exercise(frame, width) {
       if (axis.getClientRects().length) check(fits(axis.getBoundingClientRect(), axis.ownerSVGElement.getBoundingClientRect()),
         `Axis clips at ${context}: ${axis.textContent}`);
     });
+    if (portal) {
+      await waitForLayer("project-overview");
+      const quadrants = [...doc.querySelectorAll(".quadrant")];
+      check(quadrants.length === 4 && doc.querySelectorAll(".matrix-chart svg").length === 24, "Matrix " + context);
+      const sameRow = (a,b) => Math.abs(a.getBoundingClientRect().top - b.getBoundingClientRect().top) < 1;
+      check(sameRow(quadrants[0], quadrants[1]) === (width >= 1280), "Quadrant layout " + context);
+      const charts = quadrants[0].querySelectorAll(".matrix-chart");
+      check(sameRow(charts[0], charts[1]) === (width >= 600), "Chart layout " + context);
+      const water = doc.querySelector("#po-water");
+      check(water.textContent.includes(lang === "en" ? "Water System Module (Pending Integration)" : "水系统模块（待数据接入）"), "Water " + context);
+      const help = doc.querySelector(".metric-help-btn");
+      help.focus();
+      const popover = doc.querySelector("#metric-popover");
+      const bounds = popover.getBoundingClientRect();
+      check(!popover.hidden && bounds.left >= 0 && bounds.right <= width && bounds.top >= 0 && bounds.bottom <= 900,
+        "Definition popover " + context);
+      help.dispatchEvent(new frame.contentWindow.KeyboardEvent("keydown", {key: "Escape", bubbles: true}));
+      check(popover.hidden, "Escape " + context);
+      doc.querySelector("#layer-project-overview details").open = true;
+      check(doc.documentElement.scrollWidth === doc.documentElement.clientWidth, "Open definitions " + context);
+    }
     if (width === 1440) {
       click('[data-layer="overview"]');
       for (const tab of doc.querySelectorAll("#comparison-season-tabs button")) {
@@ -1977,7 +2036,7 @@ async function exercise(frame, width) {
         }
       }
     }
-    click('[data-layer="summary"]');
+    await waitForLayer("summary");
     for (const control of doc.querySelectorAll("#tradeoff-metric-tabs button, #sens-tabs button")) {
       control.click();
       axes();
@@ -1996,8 +2055,14 @@ async function exercise(frame, width) {
         });
       }
     }
-    for (const layer of ["overview", "summary", "spatial", "temporal", "inspector", "method-thermal", "method-nonhvac", "method-dr", "validation"]) {
-      click(`[data-layer="${layer}"]`);
+    for (const tab of doc.querySelectorAll(".tab-btn:not([hidden])")) {
+      const layer = tab.dataset.layer;
+      await waitForLayer(layer);
+      check(doc.documentElement.scrollWidth === doc.documentElement.clientWidth, `Overflow in ${layer} at ${context}`);
+      if (portal && layer === "spatial") {
+        check(doc.querySelectorAll("#ctrl-spatial-layer option").length === 12, "Layer count " + context);
+        check(doc.querySelectorAll(".spatial-compare canvas").length === 2, "Map count " + context);
+      }
       if (layer === "temporal") click('#annual-mode-tabs [data-mode="thermal"]');
       for (const node of doc.querySelectorAll(".layer.active .flow-node")) {
         for (const label of node.querySelectorAll("text")) {
@@ -2019,7 +2084,7 @@ async function exercise(frame, width) {
 (async () => {
   const result = document.getElementById("result");
   try {
-    for (const width of [375, 768, 1440]) {
+    for (const width of [375, 390, 768, 1024, 1280, 1440]) {
       const frame = document.createElement("iframe");
       frame.style.cssText = `width:${width}px;height:900px;display:block;border:0`;
       const loaded = new Promise((resolve) => frame.addEventListener("load", resolve, {once: true}));
@@ -2040,9 +2105,367 @@ async function exercise(frame, width) {
     proc = subprocess.run(
         [browser, "--headless", "--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu",
          "--allow-file-access-from-files", f"--user-data-dir={tmp_path / 'browser-profile'}",
-         "--virtual-time-budget=10000", "--dump-dom", runner.as_uri()],
-        capture_output=True, text=True, timeout=40,
+         "--virtual-time-budget=60000", "--dump-dom", runner.as_uri()],
+        capture_output=True, text=True, timeout=120,
     )
     result = re.search(r'<output id="result" data-status="([^"]+)">(.*?)</output>', proc.stdout, re.DOTALL)
     assert proc.returncode == 0 and result, proc.stderr
     assert result[1] == "passed", result[2]
+
+
+@pytest.fixture
+def built_portal():
+    output = dash.REPO_ROOT / dash.DEFAULT_INPUT.parent / "portal"
+    if not (output / "data/core.json").is_file():
+        pytest.skip("Run regional_dashboard --portal to generate the eight-scenario data")
+    return output
+
+
+_PORTAL_HARNESS = r"""
+const change = (id, value) => get("#" + id).events.change({target: {value}});
+const optionCount = (id) => (get("#" + id).innerHTML.match(/<option /g) || []).length;
+const swap = (id) => get("#" + id).events.click();
+const findAll = (node, tag) => descendants(node).filter((child) => child.tag === tag);
+const canvases = (id) => findAll(get("#" + id), "canvas");
+const idsIn = (id) => descendants(get("#" + id)).flatMap((n) => n.dataset.scenarioId || []);
+const oneDomain = (maps, count) => {
+  assert.equal(maps.length, count);
+  const domains = new Set(maps.map((map) => map.attrs["data-domain"]));
+  assert.equal(domains.size, 1);
+  assert.ok([...domains][0].split(",").map(Number).every(Number.isFinite));
+};
+const loaded = async () => {
+  await init();
+  assert.equal(state.loadError, null);
+  await portal.pending.get("spatial");
+  assert.equal(portal.errors.size, 0);
+};
+const settle = async () => {
+  await Promise.all(portal.pending.values());
+  await Promise.all(state.inspRequests.values());
+  assert.equal(portal.errors.size, 0);
+};
+const test = (run) => run().catch((error) => { console.error(error); process.exitCode = 1; });
+"""
+
+
+def test_portal_startup_matrix_definitions_and_technology(node, built_portal):
+    run_study_harness(node, built_portal, _PORTAL_HARNESS + r"""
+test(async () => {
+  const file = respond;
+  let release;
+  respond = (url) => url.endsWith("spatial_overview.json") ? new Promise((resolve) => { release = resolve; }) : file(url);
+  await init();
+  assert.equal(state.loadError, null);
+  assert.equal(state.layer, "project-overview");
+  assert.equal(get("#tab-project-overview").attrs["aria-selected"], "true");
+  assert.deepEqual(layers.filter((n) => n.classList.contains("active")).map((n) => n.id), ["layer-project-overview"]);
+  assert.equal(get("#global-controls").hidden, true);
+  assert.deepEqual(requests, ["data/core.json", "data/spatial_overview.json"]);
+  assert.equal(canvases("po-comparison-maps").length, 0);
+  for (const key of ["monthly", "pv", "comfort", "diurnal-rows", "location"]) assert.ok(chart("po-comparison-" + key));
+  assert.equal(findAll(get("#po-matrix"), "svg").length, 24);
+  release(await file(state.core.spatial_url));
+  await settle();
+  const {scenario_order: ids, metric_definitions: defs} = state.core;
+  assert.equal(portal.extent.length, 1470);
+  for (const id of ids) {
+    const grids = getSpatialGrids(id);
+    assert.equal(grids, getSpatialGrids(id));
+    assert.equal(grids.length, id.startsWith("1") ? 1464 : 1466);
+    const stock = state.core.scenarios[id].stock;
+    assert.equal(grids.reduce((s, g) => s + g.n_buildings, 0), stock.n_buildings);
+    for (const key of ["hp", "pv", "dh", "lr", "hr", "new", "renovated"])
+      close(grids.reduce((s, g) => s + g[key + "_share"] * g.n_buildings, 0), stock[key + "_n"]);
+    for (const key in portal.spatial.outcomes[id]) assert.ok(grids.every((g) => Number.isFinite(g[key])));
+  }
+  for (const en of [false, true]) {
+    if (en) languages[1].events.click();
+    const copy = translatedText.map((n) => n.textContent).join(" ");
+    assert.ok(copy.includes(en ? "Water System Module (Pending Integration)" : "水系统模块（待数据接入）"));
+    assert.ok(copy.includes(en ? "Placeholder · Pending" : "Placeholder · 待接入"));
+    assert.match(copy, en ? /domestic water consumption.*water reuse.*runoff.*flood risk/i : /生活用水量.*水回用率.*径流量.*内涝风险/);
+    const quadrants = get("#po-matrix").children.filter((n) => n.className === "quadrant");
+    assert.deepEqual(quadrants.flatMap((q) => q.dataset.scenarios.split(" ")), [...ids.slice(4), ...ids.slice(0, 4)]);
+    const charts = quadrants.map((q) => q.children.filter((n) => n.className === "matrix-chart"));
+    assert.ok(charts.every((row) => row.length === 6));
+    for (let i = 0; i < 6; i++) {
+      assert.equal(new Set(charts.map((row) => row[i].dataset.domain)).size, 1);
+      for (const row of charts) {
+        const svg = findAll(row[i], "svg")[0];
+        assert.equal(svg.attrs.viewBox, i % 2 ? "0 0 212 150" : "0 0 376 150");
+        const bars = marks(svg, "rect").filter((r) => r.attrs["data-scenario"]);
+        assert.equal(bars.length, [6, 2, 4, 2, 8, 4][i]);
+        assert.ok(bars.every((r) => r.attrs["data-metric"] !== "ev_peak_kw"));
+        if (i % 2) {
+          assert.equal(findAll(svg, "pattern").length, 1);
+          assert.equal(descendants(row[i]).find((n) => n.className === "placeholder").textContent,
+            en ? "Placeholder · Water" : "Placeholder · 示意数据");
+          assert.deepEqual(bars.map((r) => +r.attrs["data-value"]), ({1:[140,140], 3:[15,15], 5:[625,625,0.1,0.1]})[i]);
+        }
+        const buttons = findAll(row[i], "button");
+        assert.equal(buttons.length, bars.length / 2);
+        for (const btn of buttons) {
+          assert.equal(btn.className, "metric-help-btn");
+          assert.equal(btn.type, "button");
+          assert.ok(btn.attrs["aria-label"]);
+          assert.equal(btn.attrs["aria-describedby"], "metric-popover");
+          for (const action of ["focus", "pointerenter", "click"]) {
+            btn.events[action]();
+            const tip = get("#metric-popover");
+            assert.equal(tip.hidden, false);
+            assert.ok(tip.innerHTML.includes(defs[btn.dataset.metric][en ? "definition_en" : "definition_zh"]));
+            windowEvents.keydown({key: "Escape"});
+            assert.equal(tip.hidden, true);
+          }
+        }
+      }
+    }
+    const definitions = get("#po-definitions").innerHTML;
+    for (const item of Object.values(defs)) assert.ok(definitions.includes(item[en ? "definition_en" : "definition_zh"]));
+    for (const value of Object.values(state.core.primary_energy_profile.factors)) assert.ok(definitions.includes(String(value)));
+    assert.match(get("#po-exclusions").textContent, en ? /EV not modeled/ : /EV 暂未建模/);
+    const barTip = (key) => {
+      findAll(quadrants[0], "rect").find((n) => n.attrs["data-metric"] === key).events.pointerenter();
+      return get("#metric-popover").innerHTML;
+    };
+    assert.match(barTip("heating_cooling_primary_energy_kwh_m2_yr"), en ? /Heating .*cooling/ : /供暖 .*制冷/);
+    assert.match(barTip("hp_peak_kw"), en ? /dwelling.*building.*EV/ : /每户.*每栋.*EV/);
+    assert.match(barTip("annual_pv_demand_ratio"), /C\/G/);
+    assert.equal(optionCount("tech-ctx-left"), 4);
+    assert.equal(optionCount("tech-ctx-right"), 4);
+    const bars = findAll(get("#tech-bars"), "svg");
+    assert.equal(bars.length, 2);
+    for (const svg of bars) {
+      assert.equal(svg.attrs.viewBox, "0 0 650 280");
+      assert.equal(findAll(svg, "text").filter((n) => n.className === "bar-value").length, 14);
+      assert.ok(marks(svg, "line").some((n) => n.attrs["data-dr-divider"] === "4"));
+      for (const color of ["#66788b", "#0b6e72"]) assert.equal(findAll(svg, "rect").filter((n) => n.attrs.fill === color).length, 7);
+    }
+    const ticks = (svg) => marks(svg, "text").filter((n) => n.attrs["data-tick"]).map((n) => n.textContent);
+    assert.deepEqual(ticks(bars[0]), ticks(bars[1]));
+    assert.equal(get("#tech-metrics").children.length, 8);
+    for (const btn of get("#tech-metrics").children) {
+      btn.events.click();
+      const maps = canvases("tech-maps");
+      oneDomain(maps, 4);
+      assert.ok(maps.every((m) => m.attrs["data-map-metric"] === btn.dataset.value && m.events.pointermove));
+    }
+    if (en) noHan();
+  }
+  assert.deepEqual([...portal.contexts], ["1pct_routine", "2pct_wfh"]);
+  change("tech-ctx-left", "2pct_routine");
+  swap("tech-ctx-swap");
+  assert.deepEqual(get("#tech-bars").children.map((n) => n.dataset.scenarios),
+    ["2pct_te_wfh 2pct_m1m2m3_wfh", "2pct_te_routine 2pct_m1m2m3_routine"]);
+  assert.equal(requests.length, 2);
+});
+""", portal=True)
+
+
+def test_portal_all_pairs_and_fixed_legacy(node, built_portal):
+    run_study_harness(node, built_portal, _PORTAL_HARNESS + r"""
+test(async () => {
+  await loaded();
+  const ids = state.core.scenario_order;
+  const fixed = state.core.legacy_pair;
+  assert.deepEqual([...portal.pair], fixed);
+  assert.equal(optionCount("po-pair-a"), 8);
+  assert.equal(optionCount("po-pair-b"), 8);
+  let count = 0;
+  for (let i = 0; i < ids.length; i++) for (let j = i+1; j < ids.length; j++) {
+    if (portal.pair[1] === ids[i]) swap("po-pair-swap");
+    change("po-pair-a", ids[i]);
+    change("po-pair-b", ids[j]);
+    for (const pair of [[ids[i], ids[j]], [ids[j], ids[i]]]) {
+      if (pair[0] === ids[j]) swap("po-pair-swap");
+      assert.deepEqual([...portal.pair], pair);
+      assert.ok(get("#po-pair-a").innerHTML.includes('value="' + pair[1] + '" disabled'));
+      assert.ok(get("#po-pair-b").innerHTML.includes('value="' + pair[0] + '" disabled'));
+      for (const key of ["banner", "monthly", "pv", "comfort", "maps", "location"])
+        assert.deepEqual(idsIn("po-comparison-" + key), pair, key);
+      assert.deepEqual(idsIn("po-comparison-diurnal-rows"), [...pair, ...pair, ...pair]);
+      const expectedWeather = pair.map((id) => id.startsWith("1") ? "洛桑机场 TMYx" : "按 CH2025 GWL 2.5（Pully）调整的洛桑机场 TMYx");
+      assert.ok(get("#po-comparison-weather").textContent.includes("情景 A 气象数据为 " + expectedWeather[0] + "，情景 B 为 " + expectedWeather[1]));
+      for (const id of pair) {
+        const data = state.core.scenarios[id];
+        assert.ok(get("#po-comparison-annual").innerHTML.includes(data.short_zh));
+        assert.ok(get("#po-comparison-annual").innerHTML.includes((data.summary.annual_baseline.total.total_electric_mwh_e / 1000).toFixed(1)));
+      }
+      oneDomain(canvases("po-comparison-maps"), 2);
+      count++;
+    }
+  }
+  assert.equal(count, 56);
+  for (const en of [false, true]) {
+    if (en) languages[1].events.click();
+    for (const prefix of ["po-", ""]) {
+      clickTab(prefix ? "project-overview" : "overview");
+      assert.deepEqual(idsIn(prefix + "comparison-banner"), prefix ? [...portal.pair] : fixed);
+      for (const week of ["winter", "spring", "summer"]) {
+        click(prefix + "comparison-season-tabs", week);
+        const temp = get("#" + prefix + "comparison-diurnal-rows").children[2];
+        const legend = legendText(temp.children.at(-1));
+        assert.ok(legend.includes(week === "summer" ?
+          (en ? "District-heated buildings (no cooling)" : "区域供热建筑均温（无制冷）") :
+          (en ? "District-heated buildings (staggered case)" : "区域供热建筑均温（2h 错峰）")));
+        for (const svg of findAll(temp.children[1], "svg")) {
+          assert.deepEqual(marks(svg, "polyline").map((n) => n.attrs.stroke), ["#5a6f72","#0b6e72","#b87a1c"]);
+        }
+      }
+      for (const btn of buttons(prefix + "comparison-map-tabs")) {
+        btn.events.click();
+        const maps = canvases(prefix + "comparison-maps");
+        oneDomain(maps, 2);
+        assert.ok(maps.every((m) => m.attrs["data-map-metric"] === btn.dataset.value));
+      }
+      assert.equal(get("#global-controls").hidden, true);
+      if (en) noHan();
+    }
+  }
+  assert.equal(requests.length, 2);
+});
+""", portal=True)
+
+
+def test_portal_dual_spatial_hit_testing_and_scenario_drilldown(node, built_portal):
+    run_study_harness(node, built_portal, _PORTAL_HARNESS + r"""
+test(async () => {
+  await loaded();
+  clickTab("spatial");
+  assert.equal(get("#global-controls").hidden, true);
+  assert.equal(optionCount("ctrl-spatial-a"), 8);
+  assert.equal(optionCount("ctrl-spatial-b"), 8);
+  assert.deepEqual([...portal.mapPair], state.core.legacy_pair);
+  change("ctrl-spatial-a", "1pct_te_routine");
+  swap("ctrl-spatial-swap");
+  assert.deepEqual([...portal.mapPair], ["2pct_m1m2m3_wfh", "1pct_te_routine"]);
+  const [a, b] = portal.mapPair.map(getSpatialGrids);
+  const index = new Map(b.map((g) => [cellKey(g), g]));
+  const grids = [...a, ...b];
+  const xs = portal.spatial.geo.grid_x, ys = portal.spatial.geo.grid_y;
+  const nx = Math.max(...xs) - Math.min(...xs) + 1, ny = Math.max(...ys) - Math.min(...ys) + 1;
+  const pointer = (g) => {
+    const px = Math.min((640 - 56) / nx, (244 - 74) / ny);
+    return {clientX: (640 - nx * px)/2 + (g.grid_x - Math.min(...xs) + .5)*px,
+      clientY: (244 - ny * px)/2 - 4 + (Math.max(...ys) - g.grid_y + .5)*px};
+  };
+  const maps = () => [...canvases("spatial-a"), ...canvases("spatial-b")];
+  const cell = a.find((g) => index.has(cellKey(g)) && g.hp_share !== index.get(cellKey(g)).hp_share);
+  const sidebar = get("#dual-cell");
+  for (const canvas of maps()) {
+    canvas.events.pointermove(pointer(cell));
+    assert.ok(maps().every((map) => map.dataset.hovered === cellKey(cell)));
+    canvas.events.pointerleave();
+    assert.ok(maps().every((map) => !map.dataset.hovered));
+    canvas.events.click(pointer(cell));
+    assert.equal(sidebar.dataset.cell, cellKey(cell));
+    assert.ok(maps().every((map) => map.dataset.pinned === cellKey(cell)));
+  }
+  languages[1].events.click();
+  const delta = (index.get(cellKey(cell)).hp_share * 100 - cell.hp_share * 100);
+  assert.ok(sidebar.innerHTML.includes((delta >= 0 ? "+" : "") + delta.toFixed(2) + " pp"));
+  assert.match(sidebar.innerHTML, /Δ \(B − A\).*Buildings.*Dwellings.*Renovation.*Sampled.*Fallback/s);
+  assert.equal(Object.keys(spatialSpecs()).length, 12);
+  for (const [key, spec] of Object.entries(spatialSpecs())) {
+    change("ctrl-spatial-layer", key);
+    oneDomain(maps(), 2);
+    const values = grids.map(spec.get).sort((x, y) => x-y);
+    const domain = key.endsWith("_share") ? [0,100] : [Math.min(0, values[0]), values[Math.floor(values.length * .96)]];
+    assert.deepEqual(maps()[0].attrs["data-domain"].split(",").map(Number), domain);
+    assert.ok(maps().every((map) => map.dataset.pinned === cellKey(cell)));
+    assert.equal(sidebar.dataset.cell, cellKey(cell));
+  }
+  const absent = a.find((g) => !index.has(cellKey(g)));
+  maps()[0].events.click(pointer(absent));
+  assert.match(sidebar.innerHTML, /No stock in this scenario.*Δ \(B − A\)<\/dt><dd>—/s);
+  for (const control of ["boundaries", "sampled-only"])
+    get("#ctrl-spatial-" + control).events.change({target: {checked: control === "sampled-only"}});
+  const target = state.core.scenarios[portal.mapPair[1]].inspector_egids[0];
+  const selected = b.find((g) => g.sampled_egids.includes(target));
+  maps()[1].events.click(pointer(selected));
+  assert.equal(requests.length, 2);
+  const link = findAll(sidebar, "button").find((btn) => btn.dataset.scenario === portal.mapPair[1] && btn.dataset.egid === target);
+  link.events.click();
+  await settle();
+  assert.equal(state.layer, "inspector");
+  assert.equal(state.scenario, portal.mapPair[1]);
+  assert.equal(get("#ctrl-scenario").value, state.scenario);
+  assert.equal(state.inspectorRecord.meta.egid, target);
+  assert.equal(requests.at(-1), state.core.scenarios[state.scenario].inspectors_dir + "/" + target + ".json");
+  noHan();
+});
+""", portal=True)
+
+
+def test_portal_lazy_loading_races_and_all_english_tabs(node, built_portal):
+    run_study_harness(node, built_portal, _PORTAL_HARNESS + r"""
+test(async () => {
+  await loaded();
+  const entries = state.core.scenarios, ids = state.core.scenario_order;
+  const [s1, s2] = state.core.legacy_pair;
+  const file = respond;
+  let releaseDetail;
+  respond = (url) => url === entries[s1].detail_url ? new Promise((resolve) => { releaseDetail = resolve; }) : file(url);
+  clickTab("summary");
+  assert.equal(optionCount("ctrl-scenario"), 8);
+  await change("ctrl-scenario", "2pct_wfh");
+  assert.equal(state.scenario, s2);
+  const summary = get("#overview-kpis").innerHTML;
+  releaseDetail(await file(entries[s1].detail_url));
+  await settle();
+  assert.equal(get("#overview-kpis").innerHTML, summary);
+  await change("ctrl-scenario", "1pct_base");
+  assert.equal(state.scenario, s1);
+  assert.notEqual(get("#overview-kpis").innerHTML, summary);
+
+  // Both real rosters include this EGID. Delay A until B has rendered.
+  const egid = entries[s1].inspector_egids.find((id) => entries[s2].inspector_egids.includes(id));
+  assert.ok(egid);
+  const delayed = entries[s1].inspectors_dir + "/" + egid + ".json";
+  let release;
+  respond = (url) => url === delayed ? new Promise((resolve) => { release = resolve; }) : file(url);
+  clickTab("inspector");
+  const first = loadAndRenderInspector(egid);
+  await change("ctrl-scenario", s2);
+  await loadAndRenderInspector(egid);
+  const record = state.inspectorRecord;
+  assert.equal(record, state.inspCache.get(s2 + ":" + egid));
+  release(await file(delayed));
+  await first;
+  assert.equal(state.inspectorRecord, record);
+  assert.notEqual(state.inspCache.get(s1 + ":" + egid), record);
+  assert.equal(requests.filter((url) => url === delayed).length, 1);
+  assert.ok(!requests.includes(state.core.methods_url) && !requests.includes(state.core.validation_url));
+  for (const tab of tabs) {
+    clickTab(tab.dataset.layer);
+    await settle();
+  }
+  languages[1].events.click();
+  await settle();
+  noHan();
+  for (const tab of tabs) {
+    const layer = tab.dataset.layer;
+    clickTab(layer);
+    await settle();
+    assert.equal(state.layer, layer);
+    assert.equal(get("#layer-" + layer).hidden, false);
+    const detail = ["summary", "temporal", "inspector"].includes(layer);
+    assert.equal(get("#global-controls").hidden, !detail);
+    if (detail) for (const id of ids) {
+      await change("ctrl-scenario", id);
+      await settle();
+      assert.equal(state.scenario, id);
+      assert.equal(state.buildingsByEgid.size, entries[id].summary.meta.sample_buildings);
+      if (layer === "inspector") {
+        assert.equal(state.inspectorRecord, state.inspCache.get(id + ":" + state.inspEgid));
+        assert.ok(get("#inspector-count").textContent.includes(String(entries[id].inspector_egids.length)));
+      }
+      noHan();
+    }
+    noHan();
+  }
+  for (const url of [state.core.methods_url, state.core.validation_url, ...ids.map((id) => entries[id].detail_url)])
+    assert.equal(requests.filter((path) => path === url).length, 1, url);
+});
+""", portal=True)
