@@ -504,6 +504,28 @@ class DashboardMarkup(HTMLParser):
             self.untranslated.append(data)
 
 
+def test_project_chapter_order_and_sticky_controls():
+    html = (dash.ASSETS_DIR / "index.html").read_text()
+    overview = html.split('id="layer-project-overview"', 1)[1].split('id="metric-popover"', 1)[0]
+    assert overview.index('id="po-intro"') < overview.index('id="po-tree"') < overview.index('id="po-matrix"')
+    assert "project-factors" not in overview
+    chapters = re.findall(r'<section class="po-chapter" id="([^"]+)".*?>(.*?)</section>', overview, re.S)
+    assert [key for key, _ in chapters] == ["po-technology", "po-energy", "po-water"]
+    assert overview.index('id="po-matrix"') < overview.index('id="po-technology"')
+    for (_, chapter), (title, left, swap, right, body) in zip(chapters, [
+        ("Technology Diffusion", "tech-ctx-left", "tech-ctx-swap", "tech-ctx-right", "tech-maps"),
+        ("Energy System &amp; Demand Response", "po-pair-a", "po-pair-swap", "po-pair-b", "po-cards"),
+        ("Water System", "water-pair-a", "water-pair-swap", "water-pair-b", "water-summary"),
+    ], strict=True):
+        header, content = chapter.split("</header>")
+        assert '<header class="chapter-sticky-bar">' in header and 'class="chapter-number"' in header
+        assert "<h2 " in header and title in header and f'id="{body}"' in content
+        assert re.findall(r'<(?:select|button) [^>]*?id="([^"]+)"', header) == [left, swap, right]
+    css = (dash.ASSETS_DIR / "styles.css").read_text()
+    bar = re.search(r"\.chapter-sticky-bar\s*\{([^}]+)", css)[1]
+    assert "position: sticky" in bar and "top: var(--topbar-h, 112px)" in bar and "z-index: 20" in bar
+
+
 def test_bilingual_dashboard_assets():
     assets = DashboardMarkup()
     assets.feed((dash.ASSETS_DIR / "index.html").read_text(encoding="utf-8"))
@@ -563,7 +585,7 @@ class Element {
     this.children = [];
     this.attrs = {};
     this.dataset = {};
-    this.style = {};
+    this.style = {setProperty(name, value) { this[name] = value; }};
     this.events = {};
     this.clientWidth = 640;
     this.clientHeight = 244;
@@ -873,11 +895,18 @@ def test_m3_control_and_staggered_table_copy():
         assert all(token in string for token in ("wₕ = 1/πₕ", "480", "32,145", "151,291", "147,128", "250 m"))
 
 
-@pytest.fixture
-def built_dashboard():
-    output = dash.REPO_ROOT / dash.DEFAULT_OUTPUT
-    if not (output / "data" / "core.json").is_file():
-        pytest.skip("Run the regional dashboard build to generate the production comparison data")
+@pytest.fixture(scope="module")
+def built_dashboard(tmp_path_factory):
+    # Either published directory may hold schema v2. Exercise the legacy builder
+    # in isolation, including its writes to the input directory's diagrams folder.
+    source = dash.REPO_ROOT / dash.DEFAULT_INPUT
+    if not source.is_file():
+        pytest.skip("Requires the local frozen study")
+    study = tmp_path_factory.mktemp("legacy-study")
+    for name in (source.name, "scenario_2pct_wfh", "validation_report.json", "baseline_ablation.json"):
+        (study / name).symlink_to(source.parent / name)
+    output = study / "dashboard"
+    dash.build_dashboard(study / source.name, output)
     return output
 
 
@@ -952,6 +981,7 @@ const layers = tabs.map((tab) => {
   return node;
 });
 const windowEvents = {};
+get(".topbar").offsetHeight = 117;
 get("#flt-search").value = "";
 const select = get("#ctrl-thermal-layer");
 select.selectedOptions = [{textContent: "H/A"}];
@@ -990,6 +1020,9 @@ const sandbox = {document, URL, fetch: (url) => {
   return respond(url);
 }, window: {
   location: {href: "http://localhost/?lang=zh"}, history: {replaceState: () => {}}, scrollTo: () => {},
+  innerWidth: 1440, innerHeight: 900,
+  matchMedia: () => ({addEventListener: (_, callback) => { windowEvents.treeResize = callback; }}),
+  ResizeObserver: class { constructor(callback) { windowEvents.resizeHeader = callback; } observe() {} },
   addEventListener: (name, handler) => { windowEvents[name] = handler; },
 }};
 vm.runInNewContext(source, sandbox);
@@ -2003,8 +2036,26 @@ async function exercise(frame, width) {
       check(sameRow(quadrants[0], quadrants[1]) === (width >= 1280), "Quadrant layout " + context);
       const charts = quadrants[0].querySelectorAll(".matrix-chart");
       check(sameRow(charts[0], charts[1]) === (width >= 600), "Chart layout " + context);
-      const water = doc.querySelector("#po-water");
-      check(water.textContent.includes(lang === "en" ? "Water System Module (Pending Integration)" : "水系统模块（待数据接入）"), "Water " + context);
+      const overview = doc.querySelector("#layer-project-overview");
+      check(!/\bEV\b|电动汽车|kWh\/15 min|×10³ kW|m³\/event/.test(overview.textContent), "Obsolete copy " + context);
+      const tree = overview.querySelector("#po-intro svg.scenario-tree");
+      check(tree && fits(tree.getBoundingClientRect(), overview.querySelector("#po-intro").getBoundingClientRect()), "Tree " + context);
+      for (const svg of overview.querySelectorAll("#po-intro svg, .matrix-chart svg")) {
+        const labels = [...svg.querySelectorAll("text")];
+        labels.forEach((label, i) => {
+          const box = label.getBoundingClientRect();
+          check(fits(box, svg.getBoundingClientRect()), `Clipped ${label.textContent} at ${context}`);
+          check(labels.slice(0, i).every((other) => !intersect(box, other.getBoundingClientRect())),
+            `Overlap ${label.textContent} at ${context}`);
+        });
+      }
+      for (const bar of overview.querySelectorAll(".chapter-sticky-bar")) {
+        const style = frame.contentWindow.getComputedStyle(bar);
+        check(style.position === "sticky" && parseFloat(style.top) === doc.querySelector(".topbar").offsetHeight, "Sticky offset " + context);
+        check(bar.querySelectorAll("select").length === 2 && bar.querySelector("h2"), "Sticky controls " + context);
+        if (width >= 1280) check(bar.offsetHeight <= 86, "Tall chapter header " + context);
+      }
+      check(doc.querySelector("#po-water").textContent.includes(lang === "en" ? "Water System" : "水系统分析"), "Water " + context);
       const help = doc.querySelector(".metric-help-btn");
       help.focus();
       const popover = doc.querySelector("#metric-popover");
@@ -2182,7 +2233,36 @@ test(async () => {
   for (const en of [false, true]) {
     if (en) languages[1].events.click();
     const copy = translatedText.map((n) => n.textContent).join(" ");
-    assert.ok(copy.includes(en ? "Water System Module (Pending Integration)" : "水系统模块（待数据接入）"));
+    assert.ok(copy.includes(en ? "Water System" : "水系统分析"));
+    assert.equal(document.documentElement.style["--topbar-h"], "117px");
+    get(".topbar").offsetHeight = 146;
+    windowEvents.resizeHeader();
+    assert.equal(document.documentElement.style["--topbar-h"], "146px");
+    get(".topbar").offsetHeight = 117;
+    windowEvents.resizeHeader();
+    for (const width of [375, 1440]) {
+      sandbox.window.innerWidth = width;
+      windowEvents.treeResize();
+      const tree = chart("po-tree");
+      assert.equal(tree.className, "scenario-tree");
+      const labels = marks(tree, "text").map((n) => n.textContent);
+      for (const label of en ? ["Lausanne 2050 Scenarios", "Stage 1 · Climate & Growth (×2)", "Stage 2 · Tech Diffusion (×2)",
+        "Stage 3 · Occupancy (×2)", "8 Scenarios", "2% Worst-case (CH2025 GWL 2.5)", "1% BAU (TMYx)",
+        "Purely Techno-Economic (TE)", "Socio-Technical (M1+M2+M3)", "Routine Occupancy", "Expanded WFH",
+        "… same branching (×4 scenarios)", "… same split (×2 scenarios)"] :
+        ["洛桑 2050 情景体系", "第 1 层 · 气候与人口 (×2)", "第 2 层 · 技术扩散 (×2)", "第 3 层 · 居民作息 (×2)",
+        "共 8 种情景", "2% 最坏情景（CH2025 GWL 2.5）", "1% 照常发展（TMYx）", "纯经济性技术扩散 (TE)",
+        "综合社会经济效应 (M1+M2+M3)", "常规作息", "扩大居家办公 (WFH)", "…… 同上分岔（×4 情景）", "…… 同上分岔（×2 情景）"])
+        assert.ok(labels.includes(label), label);
+      assert.deepEqual(marks(tree, "circle").map((n) => n.attrs.fill), ["#0b6e72", "#40648c"]);
+      assert.ok(marks(tree, "path").some((n) => n.attrs["stroke-dasharray"] === "4 4"));
+    }
+    const matrix = get("#po-matrix");
+    const matrixText = descendants(matrix).map((n) => n.textContent).join(" ");
+    for (const token of ["↑ 2%", "↓ 1%", en ? "← Purely Techno-Economic (TE)" : "← 纯经济性技术扩散 (TE)", "(M1+M2+M3) →"])
+      assert.ok(matrixText.includes(token), token);
+    assert.ok(matrix.querySelector(".matrix-vertical") && matrix.querySelector(".matrix-origin"));
+    assert.equal(descendants(matrix).filter((n) => n.className === "quadrant-heading").length, 4);
     assert.ok(copy.includes(en ? "Placeholder · Pending" : "Placeholder · 待接入"));
     assert.match(copy, en ? /domestic water consumption.*water reuse.*runoff.*flood risk/i : /生活用水量.*水回用率.*径流量.*内涝风险/);
     const quadrants = get("#po-matrix").children.filter((n) => n.className === "quadrant");
@@ -2193,10 +2273,30 @@ test(async () => {
       assert.equal(new Set(charts.map((row) => row[i].dataset.domain)).size, 1);
       for (const row of charts) {
         const svg = findAll(row[i], "svg")[0];
-        assert.equal(svg.attrs.viewBox, i % 2 ? "0 0 212 150" : "0 0 376 150");
+        const texts = marks(svg, "text");
+        const values = texts.filter((n) => n.className === "bar-value");
+        const units = texts.filter((n) => n.className === "metric-unit");
+        const expected = [[en ? "kWh/m²·yr" : "kWh/m²·年", "MW", "MW"], [en ? "L/cap·d" : "L/人·日"],
+          ["%", "%"], ["%"], ["MWh/h", "MWh/h", "%", "%"], ["m³", "m"]][i];
+        assert.deepEqual(units.map((n) => n.textContent), expected.map((unit) => "(" + unit + ")"));
+        const split = [1, -1, -1, -1, 2, 1][i];
+        assert.equal(marks(svg, "line").filter((n) => n.className === "matrix-divider" && n.attrs["stroke-dasharray"]).length, +(split > 0));
+        units.forEach((n, j) => assert.equal(n.attrs.fill, split > 0 && j >= split ? "#906225" : "#354b4d"));
         const bars = marks(svg, "rect").filter((r) => r.attrs["data-scenario"]);
         assert.equal(bars.length, [6, 2, 4, 2, 8, 4][i]);
         assert.ok(bars.every((r) => r.attrs["data-metric"] !== "ev_peak_kw"));
+        assert.equal(values.length, i % 2 ? bars.length / 2 : bars.length);
+        bars.forEach((bar, j) => {
+          const key = bar.attrs["data-metric"], value = +bar.attrs["data-value"];
+          const label = values[i % 2 ? Math.floor(j / 2) : j];
+          const kpis = state.core.scenarios[bar.attrs["data-scenario"]].kpis;
+          if (key.endsWith("_peak_kw")) close(value, kpis[key] / 1000);
+          if (key.endsWith("_mwh_per_h")) close(value, kpis[key.replace("mwh_per_h", "kwh_per_step")] * 4 / 1000);
+          assert.equal(label.textContent, value.toFixed(key === "flood_depth_m" ? 2 : i % 2 || value >= 100 ? 0 : 1));
+          assert.ok(+label.attrs.y < +bar.attrs.y && +label.attrs.y > 14);
+          if (!(i % 2)) close(+label.attrs.x, +bar.attrs.x + bar.attrs.width / 2);
+          assert.equal(units[Math.floor(j / 2)].attrs["data-metric"], key);
+        });
         if (i % 2) {
           assert.equal(findAll(svg, "pattern").length, 1);
           assert.equal(descendants(row[i]).find((n) => n.className === "placeholder").textContent,
@@ -2222,15 +2322,22 @@ test(async () => {
       }
     }
     const definitions = get("#po-definitions").innerHTML;
-    for (const item of Object.values(defs)) assert.ok(definitions.includes(item[en ? "definition_en" : "definition_zh"]));
+    for (const [key, item] of Object.entries(defs)) {
+      const visible = key !== "ev_peak_kw" && !key.endsWith("_flexibility_kwh_per_step");
+      assert.equal(definitions.includes(item[en ? "definition_en" : "definition_zh"]), visible, key);
+    }
+    assert.doesNotMatch([copy, definitions, matrixText, get("#po-exclusions").textContent].join(" "),
+      /\bEV\b|电动汽车|kWh\/15 min|×10³ kW|m³\/event/);
+    assert.ok(definitions.includes("1 MW = 1,000 kW") && definitions.includes(en ? "35 h" : "35 小时"));
     for (const value of Object.values(state.core.primary_energy_profile.factors)) assert.ok(definitions.includes(String(value)));
-    assert.match(get("#po-exclusions").textContent, en ? /EV not modeled/ : /EV 暂未建模/);
+    assert.equal(get("#po-exclusions").textContent, state.core.water[en ? "note_en" : "note_zh"]);
     const barTip = (key) => {
       findAll(quadrants[0], "rect").find((n) => n.attrs["data-metric"] === key).events.pointerenter();
       return get("#metric-popover").innerHTML;
     };
     assert.match(barTip("heating_cooling_primary_energy_kwh_m2_yr"), en ? /Heating .*cooling/ : /供暖 .*制冷/);
-    assert.match(barTip("hp_peak_kw"), en ? /dwelling.*building.*EV/ : /每户.*每栋.*EV/);
+    assert.match(barTip("hp_peak_kw"), en ? /MW.*dwelling.*building/ : /MW.*每户.*每栋/);
+    assert.doesNotMatch(barTip("hp_peak_kw"), /EV|电动汽车/);
     assert.match(barTip("annual_pv_demand_ratio"), /C\/G/);
     assert.equal(optionCount("tech-ctx-left"), 4);
     assert.equal(optionCount("tech-ctx-right"), 4);
@@ -2272,6 +2379,13 @@ test(async () => {
   assert.deepEqual([...portal.pair], fixed);
   assert.equal(optionCount("po-pair-a"), 8);
   assert.equal(optionCount("po-pair-b"), 8);
+  for (const id of ["water-pair-a", "water-pair-b"]) assert.equal(optionCount(id), 8);
+  assert.deepEqual(idsIn("water-summary"), fixed);
+  change("water-pair-a", ids[0]);
+  change("water-pair-b", ids[1]);
+  swap("water-pair-swap");
+  assert.deepEqual(idsIn("water-summary"), [ids[1], ids[0]]);
+  assert.deepEqual([...portal.pair], fixed);
   let count = 0;
   for (let i = 0; i < ids.length; i++) for (let j = i+1; j < ids.length; j++) {
     if (portal.pair[1] === ids[i]) swap("po-pair-swap");

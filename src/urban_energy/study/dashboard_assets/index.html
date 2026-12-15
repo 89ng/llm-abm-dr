@@ -78,10 +78,10 @@
     <div id="scenario-status" class="loading-banner" role="status" hidden></div>
 
     <section id="layer-project-overview" class="layer active" hidden role="tabpanel" aria-label="项目总览" data-i18n-aria="Project Overview">
-      <article class="card project-intro">
+      <article class="card project-intro" id="po-intro">
         <div class="card-head"><h2 data-i18n="Lausanne 2050 · Eight residential futures">洛桑 2050 · 八种住宅发展情景</h2></div>
         <p data-i18n="How do climate, technology and time spent at home shape demand, reliance on external supply and resilience? We compare eight scenarios by combining two choices on each of three dimensions (2 × 2 × 2).">气候、技术扩散和居民在家时间如何影响住宅能耗、对外部供应的依赖和系统韧性？研究将三个维度各自的两种设定组合成八个情景（2 × 2 × 2）。</p>
-        <div class="project-factors" id="po-factors"></div>
+        <div id="po-tree"></div>
         <p class="comparison-note" id="po-exclusions"></p>
         <details class="v1-drawer"><summary data-i18n="Metric definitions, formulas and primary energy factors">指标定义、计算公式与一次能源系数</summary>
           <div id="po-definitions"></div>
@@ -98,35 +98,65 @@
         </div>
         <div class="matrix" id="po-matrix"></div>
       </article>
-      <div class="po-comparisons">
-        <div class="pair-controls" id="po-pair">
-          <label><span data-i18n="Scenario A">情景 A</span><select class="compact-select" id="po-pair-a"></select></label>
-          <button type="button" id="po-pair-swap" aria-label="交换情景" data-i18n-aria="Swap scenarios">⇄</button>
-          <label><span data-i18n="Scenario B">情景 B</span><select class="compact-select" id="po-pair-b"></select></label>
-        </div>
+      <section class="po-chapter" id="po-technology" aria-labelledby="technology-title">
+        <header class="chapter-sticky-bar">
+          <div class="chapter-title">
+            <span class="chapter-number" data-i18n="Chapter 1">01</span>
+            <h2 id="technology-title" data-i18n="Technology Diffusion · TE vs. M1+M2+M3">技术扩散对比 · TE 与 M1+M2+M3</h2>
+          </div>
+          <div class="pair-controls" id="tech-ctx">
+            <label><span data-i18n="Left context">左侧条件</span><select class="compact-select" id="tech-ctx-left"></select></label>
+            <button type="button" id="tech-ctx-swap" aria-label="交换条件" data-i18n-aria="Swap contexts">⇄</button>
+            <label><span data-i18n="Right context">右侧条件</span><select class="compact-select" id="tech-ctx-right"></select></label>
+          </div>
+        </header>
+        <article class="card comparison-section">
+          <div class="legend-row" id="tech-legend"></div>
+          <div class="tech-grid" id="tech-bars"></div>
+          <h3 data-i18n="Spatial distribution · 250 m cells">空间分布 · 250 米网格</h3>
+          <div id="tech-metrics" class="seg-ctrl comparison-map-tabs" role="group" aria-label="技术扩散图层" data-i18n-aria="Technology map layers"></div>
+          <div class="map-legend" id="tech-map-legend"></div>
+          <div class="tech-grid" id="tech-maps"></div>
+        </article>
+      </section>
+      <section class="po-chapter" id="po-energy" aria-labelledby="energy-title">
+        <header class="chapter-sticky-bar">
+          <div class="chapter-title">
+            <span class="chapter-number" data-i18n="Chapter 2">02</span>
+            <h2 id="energy-title" data-i18n="Energy System &amp; Demand Response">能源系统与需求响应结果</h2>
+          </div>
+          <div class="pair-controls" id="po-pair">
+            <label><span data-i18n="Scenario A">情景 A</span><select class="compact-select" id="po-pair-a"></select></label>
+            <button type="button" id="po-pair-swap" aria-label="交换情景" data-i18n-aria="Swap scenarios">⇄</button>
+            <label><span data-i18n="Scenario B">情景 B</span><select class="compact-select" id="po-pair-b"></select></label>
+          </div>
+        </header>
         <div id="po-cards"></div>
-      </div>
-      <article id="po-technology" class="card comparison-section">
-        <div class="card-head"><h2 data-i18n="Technology diffusion · TE vs. M1+M2+M3">技术扩散对比 · TE 与 M1+M2+M3</h2></div>
-        <div class="pair-controls">
-          <label><span data-i18n="Left context">左侧条件</span><select class="compact-select" id="tech-ctx-left"></select></label>
-          <button type="button" id="tech-ctx-swap" aria-label="交换条件" data-i18n-aria="Swap contexts">⇄</button>
-          <label><span data-i18n="Right context">右侧条件</span><select class="compact-select" id="tech-ctx-right"></select></label>
-        </div>
-        <div class="legend-row" id="tech-legend"></div>
-        <div class="tech-grid" id="tech-bars"></div>
-        <h3 data-i18n="Spatial distribution · 250 m cells">空间分布 · 250 米网格</h3>
-        <div id="tech-metrics" class="seg-ctrl comparison-map-tabs" role="group" aria-label="技术扩散图层" data-i18n-aria="Technology map layers"></div>
-        <div class="map-legend" id="tech-map-legend"></div>
-        <div class="tech-grid" id="tech-maps"></div>
-      </article>
-      <article class="card" id="po-water">
-        <div class="card-head"><h2 data-i18n="Water System Module (Pending Integration)">水系统模块（待数据接入）</h2>
-          <span class="placeholder" data-i18n="Placeholder · Pending">Placeholder · 待接入</span>
-        </div>
-        <p data-i18n="Planned indicators include domestic water consumption [L/(inhabitant·day)], water reuse [%], runoff [m³] and flood risk [water depth in m].">计划接入生活用水量 [L/(人·日)]、水回用率 [%]、径流量 [m³] 和内涝风险 [积水深度，m]。</p>
-        <div class="water-slot" data-i18n="Water charts and maps will appear here when results are available.">水系统模拟完成后，此处将展示相关图表和地图。</div>
-      </article>
+      </section>
+      <section class="po-chapter" id="po-water" aria-labelledby="water-title">
+        <header class="chapter-sticky-bar">
+          <div class="chapter-title">
+            <span class="chapter-number" data-i18n="Chapter 3">03</span>
+            <h2 id="water-title" data-i18n="Water System">水系统分析</h2>
+            <span class="placeholder" data-i18n="Placeholder · Pending Integration">Placeholder · 待接入</span>
+          </div>
+          <div class="pair-controls" id="water-pair">
+            <label><span data-i18n="Scenario A">情景 A</span><select class="compact-select" id="water-pair-a"></select></label>
+            <button type="button" id="water-pair-swap" aria-label="交换情景" data-i18n-aria="Swap scenarios">⇄</button>
+            <label><span data-i18n="Scenario B">情景 B</span><select class="compact-select" id="water-pair-b"></select></label>
+          </div>
+        </header>
+        <article class="card">
+          <div class="comparison-pair" id="water-summary" aria-live="polite"></div>
+          <p class="comparison-note" data-i18n="Once the water model is integrated, charts and maps will compare these four indicators.">水模型接入后，将通过图表和地图对比以下四项指标。</p>
+          <ul class="water-indicators">
+            <li data-i18n="Domestic water consumption (L/cap·d)">生活用水量（L/人·日）</li>
+            <li data-i18n="Water reuse (%)">水回用率（%）</li>
+            <li data-i18n="Runoff (m³)">径流量（m³）</li>
+            <li data-i18n="Flood risk (water depth in m)">内涝风险（积水深度，m）</li>
+          </ul>
+        </article>
+      </section>
     </section>
     <div id="metric-popover" role="tooltip" hidden></div>
     <section id="layer-overview" class="layer" role="tabpanel" aria-label="旧版总览" data-i18n-aria="Legacy Overview">

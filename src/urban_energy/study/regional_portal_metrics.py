@@ -25,8 +25,8 @@ PRIMARY_ENERGY_PROFILE = {
 }
 WATER = {
     "status": "placeholder", "badge": "Placeholder · 示意数据",
-    "note_en": "Uniform illustrations pending water-model results. Exclude from scenario rankings and changes.",
-    "note_zh": "各情景使用统一示意值，待水模型输出后更新。不用于情景排名或变化计算。",
+    "note_en": "All scenarios use the same illustrative water values until the water model is integrated.",
+    "note_zh": "水模型接入前，各情景的水系统指标暂用统一示意值。",
     "domestic_consumption_l_person_day": 140.0, "water_reuse_pct": 15.0,
     "runoff_m3_event": 625.0, "flood_depth_m": 0.10,
 }
@@ -51,15 +51,15 @@ METRIC_DEFINITIONS = {
     "ht_conditioned_era_m2": _metric("Conditioned area", "空调建筑面积", "m²",
         "Sum of sample conditioned areas times HT weights.", "样本空调建筑面积按 HT 权重加总。"),
     "domestic_peak_kw": _metric("Domestic peak", "住户用电峰值", "kWₑ",
-        "Maximum citywide non-HVAC power over the winter evaluation week, January 15–21.",
-        "冬季评估周（1 月 15–21 日）全市住宅非暖通用电的最大功率。"),
+        "Maximum citywide non-HVAC power over the winter evaluation week, January 15–21. 1 MW = 1,000 kW.",
+        "冬季评估周（1 月 15–21 日）全市住宅非暖通用电的最大功率。1 MW = 1,000 kW。"),
     "hp_peak_kw": _metric("Heat pump peak", "热泵用电峰值", "kWₑ",
-        "Maximum concurrent citywide heating and cooling electricity over the winter evaluation week.",
-        "冬季评估周全市热泵供暖与制冷用电同时功率之和的最大值。"),
+        "Maximum concurrent citywide heating and cooling electricity over the winter evaluation week. 1 MW = 1,000 kW.",
+        "冬季评估周全市热泵供暖与制冷用电同时功率之和的最大值。1 MW = 1,000 kW。"),
     "ev_peak_kw": _metric("EV charging", "电动汽车充电", "kWₑ",
         "EV charging is outside the simulation boundary and excluded from electricity and flexibility indicators.",
         "当前模型尚未模拟电动汽车充电，所有用电及灵活性指标均不包含 EV 负荷。"),
-    "annual_pv_demand_ratio": _metric("Self-consumption · annual volume", "年度光伏供需比", "%",
+    "annual_pv_demand_ratio": _metric("Annual PV/demand", "年度光伏供需比", "%",
         "Annual PV50 generation divided by annual gross residential electricity demand. "
         "This compares annual volumes without matching generation and demand in time. Values may exceed 100%.",
         "全年 PV50 发电量除以全年住宅总用电量。仅比较年度总量，不考虑发电与用电的时间匹配，结果可超过 100%。"),
@@ -69,11 +69,11 @@ METRIC_DEFINITIONS = {
         "每 15 分钟汇总整个住宅区域的光伏发电与用电需求，取两者较小值，全年累加后除以全年住宅总用电量。"),
     "regional_self_consumption": _metric("Regional self-consumption", "区域光伏自用率", "%",
         "Regional coincident PV absorption divided by annual PV50 generation.", "区域同时消纳的光伏电量除以全年 PV50 发电量。"),
-    "domestic_consumption_l_person_day": _metric("Domestic water", "生活用水量", "L/person·day",
+    "domestic_consumption_l_person_day": _metric("Domestic water", "生活用水量", "L/cap·d",
         "Illustrative domestic water volume divided by resident-days.", "示意生活用水量除以居民总人日数。"),
     "water_reuse_pct": _metric("Water reuse", "水回用率", "%",
         "Illustrative reused water divided by domestic water demand.", "示意回用水量占生活用水总需求的比例。"),
-    "runoff_m3_event": _metric("Runoff", "径流量", "m³/event",
+    "runoff_m3_event": _metric("Runoff", "径流量", "m³",
         "Illustration for one 250 m cell with 20 mm rainfall and a 0.5 runoff coefficient.",
         "以 250 米网格、20 毫米降雨和 0.5 径流系数计算的示意值。"),
     "flood_depth_m": _metric("Flood depth", "积水深度", "m",
@@ -87,6 +87,11 @@ for _peak in ("domestic_peak_kw", "hp_peak_kw"):
             f"Winter citywide {_base['label_en'].lower()} divided by the {_en} count.",
             f"冬季全市{_base['label_zh']}除以{_zh}。")
 for _season, _zh in (("winter", "冬季"), ("summer", "夏季")):
+    METRIC_DEFINITIONS[f"{_season}_flexibility_mwh_per_h"] = _metric(
+        f"{_season.title()} flexibility", f"{_zh}灵活性", "MWh/h",
+        "Mean hourly electricity reduction across 17:00–22:00 (weekly evening reduction ÷ 35 h, "
+        "numerically equal to mean shed power in MW).",
+        "晚间高峰（17–22 时）每小时平均可削减电量（周晚峰总削减量 ÷ 35 小时），数值上等同于平均削峰功率（MW）。")
     METRIC_DEFINITIONS[f"{_season}_flexibility_kwh_per_step"] = _metric(
         f"{_season.title()} flexibility", f"{_zh}灵活性", "kWh/15 min",
         f"Signed {_season} evening reduction with staggered 2h HP control and wet shifting, "
@@ -155,6 +160,7 @@ def quadrant_kpis(bundle, sample_csv, stock):
     for season in ("winter", "summer"):
         shed = bundle["weeks"][season]["dr_potential"]["evening_total_shed_mwh"]
         result[f"{season}_flexibility_kwh_per_step"] = 1000 * shed / (7 * 5 * 4)
+        result[f"{season}_flexibility_mwh_per_h"] = shed / (7 * 5)
     for name in ("pv", "hp", "dh", "renovated", "lr", "hr"):
         suffix = "adoption_share" if name in ("pv", "hp", "dh") else "share"
         result[f"{name}_{suffix}"] = stock[f"{name}_n"] / n

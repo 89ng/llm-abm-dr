@@ -339,6 +339,7 @@
   const pairControls = [
     ["pair", "po-pair-a", "po-pair-b", "po-pair-swap", () => renderOverview(comparisonScope(true))],
     ["contexts", "tech-ctx-left", "tech-ctx-right", "tech-ctx-swap", () => renderTechnology()],
+    ["waterPair", "water-pair-a", "water-pair-b", "water-pair-swap", renderWater],
     ["mapPair", "ctrl-spatial-a", "ctrl-spatial-b", "ctrl-spatial-swap", () => renderSpatial()],
   ];
 
@@ -368,6 +369,7 @@
     document.documentElement.classList.add("portal");
     portal.pair = [...state.core.legacy_pair];
     portal.mapPair = [...portal.pair];
+    portal.waterPair = [...portal.pair];
     selectScenario(state.core.default_id);
     renderPortalControls();
     for (const [key, left, right, swap, render] of pairControls) {
@@ -388,8 +390,10 @@
     window.addEventListener("hashchange", route);
     setupMetricHelp();
     const header = $(".topbar");
-    const offset = () => { $("#po-pair").style.top = `${header.offsetHeight}px`; };
+    const offset = () => document.documentElement.style.setProperty("--topbar-h", `${header.offsetHeight}px`);
     if (window.ResizeObserver) new window.ResizeObserver(offset).observe(header);
+    else window.addEventListener("resize", offset);
+    window.matchMedia?.("(max-width: 959px)").addEventListener("change", renderScenarioTree);
     offset();
     loadResource("spatial");
     route();
@@ -767,7 +771,6 @@
   const diffusionLabel = (te) => te ? t("纯经济性技术扩散 (TE)", "Purely Techno-Economic (TE)")
     : t("综合社会经济效应 (M1+M2+M3)", "Socio-Technical (M1+M2+M3)");
   const occupancyLabel = (wfh) => wfh ? t("扩大居家办公", "Expanded WFH") : t("常规作息", "Routine occupancy");
-  const evNote = () => t("EV 暂未建模", "EV not modeled");
   const metric = (key) => state.core.metric_definitions[key];
   const metricName = (key) => localized(metric(key), "label");
 
@@ -778,8 +781,8 @@
       heating_primary_energy_kwh_m2_yr: `PEₕ = 1000 × (${f.electricity} E_HP + ${f.DistrictHeating} Q_DH + ${f.Gas} Q_gas + ${f.Oil} Q_oil + ${f.Wood} Q_wood) / A`,
       cooling_primary_energy_kwh_m2_yr: `PE꜀ = 1000 × ${f.electricity} E_cool / A`,
       ht_conditioned_era_m2: "A = Σ wᵢ Aᵢ",
-      domestic_peak_kw: "maxₜ P_non-HVAC(t)",
-      hp_peak_kw: "maxₜ [P_heat(t) + P_cool(t)]",
+      domestic_peak_kw: "maxₜ P_non-HVAC(t) / 1000",
+      hp_peak_kw: "maxₜ [P_heat(t) + P_cool(t)] / 1000",
       annual_pv_demand_ratio: "100 × G / D",
       regional_self_sufficiency: "100 × C / D",
       regional_self_consumption: "100 × C / G",
@@ -787,26 +790,100 @@
       water_reuse_pct: "100 × V_reused / V",
       runoff_m3_event: "0.020 × 0.5 × 250² = 625",
       flood_depth_m: "max h",
-      winter_flexibility_kwh_per_step: "1000 × ΔE_winter / 140",
-      summer_flexibility_kwh_per_step: "1000 × ΔE_summer / 140",
+      winter_flexibility_mwh_per_h: "ΔE_winter / 35",
+      summer_flexibility_mwh_per_h: "ΔE_summer / 35",
     })[key] ?? (key.endsWith("_share") ? `100 × N_${key.split("_")[0].toUpperCase()} / N`
       : key.includes("_per_") ? `P_${key.split("_")[0]} / ${key.endsWith("_dw") ? "Σ wᵢ nᵢ" : "N"}` : "");
   }
 
+  function metricUnit(key) {
+    if (key.endsWith("_peak_kw")) return "MW";
+    if (key.endsWith("_kwh_m2_yr")) return t("kWh/m²·年", "kWh/m²·yr");
+    if (key === "domestic_consumption_l_person_day") return t("L/人·日", "L/cap·d");
+    return metric(key).unit;
+  }
+
   function definition(key) {
     const item = metric(key);
-    return `<strong>${esc(metricName(key))} · ${esc(item.unit)}</strong>
+    return `<strong>${esc(metricName(key))} · ${esc(metricUnit(key))}</strong>
       <p>${esc(localized(item, "definition"))}</p><code>${esc(metricFormula(key))}</code>`;
+  }
+
+  function renderScenarioTree() {
+    const narrow = window.innerWidth < 960;
+    const root = t("洛桑 2050 情景体系", "Lausanne 2050 Scenarios");
+    const headings = [
+      t("第 1 层 · 气候与人口 (×2)", "Stage 1 · Climate & Growth (×2)"),
+      t("第 2 层 · 技术扩散 (×2)", "Stage 2 · Tech Diffusion (×2)"),
+      t("第 3 层 · 居民作息 (×2)", "Stage 3 · Occupancy (×2)"),
+      t("共 8 种情景", "8 Scenarios"),
+    ];
+    const high = t("2% 最坏情景（CH2025 GWL 2.5）", climateLabel(true));
+    const low = t("1% 照常发展（TMYx）", climateLabel(false));
+    const wfh = t("扩大居家办公 (WFH)", "Expanded WFH");
+    const routine = t("常规作息", "Routine Occupancy");
+    const four = t("…… 同上分岔（×4 情景）", "… same branching (×4 scenarios)");
+    const two = t("…… 同上分岔（×2 情景）", "… same split (×2 scenarios)");
+    const svg = svgEl("svg", { viewBox: narrow ? "0 0 350 478" : "0 0 1300 264",
+      class: "scenario-tree", role: "img", "aria-label": [root, ...headings].join(" · ") });
+    svg.appendChild(svgEl("desc", {}, [high, diffusionLabel(false), wfh, routine, diffusionLabel(true), two, low, four].join(" · ")));
+    const path = (d, dashed = false) => svg.appendChild(svgEl("path", { d, fill: "none",
+      stroke: "#8aa9a6", "stroke-width": 1.6, "stroke-dasharray": dashed ? "4 4" : "none" }));
+    const text = (x, y, label, cls) => svg.appendChild(svgEl("text", { x, y: y + 5,
+      class: cls, "text-anchor": "middle" }, label));
+    const node = (x, y, width, label, cls = "", dot = "") => {
+      const h = narrow ? 32 : 38;
+      svg.appendChild(svgEl("rect", { x, y: y - h / 2, width, height: h, rx: 7, class: "tree-node " + cls }));
+      if (dot) svg.appendChild(svgEl("circle", { cx: x + 20, cy: y, r: 5, fill: dot }));
+      text(x + width / 2 + (dot ? 6 : 0), y, label, "tree-label " + cls);
+    };
+    if (narrow) {
+      // Fold the same tree down the page, keeping the collapsed siblings on their own branches.
+      path("M12 34V385H24 M12 84H24 M36 100V308H48 M36 155H48 M60 171V267H72 M60 227H72");
+      path("M60 324V346H72 M36 401V423H48", true);
+      headings.forEach((label, i) => text([183, 195, 207, 175][i], [57, 125, 191, 462][i], label, "tree-stage"));
+      node(2, 18, 346, root, "tree-root");
+      node(24, 84, 324, high);
+      node(48, 155, 300, diffusionLabel(false));
+      node(72, 227, 276, wfh, "", "#0b6e72");
+      node(72, 267, 276, routine, "", "#40648c");
+      node(48, 308, 300, diffusionLabel(true));
+      node(72, 346, 276, two, "tree-same");
+      node(24, 385, 324, low);
+      node(48, 423, 300, four, "tree-same");
+    } else {
+      headings.forEach((label, i) => text([390, 713, 1025, 1232][i], 17, label, "tree-stage"));
+      path("M210 174H228V119H244 M228 174V229H244 M536 119H555V80H574 M555 119V158H574 M852 80H871V53H890 M871 80V107H890");
+      path("M852 158H890 M536 229H890", true);
+      node(2, 174, 208, root, "tree-root");
+      node(244, 119, 292, high);
+      node(244, 229, 292, low);
+      node(574, 80, 278, diffusionLabel(false));
+      node(574, 158, 278, diffusionLabel(true));
+      node(890, 53, 270, wfh, "", "#0b6e72");
+      node(890, 107, 270, routine, "", "#40648c");
+      node(890, 158, 270, two, "tree-same");
+      node(890, 229, 270, four, "tree-same");
+      [53, 107, 158, 229].forEach((y, i) => text(1232, y, ["1", "1", "2", "4"][i], "tree-count"));
+    }
+    $("#po-tree").replaceChildren(svg);
+  }
+
+  function renderWater() {
+    $("#water-summary").replaceChildren(...portal.waterPair.map((id, i) => {
+      const banner = element("div", "comparison-banner", (i ? "B" : "A") + " · " + scenarioLabel(id));
+      banner.dataset.scenario = i ? "b" : "a";
+      banner.dataset.scenarioId = id;
+      return banner;
+    }));
   }
 
   function renderProjectOverview() {
     const { primary_energy_profile: profile, water, metric_definitions: definitions } = state.core;
-    $("#po-factors").innerHTML = [
-      [t("气候与人口增长", "Climate and population growth"), climateLabel(false), climateLabel(true)],
-      [t("技术扩散", "Technology diffusion"), diffusionLabel(true), diffusionLabel(false)],
-      [t("居民作息", "Occupancy behaviour"), occupancyLabel(false), occupancyLabel(true)],
-    ].map(([title, a, b]) => `<div><strong>${title}</strong><p>${a}</p><p>${b}</p></div>`).join("");
-    $("#po-exclusions").textContent = `${evNote()} · ${localized(metric("ev_peak_kw"), "definition")} ${localized(water, "note")}`;
+    renderScenarioTree();
+    $("#po-exclusions").textContent = localized(water, "note");
+    const visibleMetrics = Object.keys(definitions).filter((key) =>
+      key !== "ev_peak_kw" && !key.endsWith("_flexibility_kwh_per_step"));
     const carriers = { electricity: t("电力", "Electricity"), DistrictHeating: t("区域供热", "District heat"),
       Gas: t("天然气", "Gas"), Oil: t("燃油", "Oil"), Wood: t("木材", "Wood") };
     $("#po-definitions").innerHTML = `
@@ -815,10 +892,11 @@
         `${carriers[carrier]} (${profile.ids[carrier]}) × ${factor}`).join(" · ")}</p>
       <p>${t("E 和 Q 以 MWh 计，P 以 kW 计。N 为建筑总数，w 为抽样权重。G 为全年发电量，D 为全年用电量，C 为每 15 分钟区域发电与用电较小值的全年总和。",
         "E and Q are in MWh and P in kW. N counts buildings and w denotes sampling weights. G is annual PV generation, D is annual demand and C sums the smaller of regional generation and demand in each 15-minute interval.")}</p>
-      <div class="definition-list">${Object.keys(definitions).map((key) => `<div>${definition(key)}</div>`).join("")}</div>`;
+      <div class="definition-list">${visibleMetrics.map((key) => `<div>${definition(key)}</div>`).join("")}</div>`;
     renderMatrix();
-    renderOverview(comparisonScope(true));
     renderTechnology();
+    renderOverview(comparisonScope(true));
+    renderWater();
   }
 
   function hideMetricHelp() {
@@ -858,25 +936,25 @@
   function matrixSpecs() {
     const m = (key, zh, en, scale = 1, axis = 0) => ({ key, label: t(zh, en), scale, axis });
     return [
-      { row: t("消耗", "Consumption"), units: ["kWh/m²·yr", "×10³ kWₑ"], floors: [125, 125], metrics: [
-        m("heating_cooling_primary_energy_kwh_m2_yr", "供暖与制冷|一次能源", "Heating +|cooling PE"),
+      { row: t("消耗", "Consumption"), floors: [125, 125], metrics: [
+        m("heating_cooling_primary_energy_kwh_m2_yr", "供暖制冷|一次能源", "Heating +|cooling PE"),
         m("domestic_peak_kw", "住户峰值", "Domestic|peak", 0.001, 1), m("hp_peak_kw", "热泵峰值", "HP peak", 0.001, 1),
       ] },
-      { water: true, units: ["L/person·day"], floors: [200], metrics: [
+      { water: true, floors: [200], metrics: [
         m("domestic_consumption_l_person_day", "生活用水量", "Domestic water"),
       ] },
-      { row: t("依赖度", "Dependency"), units: ["%"], floors: [100], metrics: [
-        m("annual_pv_demand_ratio", "年度光伏供需比", "Self-cons. (vol.)", 100),
+      { row: t("依赖度", "Dependency"), floors: [100], metrics: [
+        m("annual_pv_demand_ratio", "年度光伏供需比", "Annual PV/demand", 100),
         m("regional_self_sufficiency", "区域自给率", "Self-sufficiency", 100),
       ] },
-      { water: true, units: ["%"], floors: [100], metrics: [m("water_reuse_pct", "水回用率", "Water reuse")] },
-      { row: t("韧性", "Resilience"), units: ["kWh/15 min", "%"], floors: [3500, 100], metrics: [
-        m("winter_flexibility_kwh_per_step", "冬季灵活性", "Winter flex."),
-        m("summer_flexibility_kwh_per_step", "夏季灵活性", "Summer flex."),
+      { water: true, floors: [100], metrics: [m("water_reuse_pct", "水回用率", "Water reuse")] },
+      { row: t("韧性", "Resilience"), floors: [16, 100], metrics: [
+        m("winter_flexibility_mwh_per_h", "冬季灵活性", "Winter|flexibility"),
+        m("summer_flexibility_mwh_per_h", "夏季灵活性", "Summer|flexibility"),
         m("pv_adoption_share", "光伏普及率", "PV adoption", 100, 1),
         m("hp_adoption_share", "热泵普及率", "HP adoption", 100, 1),
       ] },
-      { water: true, units: ["m³/event", "m"], floors: [800, 0.2], metrics: [
+      { water: true, floors: [800, 0.2], metrics: [
         m("runoff_m3_event", "径流量", "Runoff"), m("flood_depth_m", "积水深度", "Flood depth", 1, 1),
       ] },
     ];
@@ -901,11 +979,11 @@
     const reading = `${esc(scenarioLabel(id))} · ${esc(metricName(m.key))} · ${fmt(matrixValue(id, m), 2)} ${unit}`;
     let extra = "";
     if (m.key === "heating_cooling_primary_energy_kwh_m2_yr") {
-      extra = t("供暖 {0}，制冷 {1} kWh/m²·yr", "Heating {0}, cooling {1} kWh/m²·yr",
+      extra = t("供暖 {0}，制冷 {1} kWh/m²·年", "Heating {0}, cooling {1} kWh/m²·yr",
         fmt(k.heating_primary_energy_kwh_m2_yr, 2), fmt(k.cooling_primary_energy_kwh_m2_yr, 2));
     } else if (m.key.endsWith("_peak_kw")) {
       extra = t("每户 {0} kW · 每栋 {1} kW", "{0} kW per dwelling · {1} kW per building",
-        fmt(k[`${m.key}_per_dw`], 3), fmt(k[`${m.key}_per_bldg`], 3)) + " · " + evNote();
+        fmt(k[`${m.key}_per_dw`], 3), fmt(k[`${m.key}_per_bldg`], 3));
     } else if (["regional_self_sufficiency", "annual_pv_demand_ratio"].includes(m.key)) {
       extra = `${metricName("regional_self_consumption")} (C/G) · ${fmtPct(k.regional_self_consumption, 2)}`;
     } else if (m.key in state.core.water) extra = localized(state.core.water, "note");
@@ -920,16 +998,18 @@
   }
 
   function matrixChart(spec, ids, index) {
-    const { water, units, metrics, domain } = spec;
-    const width = water ? 212 : 376, left = water ? 32 : 40, right = width - (water ? 32 : 38);
+    const { water, metrics, domain } = spec;
+    const units = domain.map((_, axis) => metricUnit(metrics.find((m) => m.axis === axis).key));
+    const colors = ["#354b4d", "#906225"];
+    const width = water ? 212 : 376, left = water ? 32 : 40, right = width - left;
+    const top = 38, bottom = 132, step = (right - left) / metrics.length;
     const chart = element("div", "matrix-chart");
     chart.dataset.chart = String(index);
     chart.dataset.domain = JSON.stringify(domain);
     const header = element("div", "matrix-head");
     header.appendChild(element("strong", "", water ? t("水", "Water") : `${spec.row} · ${t("能源", "Energy")}`));
     if (water) header.appendChild(element("span", "placeholder", t(state.core.water.badge, "Placeholder · Water")));
-    else if (index === 0) header.appendChild(element("span", "matrix-ev", evNote()));
-    const svg = svgEl("svg", { viewBox: `0 0 ${width} 150`, role: "group",
+    const svg = svgEl("svg", { viewBox: `0 0 ${width} 192`, role: "group",
       "aria-label": metrics.map((m) => metricName(m.key)).join(" · "), "data-domain": chart.dataset.domain });
     const hatch = `hatch-${ids[0]}-${index}`;
     if (water) {
@@ -941,37 +1021,50 @@
     }
     const y = (value, axis) => {
       const [min, max] = domain[axis];
-      return 108 - 85 * (value - min) / (max - min);
+      return bottom - (bottom - top) * (value - min) / (max - min);
     };
     for (let i = 0; i <= 4; i++) {
-      const cy = 108 - i * 85 / 4;
+      const cy = bottom - i * (bottom - top) / 4;
       svg.appendChild(svgEl("line", { x1: left, x2: right, y1: cy, y2: cy, stroke: i ? "#dfe9e6" : "#90a8a4" }));
       domain.forEach(([min, max], axis) => {
         const value = min + (max - min) * i / 4;
         svg.appendChild(svgEl("text", { x: axis ? right + 4 : left - 4, y: cy + 4,
-          "text-anchor": axis ? "start" : "end", fill: axis ? "#906225" : "#486062" }, String(+value.toFixed(3))));
+          "text-anchor": axis ? "start" : "end", fill: colors[axis] }, String(+value.toFixed(3))));
       });
     }
-    units.forEach((unit, i) => svg.appendChild(svgEl("text", { x: i ? width - 4 : 4, y: 12,
-      fill: i ? "#906225" : "#486062", "text-anchor": i ? "end" : "start" }, unit)));
+    units.forEach((unit, i) => svg.appendChild(svgEl("text", { x: i ? width - 4 : 4, y: 14,
+      fill: colors[i], "text-anchor": i ? "end" : "start" }, unit)));
+    const split = metrics.findIndex((m) => m.axis === 1);
+    if (split > 0) {
+      const x = left + step * split;
+      svg.appendChild(svgEl("line", { x1: x, x2: x, y1: top - 9, y2: 184, class: "matrix-divider",
+        stroke: "#aabbb8", "stroke-dasharray": "3 4" }));
+    }
     const help = element("div", "matrix-help");
-    help.style.marginInline = `${100 * left / width}% ${100 * (width - right) / width}%`;
+    help.style.marginInline = `${100 * left / width}%`;
     metrics.forEach((m, i) => {
-      const x = left + (right - left) * (i + 0.5) / metrics.length;
+      const x = left + step * (i + 0.5), unit = units[m.axis];
       ids.forEach((id, j) => {
-        const value = matrixValue(id, m), top = y(value, m.axis), zero = y(0, m.axis);
-        const bounds = { x: x + (j ? 2 : -19), y: Math.min(top, zero), width: 17, height: Math.abs(top - zero) };
+        const value = matrixValue(id, m), end = y(value, m.axis), zero = y(0, m.axis);
+        const center = x + (j ? 1 : -1) * (water ? 10 : 15);
+        const bounds = { x: center - 9, y: Math.min(end, zero), width: 18, height: Math.abs(end - zero) };
         const bar = svgEl("rect", { ...bounds, fill: j ? "#0b6e72" : "#40648c", opacity: water ? 0.32 : 1,
           tabindex: 0, "data-scenario": id, "data-metric": m.key, "data-value": value,
-          "aria-label": `${scenarioLabel(id)} · ${metricName(m.key)} · ${fmt(value, 2)} ${units[m.axis]}` });
-        bindMetricHelp(bar, metricReading(id, m, units[m.axis]));
+          "aria-label": `${scenarioLabel(id)} · ${metricName(m.key)} · ${fmt(value, 2)} ${unit}` });
+        bindMetricHelp(bar, metricReading(id, m, unit));
         svg.appendChild(bar);
         if (water) svg.appendChild(svgEl("rect", { ...bounds, fill: `url(#${hatch})`, "pointer-events": "none" }));
+        if (!water || j === 0) {
+          const digits = m.key === "flood_depth_m" ? 2 : water || Math.abs(value) >= 100 ? 0 : 1;
+          svg.appendChild(svgEl("text", { x: water ? x : center, y: bounds.y - 5,
+            class: "bar-value", "text-anchor": "middle", fill: "#213e40" }, fmt(value, digits)));
+        }
       });
-      if (water) svg.appendChild(svgEl("text", { x, y: y(matrixValue(ids[0], m), m.axis) - 4,
-        "text-anchor": "middle", fill: "#334442" }, fmt(matrixValue(ids[0], m), m.key === "flood_depth_m" ? 2 : 0)));
-      m.label.split("|").forEach((line, row) => svg.appendChild(svgEl("text", { x, y: 124 + row * 13,
-        "text-anchor": "middle", fill: m.axis ? "#906225" : "#314b4b" }, line)));
+      const lines = m.label.split("|");
+      lines.forEach((line, row) => svg.appendChild(svgEl("text", { x, y: 162 - 15 * (lines.length - 1 - row),
+        "text-anchor": "middle", fill: colors[m.axis], class: "metric-label" }, line)));
+      svg.appendChild(svgEl("text", { x, y: 178, "text-anchor": "middle", fill: colors[m.axis],
+        class: "metric-unit", "data-metric": m.key }, `(${unit})`));
       const button = element("button", "metric-help-btn", "?");
       button.type = "button";
       button.dataset.metric = m.key;
@@ -987,18 +1080,24 @@
     const matrix = $("#po-matrix");
     const specs = matrixSpecs();
     for (const spec of specs) spec.domain = matrixDomain(spec);
-    matrix.replaceChildren(element("div", "matrix-axis", t("← 技术扩散维度 →", "← Technology Diffusion →")),
-      element("div", "matrix-column", diffusionLabel(true)), element("div", "matrix-column", diffusionLabel(false)));
+    const horizontal = element("div", "matrix-horizontal");
+    horizontal.append(element("span", "", `← ${diffusionLabel(true)}`), element("span", "matrix-origin"),
+      element("span", "", `${diffusionLabel(false)} →`));
+    matrix.replaceChildren(
+      element("div", "matrix-north", t("↑ 2% 最坏情景（极端气候 · CH2025 GWL 2.5）", "↑ 2% Worst-case (Extreme Climate · CH2025 GWL 2.5)")),
+      element("div", "matrix-vertical"), horizontal,
+      element("div", "matrix-south", t("↓ 1% 照常发展（常规气候 · TMYx）", "↓ 1% BAU (Routine Climate · TMYx)")));
     for (const high of [true, false]) {
-      matrix.appendChild(element("div", "matrix-climate", `${high ? "↑" : "↓"} ${climateLabel(high)}`));
       for (const te of [true, false]) {
         const prefix = `${high ? "2pct" : "1pct"}_${te ? "te" : "m1m2m3"}`;
         const ids = [`${prefix}_routine`, `${prefix}_wfh`];
         const quadrant = element("section", "quadrant");
         quadrant.dataset.scenarios = ids.join(" ");
-        const heading = `${climateLabel(high)} · ${diffusionLabel(te)}`;
-        quadrant.setAttribute("aria-label", heading);
-        quadrant.appendChild(element("h3", "quadrant-heading", heading));
+        quadrant.dataset.row = high ? "north" : "south";
+        quadrant.dataset.column = te ? "west" : "east";
+        quadrant.setAttribute("aria-label", `${climateLabel(high)} · ${diffusionLabel(te)}`);
+        const tech = te ? t("纯经济性 TE", "TE") : t("综合社会经济效应 M1+M2+M3", "M1+M2+M3");
+        quadrant.appendChild(element("h3", "quadrant-heading", `${growthLabel(high)} · ${tech}`));
         specs.forEach((spec, i) => quadrant.appendChild(matrixChart(spec, ids, i)));
         matrix.appendChild(quadrant);
       }

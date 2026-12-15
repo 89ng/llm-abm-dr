@@ -26,6 +26,13 @@ def test_energy_unknown_carrier_and_coincident_hp_peak(tmp_path):
     assert kpis["hp_peak_kw"] == 6000
     assert kpis["hp_peak_kw_per_dw"] == 600 and kpis["domestic_peak_kw_per_bldg"] == 1000
     assert kpis["winter_flexibility_kwh_per_step"] == -10
+    for season in ("winter", "summer"):
+        key = f"{season}_flexibility_mwh_per_h"
+        assert kpis[key] == pytest.approx(-1.4 / 35)
+        definition = metrics.METRIC_DEFINITIONS[key]
+        assert definition["unit"] == "MWh/h"
+        for lang in ("en", "zh"):
+            assert "35" in definition[f"definition_{lang}"] and "MW" in definition[f"definition_{lang}"]
     assert kpis["annual_pv_demand_ratio"] == 1.5
     assert kpis["regional_self_sufficiency"] == 0.5
     assert kpis["regional_self_consumption"] == pytest.approx(1 / 3)
@@ -72,6 +79,10 @@ def test_frozen_pair_portal_and_grid_masks(tmp_path):
         assert kpis["regional_self_consumption"] == pytest.approx(consumption, abs=5e-7)
         assert kpis["winter_flexibility_kwh_per_step"] == pytest.approx(winter, abs=.005)
         assert kpis["summer_flexibility_kwh_per_step"] == pytest.approx(summer, abs=.005)
+        for season in ("winter", "summer"):
+            hourly = kpis[f"{season}_flexibility_mwh_per_h"]
+            assert hourly == pytest.approx(kpis[f"{season}_flexibility_kwh_per_step"] * 4 / 1000)
+        assert round(kpis["summer_flexibility_mwh_per_h"], 1) == (4.9 if key == runner.S1 else 11.7)
         assert (kpis["domestic_peak_kw"], kpis["hp_peak_kw"]) == pytest.approx(peaks)
         assert (stock["hp_n"], stock["pv_n"], stock["renovated_n"]) == (hp, pv, renovated)
         assert kpis["renovated_share"] == renovated / stock["n_buildings"]
