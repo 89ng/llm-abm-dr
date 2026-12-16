@@ -88,13 +88,15 @@
         </details>
       </article>
       <article class="card">
-        <div class="card-head">
+        <div class="card-head matrix-toolbar">
           <h2 data-i18n="Eight scenarios at a glance">八种情景对照</h2>
-          <div class="matrix-key">
-            <span data-i18n="Routine occupancy">常规作息</span>
-            <span data-i18n="Expanded WFH">扩大居家办公</span>
-            <span data-i18n="Water placeholder">水系统示意数据</span>
+          <div id="po-matrix-layout" class="seg-ctrl" role="group" aria-label="总览布局" data-i18n-aria="Overview layout">
+            <button type="button" class="seg-btn active" data-value="quad-3x2" aria-pressed="true" data-i18n="4-Quadrant · 3×2">四象限 · 3行×2列</button>
+            <button type="button" class="seg-btn" data-value="quad-2x3" aria-pressed="false" data-i18n="4-Quadrant · 2×3">四象限 · 2行×3列</button>
+            <button type="button" class="seg-btn" data-value="occ-lr" aria-pressed="false" data-i18n="Occupancy Left / Right">作息左右分栏</button>
+            <button type="button" class="seg-btn" data-value="occ-tb" aria-pressed="false" data-i18n="Occupancy Top / Bottom">作息上下分栏</button>
           </div>
+          <div class="matrix-key" id="po-matrix-key"></div>
         </div>
         <div class="matrix" id="po-matrix"></div>
       </article>

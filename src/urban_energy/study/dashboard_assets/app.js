@@ -244,6 +244,7 @@
   const portal = {
     details: new Map(), pending: new Map(), errors: new Set(), grids: new Map(),
     comparison: { energy: "electric", week: "winter", spatial: "winter_peak_shed_kw" },
+    matrixLayout: "quad-3x2",
     contexts: ["1pct_routine", "2pct_wfh"], techMetric: "hp_share",
     pinned: null, hovered: null, spatial: null,
   };
@@ -393,6 +394,9 @@
     const offset = () => document.documentElement.style.setProperty("--topbar-h", `${header.offsetHeight}px`);
     if (window.ResizeObserver) new window.ResizeObserver(offset).observe(header);
     else window.addEventListener("resize", offset);
+    window.matchMedia?.("(max-width: 679px)").addEventListener("change", () => {
+      if (portal.matrixLayout.startsWith("occ-")) renderMatrix();
+    });
     window.matchMedia?.("(max-width: 959px)").addEventListener("change", renderScenarioTree);
     offset();
     loadResource("spatial");
@@ -573,6 +577,11 @@
       }
     }
     [
+      ["po-matrix-layout", (value) => {
+        portal.matrixLayout = value;
+        hideMetricHelp();
+        renderMatrix();
+      }],
       ["equity-location-tabs", (value) => {
         state.locationRollup = value;
         state.expandedLocationTiers.clear();
@@ -934,6 +943,7 @@
   }
 
   function matrixSpecs() {
+    const compact = portal.matrixLayout === "quad-2x3";
     const m = (key, zh, en, scale = 1, axis = 0) => ({ key, label: t(zh, en), scale, axis });
     return [
       { row: t("消耗", "Consumption"), floors: [125, 125], metrics: [
@@ -944,15 +954,16 @@
         m("domestic_consumption_l_person_day", "生活用水量", "Domestic water"),
       ] },
       { row: t("依赖度", "Dependency"), floors: [100], metrics: [
-        m("annual_pv_demand_ratio", "年度光伏供需比", "Annual PV/demand", 100),
-        m("regional_self_sufficiency", "区域自给率", "Self-sufficiency", 100),
+        m("annual_pv_demand_ratio", compact ? "年度光伏|供需比" : "年度光伏供需比",
+          compact ? "Annual|PV/demand" : "Annual PV/demand", 100),
+        m("regional_self_sufficiency", "区域自给率", compact ? "Self-|sufficiency" : "Self-sufficiency", 100),
       ] },
       { water: true, floors: [100], metrics: [m("water_reuse_pct", "水回用率", "Water reuse")] },
       { row: t("韧性", "Resilience"), floors: [16, 100], metrics: [
         m("winter_flexibility_mwh_per_h", "冬季灵活性", "Winter|flexibility"),
         m("summer_flexibility_mwh_per_h", "夏季灵活性", "Summer|flexibility"),
-        m("pv_adoption_share", "光伏普及率", "PV adoption", 100, 1),
-        m("hp_adoption_share", "热泵普及率", "HP adoption", 100, 1),
+        m("pv_adoption_share", "光伏普及率", compact ? "PV|adoption" : "PV adoption", 100, 1),
+        m("hp_adoption_share", "热泵普及率", compact ? "HP|adoption" : "HP adoption", 100, 1),
       ] },
       { water: true, floors: [800, 0.2], metrics: [
         m("runoff_m3_event", "径流量", "Runoff"), m("flood_depth_m", "积水深度", "Flood depth", 1, 1),
@@ -976,7 +987,7 @@
 
   function metricReading(id, m, unit) {
     const k = state.core.scenarios[id].kpis;
-    const reading = `${esc(scenarioLabel(id))} · ${esc(metricName(m.key))} · ${fmt(matrixValue(id, m), 2)} ${unit}`;
+    const reading = `${scenarioLabel(id)} · ${metricName(m.key)} · ${fmt(matrixValue(id, m), 2)} ${unit}`;
     let extra = "";
     if (m.key === "heating_cooling_primary_energy_kwh_m2_yr") {
       extra = t("供暖 {0}，制冷 {1} kWh/m²·年", "Heating {0}, cooling {1} kWh/m²·yr",
@@ -987,7 +998,7 @@
     } else if (["regional_self_sufficiency", "annual_pv_demand_ratio"].includes(m.key)) {
       extra = `${metricName("regional_self_consumption")} (C/G) · ${fmtPct(k.regional_self_consumption, 2)}`;
     } else if (m.key in state.core.water) extra = localized(state.core.water, "note");
-    return `<strong>${reading}</strong><p>${extra}</p>`;
+    return { reading, extra };
   }
 
   function element(tag, className, text) {
@@ -997,17 +1008,39 @@
     return node;
   }
 
-  function matrixChart(spec, ids, index) {
-    const { water, metrics, domain } = spec;
+  // Use the same viewBox scale across each three-column row, with room for the
+  // widest tick on either side. Each group's pitch also sets its help-button track.
+  function matrixGeometry({ water, dimension }) {
+    const layout = portal.matrixLayout;
+    let width;
+    if (layout === "quad-3x2") width = water ? 212 : 376;
+    if (layout === "quad-2x3") width = [242, 164, 288][dimension];
+    if (layout === "occ-lr") width = water ? [186, 186, 270][dimension] : 640;
+    if (layout === "occ-tb") width = [460, 312, 548][dimension];
+    // Stacked phone charts can use tighter group spacing than full-width desktop panels.
+    if (layout.startsWith("occ-") && window.innerWidth < 680) {
+      width = water ? [230, 230, 270][dimension] : [376, 276, 462][dimension];
+    }
+    const left = water ? 26 : [34, 26, 20][dimension];
+    const right = width - (water ? [6, 6, 28][dimension] : [34, 6, 26][dimension]);
+    return { width, left, right };
+  }
+
+  function matrixChart(spec, ids, palette) {
+    const { water, metrics, domain, index, row } = spec;
     const units = domain.map((_, axis) => metricUnit(metrics.find((m) => m.axis === axis).key));
     const colors = ["#354b4d", "#906225"];
-    const width = water ? 212 : 376, left = water ? 32 : 40, right = width - left;
+    const { width, left, right } = matrixGeometry(spec);
     const top = 38, bottom = 132, step = (right - left) / metrics.length;
     const chart = element("div", "matrix-chart");
+    const pitch = Math.min(32, (step - 6) / ids.length);
+    const barWidth = Math.min(22, pitch - 4);
     chart.dataset.chart = String(index);
+    chart.dataset.system = water ? "water" : "energy";
     chart.dataset.domain = JSON.stringify(domain);
     const header = element("div", "matrix-head");
-    header.appendChild(element("strong", "", water ? t("水", "Water") : `${spec.row} · ${t("能源", "Energy")}`));
+    const system = water ? t("水", "Water") : t("能源", "Energy");
+    header.appendChild(element("strong", "", `${row} · ${system}`));
     if (water) header.appendChild(element("span", "placeholder", t(state.core.water.badge, "Placeholder · Water")));
     const svg = svgEl("svg", { viewBox: `0 0 ${width} 192`, role: "group",
       "aria-label": metrics.map((m) => metricName(m.key)).join(" · "), "data-domain": chart.dataset.domain });
@@ -1041,30 +1074,31 @@
         stroke: "#aabbb8", "stroke-dasharray": "3 4" }));
     }
     const help = element("div", "matrix-help");
-    help.style.marginInline = `${100 * left / width}%`;
+    help.style.marginInline = `${100 * left / width}% ${100 * (width - right) / width}%`;
     metrics.forEach((m, i) => {
       const x = left + step * (i + 0.5), unit = units[m.axis];
       ids.forEach((id, j) => {
         const value = matrixValue(id, m), end = y(value, m.axis), zero = y(0, m.axis);
-        const center = x + (j ? 1 : -1) * (water ? 10 : 15);
-        const bounds = { x: center - 9, y: Math.min(end, zero), width: 18, height: Math.abs(end - zero) };
-        const bar = svgEl("rect", { ...bounds, fill: j ? "#0b6e72" : "#40648c", opacity: water ? 0.32 : 1,
-          tabindex: 0, "data-scenario": id, "data-metric": m.key, "data-value": value,
-          "aria-label": `${scenarioLabel(id)} · ${metricName(m.key)} · ${fmt(value, 2)} ${unit}` });
-        bindMetricHelp(bar, metricReading(id, m, unit));
+        const center = x + (j - (ids.length - 1) / 2) * pitch;
+        const bounds = { x: center - barWidth / 2, y: Math.min(end, zero), width: barWidth, height: Math.abs(end - zero) };
+        const { reading, extra } = metricReading(id, m, unit);
+        const bar = svgEl("rect", { ...bounds, fill: palette[j].color, opacity: water ? 0.32 : 1,
+          tabindex: 0, "data-scenario": id, "data-metric": m.key, "data-value": value, "aria-label": reading });
+        bar.appendChild(svgEl("title", {}, extra ? `${reading} — ${extra}` : reading));
+        bindMetricHelp(bar, `<strong>${esc(reading)}</strong><p>${esc(extra)}</p>`);
         svg.appendChild(bar);
         if (water) svg.appendChild(svgEl("rect", { ...bounds, fill: `url(#${hatch})`, "pointer-events": "none" }));
-        if (!water || j === 0) {
-          const digits = m.key === "flood_depth_m" ? 2 : water || Math.abs(value) >= 100 ? 0 : 1;
-          svg.appendChild(svgEl("text", { x: water ? x : center, y: bounds.y - 5,
-            class: "bar-value", "text-anchor": "middle", fill: "#213e40" }, fmt(value, digits)));
-        }
+        const digits = m.key === "flood_depth_m" ? 2 : water || Math.abs(value) >= 100 ? 0 : 1;
+        svg.appendChild(svgEl("text", { x: center, y: bounds.y - 5,
+          class: "bar-value", "text-anchor": "middle", fill: "#213e40" }, fmt(value, digits)));
       });
       const lines = m.label.split("|");
       lines.forEach((line, row) => svg.appendChild(svgEl("text", { x, y: 162 - 15 * (lines.length - 1 - row),
         "text-anchor": "middle", fill: colors[m.axis], class: "metric-label" }, line)));
       svg.appendChild(svgEl("text", { x, y: 178, "text-anchor": "middle", fill: colors[m.axis],
-        class: "metric-unit", "data-metric": m.key }, `(${unit})`));
+        class: "metric-unit", "data-metric": m.key,
+        ...(step < 65 && m.key === "heating_cooling_primary_energy_kwh_m2_yr"
+          ? { textLength: step - 6, lengthAdjust: "spacingAndGlyphs" } : {}) }, `(${unit})`));
       const button = element("button", "metric-help-btn", "?");
       button.type = "button";
       button.dataset.metric = m.key;
@@ -1079,7 +1113,54 @@
   function renderMatrix() {
     const matrix = $("#po-matrix");
     const specs = matrixSpecs();
-    for (const spec of specs) spec.domain = matrixDomain(spec);
+    specs.forEach((spec, index) => {
+      spec.index = index;
+      spec.dimension = Math.floor(index / 2);
+      if (spec.water) spec.row = specs[index - 1].row;
+      spec.domain = matrixDomain(spec);
+    });
+    const layout = portal.matrixLayout;
+    matrix.dataset.layout = layout;
+    const byOccupancy = layout.startsWith("occ-");
+    const palette = byOccupancy ? [
+      { prefix: "1pct_te", label: `${growthLabel(false)} · TE`, color: "#8ba6be" },
+      { prefix: "1pct_m1m2m3", label: `${growthLabel(false)} · M1+M2+M3`, color: "#2c587c" },
+      { prefix: "2pct_te", label: `${growthLabel(true)} · TE`, color: "#e09866" },
+      { prefix: "2pct_m1m2m3", label: `${growthLabel(true)} · M1+M2+M3`, color: "#b54826" },
+    ] : [
+      { label: occupancyLabel(false), color: "#40648c" },
+      { label: occupancyLabel(true), color: "#0b6e72" },
+    ];
+    $("#po-matrix-key").replaceChildren(...palette.map(({ label, color }) => {
+      const item = element("span", "", label);
+      item.style.setProperty("--swatch", color);
+      return item;
+    }), element("span", "", t("水系统示意数据", "Water placeholder")));
+
+    const energy = specs.filter((spec) => !spec.water);
+    const water = specs.filter((spec) => spec.water);
+    if (byOccupancy) {
+      matrix.replaceChildren();
+      for (const occupancy of ["routine", "wfh"]) {
+        const ids = palette.map(({ prefix }) => `${prefix}_${occupancy}`);
+        const panel = element("section", "matrix-panel");
+        panel.dataset.scenarios = ids.join(" ");
+        panel.appendChild(element("h3", "matrix-panel-title", occupancy === "routine"
+          ? t("常规作息", "Routine Occupancy") : t("扩大居家办公 (WFH)", "Expanded WFH")));
+        for (const [system, heading, charts] of [
+          ["energy", t("能源系统", "Energy"), energy], ["water", t("水系统", "Water"), water],
+        ]) {
+          const block = element("div", "matrix-block");
+          block.dataset.system = system;
+          block.append(element("h4", "", heading), ...charts.map((spec) => matrixChart(spec, ids, palette)));
+          panel.appendChild(block);
+        }
+        matrix.appendChild(panel);
+      }
+      return;
+    }
+
+    const ordered = layout === "quad-2x3" ? [...energy, ...water] : specs;
     const horizontal = element("div", "matrix-horizontal");
     horizontal.append(element("span", "", `← ${diffusionLabel(true)}`), element("span", "matrix-origin"),
       element("span", "", `${diffusionLabel(false)} →`));
@@ -1098,7 +1179,7 @@
         quadrant.setAttribute("aria-label", `${climateLabel(high)} · ${diffusionLabel(te)}`);
         const tech = te ? t("纯经济性 TE", "TE") : t("综合社会经济效应 M1+M2+M3", "M1+M2+M3");
         quadrant.appendChild(element("h3", "quadrant-heading", `${growthLabel(high)} · ${tech}`));
-        specs.forEach((spec, i) => quadrant.appendChild(matrixChart(spec, ids, i)));
+        ordered.forEach((spec) => quadrant.appendChild(matrixChart(spec, ids, palette)));
         matrix.appendChild(quadrant);
       }
     }

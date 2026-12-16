@@ -2040,15 +2040,65 @@ async function exercise(frame, width) {
       check(!/\bEV\b|电动汽车|kWh\/15 min|×10³ kW|m³\/event/.test(overview.textContent), "Obsolete copy " + context);
       const tree = overview.querySelector("#po-intro svg.scenario-tree");
       check(tree && fits(tree.getBoundingClientRect(), overview.querySelector("#po-intro").getBoundingClientRect()), "Tree " + context);
-      for (const svg of overview.querySelectorAll("#po-intro svg, .matrix-chart svg")) {
-        const labels = [...svg.querySelectorAll("text")];
-        labels.forEach((label, i) => {
-          const box = label.getBoundingClientRect();
-          check(fits(box, svg.getBoundingClientRect()), `Clipped ${label.textContent} at ${context}`);
-          check(labels.slice(0, i).every((other) => !intersect(box, other.getBoundingClientRect())),
-            `Overlap ${label.textContent} at ${context}`);
+      const checkSvg = (svg, where) => {
+        const box = svg.getBoundingClientRect();
+        const divider = svg.querySelector(".matrix-divider")?.getBoundingClientRect();
+        const labels = [...svg.querySelectorAll("text")].map((label) => ({
+          text: label.textContent, rect: label.getBoundingClientRect(),
+        }));
+        labels.forEach(({text, rect}, i) => {
+          check(rect.width > 0 && fits(rect, box), `Clipped ${text} at ${where}`);
+          if (divider) check(!intersect(rect, divider), `Divider crosses ${text} at ${where}`);
+          for (const other of labels.slice(0, i)) {
+            check(!intersect(rect, other.rect), `Overlap ${text} and ${other.text} at ${where}`);
+          }
         });
+      };
+      checkSvg(tree, context);
+      const matrix = doc.querySelector("#po-matrix");
+      const layouts = [...doc.querySelectorAll("#po-matrix-layout button")];
+      check(layouts.length === 4, "Layout switch " + context);
+      const rect = (el) => el.getBoundingClientRect();
+      for (const button of layouts) {
+        button.click();
+        const mode = button.dataset.value, where = mode + " " + context;
+        const quad = mode.startsWith("quad-");
+        check(matrix.dataset.layout === mode && button.getAttribute("aria-pressed") === "true", where);
+        check(doc.documentElement.scrollWidth === doc.documentElement.clientWidth &&
+          matrix.scrollWidth === matrix.clientWidth, "Overflow " + where);
+        check(matrix.querySelectorAll("svg").length === (quad ? 24 : 12), "Chart count " + where);
+        const panels = [...matrix.querySelectorAll(quad ? ".quadrant" : ".matrix-panel")];
+        check(panels.length === (quad ? 4 : 2), "Panel count " + where);
+        check(sameRow(...panels) === (quad ? width >= 1280 : mode === "occ-lr" && width >= 1080), "Panel layout " + where);
+        if (lang === "en") check(!/[\u4e00-\u9fff]/.test(matrix.closest("article").textContent), "Han text " + where);
+        const swatches = [...doc.querySelectorAll("#po-matrix-key span")];
+        check(swatches.length === (quad ? 3 : 5), "Legend count " + where);
+        for (const panel of panels) {
+          const energy = [...panel.querySelectorAll('.matrix-chart[data-system="energy"]')];
+          const water = [...panel.querySelectorAll('.matrix-chart[data-system="water"]')];
+          if (mode !== "quad-3x2") {
+            check(rect(energy[2]).bottom <= rect(water[0]).top, "Energy above Water " + where);
+            check(sameRow(...energy) === (mode === "quad-2x3" ? width >= 680 : mode === "occ-tb" && width >= 1080),
+              "Energy row " + where);
+            check(sameRow(...water) === (width >= (mode === "occ-tb" ? 1080 : 680)), "Water row " + where);
+            if (mode !== "occ-lr" && width >= 1080) energy.forEach((chart, i) => {
+              check(Math.abs(rect(chart).left - rect(water[i]).left) < 1 &&
+                Math.abs(rect(chart).width - rect(water[i]).width) < 1, "Dimension alignment " + where);
+            });
+          }
+          for (const chart of [...energy, ...water]) {
+            const svg = chart.querySelector("svg");
+            checkSvg(svg, where);
+            const units = svg.querySelectorAll(".metric-unit");
+            [...chart.querySelectorAll(".metric-help-btn")].forEach((btn, i) => {
+              const unit = rect(units[i]), help = rect(btn);
+              check(unit.bottom <= help.top && fits(help, rect(chart)) &&
+                Math.abs(unit.left + unit.width / 2 - help.left - help.width / 2) < 2, "Help position " + where);
+            });
+          }
+        }
       }
+      layouts[0].click();
       for (const bar of overview.querySelectorAll(".chapter-sticky-bar")) {
         const style = frame.contentWindow.getComputedStyle(bar);
         check(style.position === "sticky" && parseFloat(style.top) === doc.querySelector(".topbar").offsetHeight, "Sticky offset " + context);
@@ -2265,62 +2315,6 @@ test(async () => {
     assert.equal(descendants(matrix).filter((n) => n.className === "quadrant-heading").length, 4);
     assert.ok(copy.includes(en ? "Placeholder · Pending" : "Placeholder · 待接入"));
     assert.match(copy, en ? /domestic water consumption.*water reuse.*runoff.*flood risk/i : /生活用水量.*水回用率.*径流量.*内涝风险/);
-    const quadrants = get("#po-matrix").children.filter((n) => n.className === "quadrant");
-    assert.deepEqual(quadrants.flatMap((q) => q.dataset.scenarios.split(" ")), [...ids.slice(4), ...ids.slice(0, 4)]);
-    const charts = quadrants.map((q) => q.children.filter((n) => n.className === "matrix-chart"));
-    assert.ok(charts.every((row) => row.length === 6));
-    for (let i = 0; i < 6; i++) {
-      assert.equal(new Set(charts.map((row) => row[i].dataset.domain)).size, 1);
-      for (const row of charts) {
-        const svg = findAll(row[i], "svg")[0];
-        const texts = marks(svg, "text");
-        const values = texts.filter((n) => n.className === "bar-value");
-        const units = texts.filter((n) => n.className === "metric-unit");
-        const expected = [[en ? "kWh/m²·yr" : "kWh/m²·年", "MW", "MW"], [en ? "L/cap·d" : "L/人·日"],
-          ["%", "%"], ["%"], ["MWh/h", "MWh/h", "%", "%"], ["m³", "m"]][i];
-        assert.deepEqual(units.map((n) => n.textContent), expected.map((unit) => "(" + unit + ")"));
-        const split = [1, -1, -1, -1, 2, 1][i];
-        assert.equal(marks(svg, "line").filter((n) => n.className === "matrix-divider" && n.attrs["stroke-dasharray"]).length, +(split > 0));
-        units.forEach((n, j) => assert.equal(n.attrs.fill, split > 0 && j >= split ? "#906225" : "#354b4d"));
-        const bars = marks(svg, "rect").filter((r) => r.attrs["data-scenario"]);
-        assert.equal(bars.length, [6, 2, 4, 2, 8, 4][i]);
-        assert.ok(bars.every((r) => r.attrs["data-metric"] !== "ev_peak_kw"));
-        assert.equal(values.length, i % 2 ? bars.length / 2 : bars.length);
-        bars.forEach((bar, j) => {
-          const key = bar.attrs["data-metric"], value = +bar.attrs["data-value"];
-          const label = values[i % 2 ? Math.floor(j / 2) : j];
-          const kpis = state.core.scenarios[bar.attrs["data-scenario"]].kpis;
-          if (key.endsWith("_peak_kw")) close(value, kpis[key] / 1000);
-          if (key.endsWith("_mwh_per_h")) close(value, kpis[key.replace("mwh_per_h", "kwh_per_step")] * 4 / 1000);
-          assert.equal(label.textContent, value.toFixed(key === "flood_depth_m" ? 2 : i % 2 || value >= 100 ? 0 : 1));
-          assert.ok(+label.attrs.y < +bar.attrs.y && +label.attrs.y > 14);
-          if (!(i % 2)) close(+label.attrs.x, +bar.attrs.x + bar.attrs.width / 2);
-          assert.equal(units[Math.floor(j / 2)].attrs["data-metric"], key);
-        });
-        if (i % 2) {
-          assert.equal(findAll(svg, "pattern").length, 1);
-          assert.equal(descendants(row[i]).find((n) => n.className === "placeholder").textContent,
-            en ? "Placeholder · Water" : "Placeholder · 示意数据");
-          assert.deepEqual(bars.map((r) => +r.attrs["data-value"]), ({1:[140,140], 3:[15,15], 5:[625,625,0.1,0.1]})[i]);
-        }
-        const buttons = findAll(row[i], "button");
-        assert.equal(buttons.length, bars.length / 2);
-        for (const btn of buttons) {
-          assert.equal(btn.className, "metric-help-btn");
-          assert.equal(btn.type, "button");
-          assert.ok(btn.attrs["aria-label"]);
-          assert.equal(btn.attrs["aria-describedby"], "metric-popover");
-          for (const action of ["focus", "pointerenter", "click"]) {
-            btn.events[action]();
-            const tip = get("#metric-popover");
-            assert.equal(tip.hidden, false);
-            assert.ok(tip.innerHTML.includes(defs[btn.dataset.metric][en ? "definition_en" : "definition_zh"]));
-            windowEvents.keydown({key: "Escape"});
-            assert.equal(tip.hidden, true);
-          }
-        }
-      }
-    }
     const definitions = get("#po-definitions").innerHTML;
     for (const [key, item] of Object.entries(defs)) {
       const visible = key !== "ev_peak_kw" && !key.endsWith("_flexibility_kwh_per_step");
@@ -2331,14 +2325,6 @@ test(async () => {
     assert.ok(definitions.includes("1 MW = 1,000 kW") && definitions.includes(en ? "35 h" : "35 小时"));
     for (const value of Object.values(state.core.primary_energy_profile.factors)) assert.ok(definitions.includes(String(value)));
     assert.equal(get("#po-exclusions").textContent, state.core.water[en ? "note_en" : "note_zh"]);
-    const barTip = (key) => {
-      findAll(quadrants[0], "rect").find((n) => n.attrs["data-metric"] === key).events.pointerenter();
-      return get("#metric-popover").innerHTML;
-    };
-    assert.match(barTip("heating_cooling_primary_energy_kwh_m2_yr"), en ? /Heating .*cooling/ : /供暖 .*制冷/);
-    assert.match(barTip("hp_peak_kw"), en ? /MW.*dwelling.*building/ : /MW.*每户.*每栋/);
-    assert.doesNotMatch(barTip("hp_peak_kw"), /EV|电动汽车/);
-    assert.match(barTip("annual_pv_demand_ratio"), /C\/G/);
     assert.equal(optionCount("tech-ctx-left"), 4);
     assert.equal(optionCount("tech-ctx-right"), 4);
     const bars = findAll(get("#tech-bars"), "svg");
@@ -2366,6 +2352,147 @@ test(async () => {
   assert.deepEqual(get("#tech-bars").children.map((n) => n.dataset.scenarios),
     ["2pct_te_wfh 2pct_m1m2m3_wfh", "2pct_te_routine 2pct_m1m2m3_routine"]);
   assert.equal(requests.length, 2);
+});
+""", portal=True)
+
+
+@pytest.mark.parametrize("layout", ["quad-3x2", "quad-2x3", "occ-lr", "occ-tb"])
+def test_portal_matrix_layouts(node, built_portal, layout):
+    run_study_harness(node, built_portal, _PORTAL_HARNESS + f"const layout = {json.dumps(layout)};" + r"""
+test(async () => {
+  await loaded();
+  const group = "po-matrix-layout", matrix = get("#po-matrix");
+  const {scenario_order: ids, metric_definitions: defs} = state.core;
+  const quad = layout.startsWith("quad-");
+  const colors = quad ? ["#40648c", "#0b6e72"] : ["#8ba6be", "#2c587c", "#e09866", "#b54826"];
+  const count = colors.length;
+  assert.deepEqual(buttons(group).map((b) => b.dataset.value), ["quad-3x2", "quad-2x3", "occ-lr", "occ-tb"]);
+  pressed(group, "quad-3x2");
+  const domains = descendants(matrix).filter((n) => n.className === "matrix-chart").slice(0, 6).map((n) => n.dataset.domain);
+  assert.deepEqual(domains.map((d) => JSON.parse(d)), [
+    [[0,125],[0,125]], [[0,200]], [[0,120]], [[0,100]], [[0,16],[0,100]], [[0,800],[0,0.2]],
+  ]);
+  click(group, layout);
+  clickTab("overview");
+  clickTab("project-overview");
+  for (const en of [false, true]) {
+    languages[+en].events.click();
+    assert.equal(portal.matrixLayout, layout);
+    assert.equal(matrix.dataset.layout, layout);
+    pressed(group, layout);
+    assert.equal(get("#" + group).attrs["aria-label"], en ? "Overview layout" : "总览布局");
+    assert.deepEqual(buttons(group).map((b) => b.textContent), en
+      ? ["4-Quadrant · 3×2", "4-Quadrant · 2×3", "Occupancy Left / Right", "Occupancy Top / Bottom"]
+      : ["四象限 · 3行×2列", "四象限 · 2行×3列", "作息左右分栏", "作息上下分栏"]);
+    const legend = get("#po-matrix-key").children;
+    const labels = quad ? (en ? ["Routine occupancy", "Expanded WFH"] : ["常规作息", "扩大居家办公"])
+      : (en ? ["1% BAU", "2% Worst-case"] : ["1% 照常发展", "2% 最坏情景"]).flatMap((name) =>
+        [name + " · TE", name + " · M1+M2+M3"]);
+    assert.deepEqual(legend.map((n) => n.textContent), [...labels, en ? "Water placeholder" : "水系统示意数据"]);
+    assert.deepEqual(legend.slice(0, -1).map((n) => n.style["--swatch"]), colors);
+    assert.equal(!!matrix.querySelector(".matrix-vertical"), quad);
+    assert.equal(!!matrix.querySelector(".matrix-origin"), quad);
+    assert.equal(findAll(matrix, "svg").length, quad ? 24 : 12);
+    const panels = findAll(matrix, "section");
+    assert.equal(panels.length, quad ? 4 : 2);
+    assert.ok(panels.every((p) => p.className === (quad ? "quadrant" : "matrix-panel")));
+    assert.deepEqual(panels.flatMap((p) => p.dataset.scenarios.split(" ")), quad ? [...ids.slice(4), ...ids.slice(0, 4)]
+      : [...ids.filter((id) => id.endsWith("_routine")), ...ids.filter((id) => id.endsWith("_wfh"))]);
+    if (!quad) {
+      assert.deepEqual(panels.map((p) => p.children[0].textContent), en
+        ? ["Routine Occupancy", "Expanded WFH"] : ["常规作息", "扩大居家办公 (WFH)"]);
+    }
+    for (const panel of panels) {
+      const scenarios = panel.dataset.scenarios.split(" ");
+      const charts = descendants(panel).filter((n) => n.className === "matrix-chart");
+      assert.deepEqual(charts.map((n) => +n.dataset.chart), layout === "quad-3x2" ? [0,1,2,3,4,5] : [0,2,4,1,3,5]);
+      for (const chart of charts) {
+        const i = +chart.dataset.chart;
+        assert.equal(chart.dataset.domain, domains[i]);
+        const svg = findAll(chart, "svg")[0];
+        assert.equal(svg.attrs["data-domain"], domains[i]);
+        const texts = marks(svg, "text");
+        const values = texts.filter((n) => n.className === "bar-value");
+        const units = texts.filter((n) => n.className === "metric-unit");
+        const expected = [[en ? "kWh/m²·yr" : "kWh/m²·年", "MW", "MW"], [en ? "L/cap·d" : "L/人·日"],
+          ["%", "%"], ["%"], ["MWh/h", "MWh/h", "%", "%"], ["m³", "m"]][i];
+        assert.deepEqual(units.map((n) => n.textContent), expected.map((unit) => "(" + unit + ")"));
+        const split = [1, -1, -1, -1, 2, 1][i];
+        assert.equal(marks(svg, "line").filter((n) => n.className === "matrix-divider" && n.attrs["stroke-dasharray"]).length, +(split > 0));
+        units.forEach((n, j) => assert.equal(n.attrs.fill, split > 0 && j >= split ? "#906225" : "#354b4d"));
+        const bars = marks(svg, "rect").filter((r) => r.attrs["data-scenario"]);
+        assert.equal(bars.length, expected.length * count);
+        assert.ok(bars.every((r) => r.attrs["data-metric"] !== "ev_peak_kw"));
+        assert.equal(values.length, bars.length);
+        const width = +svg.attrs.viewBox.split(" ")[2];
+        values.forEach((label, j) => {
+          // Reserve at least 24 SVG units for a four-character decimal in every layout.
+          assert.ok(+label.attrs.x >= 12 && +label.attrs.x <= width - 12);
+          if (j) assert.ok(label.attrs.x - values[j - 1].attrs.x >= 24);
+        });
+        bars.forEach((bar, j) => {
+          const key = bar.attrs["data-metric"], value = +bar.attrs["data-value"];
+          const label = values[j], id = scenarios[j % count];
+          assert.equal(bar.attrs["data-scenario"], id);
+          assert.equal(bar.attrs.fill, colors[j % count]);
+          const title = findAll(bar, "title")[0].textContent;
+          assert.ok(title.includes(state.core.scenarios[id][en ? "label_en" : "label_zh"]));
+          assert.ok(title.includes(defs[key][en ? "label_en" : "label_zh"]));
+          assert.ok(title.includes(value.toFixed(2) + " " + expected[Math.floor(j / count)]));
+          if (key === "heating_cooling_primary_energy_kwh_m2_yr") assert.match(title, en ? /Heating .*cooling/ : /供暖 .*制冷/);
+          if (key === "annual_pv_demand_ratio") assert.match(title, /C\/G/);
+          const kpis = state.core.scenarios[bar.attrs["data-scenario"]].kpis;
+          if (key.endsWith("_peak_kw")) close(value, kpis[key] / 1000);
+          if (key.endsWith("_mwh_per_h")) close(value, kpis[key.replace("mwh_per_h", "kwh_per_step")] * 4 / 1000);
+          assert.equal(label.textContent, value.toFixed(key === "flood_depth_m" ? 2 : i % 2 || value >= 100 ? 0 : 1));
+          assert.ok(+label.attrs.y < +bar.attrs.y && +label.attrs.y > 14);
+          close(+label.attrs.x, +bar.attrs.x + bar.attrs.width / 2);
+          assert.equal(units[Math.floor(j / count)].attrs["data-metric"], key);
+        });
+        if (i % 2) {
+          assert.equal(findAll(svg, "pattern").length, 1);
+          assert.equal(descendants(chart).find((n) => n.className === "placeholder").textContent,
+            en ? "Placeholder · Water" : "Placeholder · 示意数据");
+          assert.equal(marks(svg, "rect").filter((r) => r.attrs.fill.startsWith("url(#hatch-")).length, bars.length);
+          const readings = ({1:["140"], 3:["15"], 5:["625","0.10"]})[i];
+          assert.deepEqual(values.map((n) => n.textContent), readings.flatMap((v) => Array(count).fill(v)));
+        }
+        const buttons = findAll(chart, "button");
+        assert.equal(buttons.length, bars.length / count);
+        for (const btn of buttons) {
+          assert.equal(btn.className, "metric-help-btn");
+          assert.equal(btn.type, "button");
+          assert.ok(btn.attrs["aria-label"]);
+          assert.equal(btn.attrs["aria-describedby"], "metric-popover");
+          for (const action of ["focus", "pointerenter", "click"]) {
+            btn.events[action]();
+            const tip = get("#metric-popover");
+            assert.equal(tip.hidden, false);
+            assert.ok(tip.innerHTML.includes(defs[btn.dataset.metric][en ? "definition_en" : "definition_zh"]));
+            windowEvents.keydown({key: "Escape"});
+            assert.equal(tip.hidden, true);
+          }
+        }
+      }
+    }
+    const barTip = (key) => {
+      findAll(panels[0], "rect").find((n) => n.attrs["data-metric"] === key).events.pointerenter();
+      return get("#metric-popover").innerHTML;
+    };
+    assert.match(barTip("heating_cooling_primary_energy_kwh_m2_yr"), en ? /Heating .*cooling/ : /供暖 .*制冷/);
+    assert.match(barTip("hp_peak_kw"), en ? /MW.*dwelling.*building/ : /MW.*每户.*每栋/);
+    assert.doesNotMatch(barTip("hp_peak_kw"), /EV|电动汽车/);
+    assert.match(barTip("annual_pv_demand_ratio"), /C\/G/);
+    assert.doesNotMatch(descendants(matrix).map((n) => n.textContent).join(" "),
+      /\bEV\b|电动汽车|kWh\/15 min|×10³ kW|m³\/event/);
+    if (en) noHan();
+  }
+  languages[0].events.click();
+  pressed(group, layout);
+  assert.equal(matrix.dataset.layout, layout);
+  click(group, "quad-3x2");
+  assert.equal(get("#po-matrix-key").children.length, 3);
+  assert.equal(findAll(matrix, "svg").length, 24);
 });
 """, portal=True)
 
