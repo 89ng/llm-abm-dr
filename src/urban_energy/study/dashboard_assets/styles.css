@@ -970,3 +970,57 @@ html:not(.portal) .portal-only, .portal #spatial-side, .portal #spatial-map-stag
   .comparison-location-table th, .comparison-location-table td { padding-inline: 2px; font-size: 10px; }
   .setup-drawer dl { grid-template-columns: minmax(0, 1fr); }
 }
+
+/* Release labels include the growth, climate and technology assumptions. */
+.public :is(.quadrant-heading, .matrix-key span, .comparison-column-label, .comparison-banner) {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.public .matrix-key { width: 100%; }
+.public .spatial-controls .ctrl-group.portal-only { flex-basis: 485px; }
+.public .scenario-choice {
+  position: relative;
+  min-width: 0;
+  width: auto;
+  flex: 1;
+}
+.public .scenario-caption {
+  display: block;
+  width: auto;
+  padding: 6px 24px 6px 10px;
+  min-height: 32px;
+  background: white;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+.public .scenario-caption::after {
+  content: "";
+  position: absolute;
+  top: calc(50% - 4px);
+  right: 10px;
+  width: 6px;
+  height: 6px;
+  border: solid var(--ink-muted);
+  border-width: 0 1px 1px 0;
+  transform: rotate(45deg);
+}
+.public .scenario-choice select {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  z-index: 1;
+}
+.public .scenario-choice:focus-within .scenario-caption {
+  outline: 2px solid var(--teal);
+  outline-offset: 1px;
+}
+@media (min-width: 600px) and (max-width: 1079px) {
+  .public .pair-controls { grid-template-columns: minmax(0, 1fr) auto; }
+  .public .pair-controls button { grid-column: 2; grid-row: 1 / 3; }
+}

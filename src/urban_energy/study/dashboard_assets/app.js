@@ -93,7 +93,14 @@
   const $ = (sel) => document.querySelector(sel);
   const $$ = (sel) => Array.from(document.querySelectorAll(sel));
 
+  const isPublic = () => document.documentElement.classList.contains("public") || state.core?.release === "public";
+
   function setupLanguage() {
+    if (isPublic()) {
+      state.lang = language = document.documentElement.lang = "en";
+      return;
+    }
+    // @internal-begin
     const translations = [
       ["i18n", "textContent"], ["i18n-html", "innerHTML"],
       ["i18n-placeholder", "placeholder"], ["i18n-aria", "aria-label"],
@@ -113,7 +120,7 @@
     let stored;
     try { stored = window.localStorage.getItem("lausanne_lang"); } catch { /* Storage may be disabled. */ }
     const apply = (lang) => {
-      language = lang === "en" ? "en" : "zh";
+      state.lang = language = lang === "en" ? "en" : "zh";
       document.documentElement.lang = language;
       for (const update of translations) update();
       for (const button of buttons) {
@@ -148,6 +155,7 @@
         }
       });
     }
+    // @internal-end
   }
 
   const fmt = (v, d = 1) => {
@@ -244,7 +252,7 @@
   const portal = {
     details: new Map(), pending: new Map(), errors: new Set(), grids: new Map(),
     comparison: { energy: "electric", week: "winter", spatial: "winter_peak_shed_kw" },
-    matrixLayout: "quad-3x2",
+    matrixLayout: isPublic() ? "quad-2x3" : "quad-3x2",
     contexts: ["1pct_routine", "2pct_wfh"], techMetric: "hp_share",
     pinned: null, hovered: null, spatial: null,
   };
@@ -334,9 +342,18 @@
     select.innerHTML = options.map(([key, label]) =>
       `<option value="${esc(key)}"${key === disabled ? " disabled" : ""}>${esc(label)}</option>`).join("");
     select.value = value;
+    if (isPublic()) updateSelectionLabel(select, options.find(([key]) => key === value)?.[1]);
   }
 
-  const scenarioOptions = () => state.core.scenario_order.map((id) => [id, scenarioLabel(id)]);
+  // Native selects truncate long labels on phones. The public template provides a wrapping caption.
+  function updateSelectionLabel(select, text) {
+    const caption = select.nextElementSibling;
+    if (caption?.classList.contains("scenario-caption")) caption.textContent = text;
+    select.title = text;
+  }
+
+  const scenarioOptions = () => state.core.scenario_order.map((id) =>
+    [id, isPublic() ? localized(state.core.scenarios[id], "short") : scenarioLabel(id)]);
   const pairControls = [
     ["pair", "po-pair-a", "po-pair-b", "po-pair-swap", () => renderOverview(comparisonScope(true))],
     ["contexts", "tech-ctx-left", "tech-ctx-right", "tech-ctx-swap", () => renderTechnology()],
@@ -364,6 +381,7 @@
       indexScenarioBuildings();
     }
     $("#ctrl-scenario").value = id;
+    if (isPublic()) updateSelectionLabel($("#ctrl-scenario"), localized(state.core.scenarios[id], "short"));
   }
 
   function setupPortal() {
@@ -413,12 +431,18 @@
 
   async function init() {
     // Copy the four bilingual cards before setupLanguage captures their original Chinese text.
-    $("#po-cards").innerHTML = $("#layer-overview").innerHTML.replaceAll('id="comparison-', 'id="po-comparison-');
+    const legacy = $("#layer-overview");
+    if (legacy) $("#po-cards").innerHTML = legacy.innerHTML.replaceAll('id="comparison-', 'id="po-comparison-');
     setupLanguage();
     try {
       const resp = await fetch("data/core.json");
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       state.core = await resp.json();
+      if (isPublic() && !document.documentElement.classList.contains("public")) {
+        document.documentElement.classList.add("public");
+        setupLanguage();
+        portal.matrixLayout = "quad-2x3";
+      }
       $("#loading-banner").hidden = true;
 
       setupControls();
@@ -444,6 +468,8 @@
   }
 
   function renderStudySetup() {
+    if (isPublic()) return; // The release drawer is static across all scenarios and tabs.
+    // @internal-begin
     if (isPortal() && !needsDetail(state.layer)) {
       const frames = ["1pct", "2pct"].map((growth) => {
         const entry = Object.values(state.core.scenarios).find((s) => s.growth === growth);
@@ -479,6 +505,7 @@
     $("#study-setup").innerHTML = items.map(([title, text]) =>
       `<div><dt>${esc(title)}</dt><dd>${esc(text)}</dd></div>`
     ).join("");
+    // @internal-end
   }
 
   function activeScenarioData() {
@@ -674,7 +701,7 @@
       state.spatialShowBoundaries = e.target.checked;
       if (isPortal()) renderSpatial(); else drawSpatialCanvas();
     });
-    setupThermalMap();
+    if (!isPublic()) setupThermalMap();
 
     // Layer 3 temporal & equity controls
     $$("#annual-mode-tabs .seg-btn").forEach((b) => b.addEventListener("click", () => {
@@ -775,9 +802,12 @@
   /* =========================================================================
    * PROJECT OVERVIEW
    * ========================================================================= */
-  const growthLabel = (high) => high ? t("2% 最坏情景", "2% Worst-case") : t("1% 照常发展", "1% BAU");
-  const climateLabel = (high) => `${growthLabel(high)} (${high ? "CH2025 GWL 2.5" : "TMYx"})`;
-  const diffusionLabel = (te) => te ? t("纯经济性技术扩散 (TE)", "Purely Techno-Economic (TE)")
+  const publicClimate = (high) => state.core.climate[high ? "2pct" : "1pct"];
+  const growthLabel = (high) => isPublic() ? publicClimate(high)[1] : high ? t("2% 最坏情景", "2% Worst-case") : t("1% 照常发展", "1% BAU");
+  const climateLabel = (high) => isPublic() ? publicClimate(high)[0] : `${growthLabel(high)} (${high ? "CH2025 GWL 2.5" : "TMYx"})`;
+  const techLabel = (te) => isPublic() ? state.core.technology_labels[te ? "te" : "m1m2m3"]
+    : te ? "TE" : "M1+M2+M3";
+  const diffusionLabel = (te) => isPublic() ? techLabel(te) : te ? t("纯经济性技术扩散 (TE)", "Purely Techno-Economic (TE)")
     : t("综合社会经济效应 (M1+M2+M3)", "Socio-Technical (M1+M2+M3)");
   const occupancyLabel = (wfh) => wfh ? t("扩大居家办公", "Expanded WFH") : t("常规作息", "Routine occupancy");
   const metric = (key) => state.core.metric_definitions[key];
@@ -838,13 +868,18 @@
     svg.appendChild(svgEl("desc", {}, [high, diffusionLabel(false), wfh, routine, diffusionLabel(true), two, low, four].join(" · ")));
     const path = (d, dashed = false) => svg.appendChild(svgEl("path", { d, fill: "none",
       stroke: "#8aa9a6", "stroke-width": 1.6, "stroke-dasharray": dashed ? "4 4" : "none" }));
-    const text = (x, y, label, cls) => svg.appendChild(svgEl("text", { x, y: y + 5,
-      class: cls, "text-anchor": "middle" }, label));
+    const text = (x, y, label, cls) => {
+      const caption = svgEl("text", { x, y: y + 5, class: cls, "text-anchor": "middle" }, label);
+      svg.appendChild(caption);
+      return caption;
+    };
+    const labels = [];
     const node = (x, y, width, label, cls = "", dot = "") => {
       const h = narrow ? 32 : 38;
       svg.appendChild(svgEl("rect", { x, y: y - h / 2, width, height: h, rx: 7, class: "tree-node " + cls }));
       if (dot) svg.appendChild(svgEl("circle", { cx: x + 20, cy: y, r: 5, fill: dot }));
-      text(x + width / 2 + (dot ? 6 : 0), y, label, "tree-label " + cls);
+      const caption = text(x + width / 2 + (dot ? 6 : 0), y, label, "tree-label " + cls);
+      if (isPublic()) labels.push([caption, width - (dot ? 56 : 24)]);
     };
     if (narrow) {
       // Fold the same tree down the page, keeping the collapsed siblings on their own branches.
@@ -861,14 +896,15 @@
       node(24, 385, 324, low);
       node(48, 423, 300, four, "tree-same");
     } else {
-      headings.forEach((label, i) => text([390, 713, 1025, 1232][i], 17, label, "tree-stage"));
-      path("M210 174H228V119H244 M228 174V229H244 M536 119H555V80H574 M555 119V158H574 M852 80H871V53H890 M871 80V107H890");
-      path("M852 158H890 M536 229H890", true);
+      const shift = isPublic() ? 60 : 0; // Give the climate annotation more of the diffusion column.
+      headings.forEach((label, i) => text([390 + shift / 2, 713 + shift / 2, 1025, 1232][i], 17, label, "tree-stage"));
+      path(`M210 174H228V119H244 M228 174V229H244 M${536 + shift} 119h19V80h19 M${555 + shift} 119V158h19 M852 80H871V53H890 M871 80V107H890`);
+      path(`M852 158H890 M${536 + shift} 229H890`, true);
       node(2, 174, 208, root, "tree-root");
-      node(244, 119, 292, high);
-      node(244, 229, 292, low);
-      node(574, 80, 278, diffusionLabel(false));
-      node(574, 158, 278, diffusionLabel(true));
+      node(244, 119, 292 + shift, high);
+      node(244, 229, 292 + shift, low);
+      node(574 + shift, 80, 278 - shift, diffusionLabel(false));
+      node(574 + shift, 158, 278 - shift, diffusionLabel(true));
       node(890, 53, 270, wfh, "", "#0b6e72");
       node(890, 107, 270, routine, "", "#40648c");
       node(890, 158, 270, two, "tree-same");
@@ -876,6 +912,12 @@
       [53, 107, 158, 229].forEach((y, i) => text(1232, y, ["1", "1", "2", "4"][i], "tree-count"));
     }
     $("#po-tree").replaceChildren(svg);
+    for (const [caption, available] of labels) {
+      if (caption.getComputedTextLength() > available) {
+        caption.setAttribute("textLength", available);
+        caption.setAttribute("lengthAdjust", "spacingAndGlyphs");
+      }
+    }
   }
 
   function renderWater() {
@@ -1041,7 +1083,9 @@
     const header = element("div", "matrix-head");
     const system = water ? t("水", "Water") : t("能源", "Energy");
     header.appendChild(element("strong", "", `${row} · ${system}`));
-    if (water) header.appendChild(element("span", "placeholder", t(state.core.water.badge, "Placeholder · Water")));
+    if (water) header.appendChild(isPublic()
+      ? element("span", "provisional", state.core.water.badge)
+      : element("span", "placeholder", t(state.core.water.badge, "Placeholder · Water")));
     const svg = svgEl("svg", { viewBox: `0 0 ${width} 192`, role: "group",
       "aria-label": metrics.map((m) => metricName(m.key)).join(" · "), "data-domain": chart.dataset.domain });
     const hatch = `hatch-${ids[0]}-${index}`;
@@ -1123,10 +1167,10 @@
     matrix.dataset.layout = layout;
     const byOccupancy = layout.startsWith("occ-");
     const palette = byOccupancy ? [
-      { prefix: "1pct_te", label: `${growthLabel(false)} · TE`, color: "#8ba6be" },
-      { prefix: "1pct_m1m2m3", label: `${growthLabel(false)} · M1+M2+M3`, color: "#2c587c" },
-      { prefix: "2pct_te", label: `${growthLabel(true)} · TE`, color: "#e09866" },
-      { prefix: "2pct_m1m2m3", label: `${growthLabel(true)} · M1+M2+M3`, color: "#b54826" },
+      { prefix: "1pct_te", label: `${growthLabel(false)} · ${techLabel(true)}`, color: "#8ba6be" },
+      { prefix: "1pct_m1m2m3", label: `${growthLabel(false)} · ${techLabel(false)}`, color: "#2c587c" },
+      { prefix: "2pct_te", label: `${growthLabel(true)} · ${techLabel(true)}`, color: "#e09866" },
+      { prefix: "2pct_m1m2m3", label: `${growthLabel(true)} · ${techLabel(false)}`, color: "#b54826" },
     ] : [
       { label: occupancyLabel(false), color: "#40648c" },
       { label: occupancyLabel(true), color: "#0b6e72" },
@@ -1135,7 +1179,7 @@
       const item = element("span", "", label);
       item.style.setProperty("--swatch", color);
       return item;
-    }), element("span", "", t("水系统示意数据", "Water placeholder")));
+    }), element("span", "", isPublic() ? "Water (provisional)" : t("水系统示意数据", "Water placeholder")));
 
     const energy = specs.filter((spec) => !spec.water);
     const water = specs.filter((spec) => spec.water);
@@ -1165,9 +1209,9 @@
     horizontal.append(element("span", "", `← ${diffusionLabel(true)}`), element("span", "matrix-origin"),
       element("span", "", `${diffusionLabel(false)} →`));
     matrix.replaceChildren(
-      element("div", "matrix-north", t("↑ 2% 最坏情景（极端气候 · CH2025 GWL 2.5）", "↑ 2% Worst-case (Extreme Climate · CH2025 GWL 2.5)")),
+      element("div", "matrix-north", isPublic() ? `↑ ${climateLabel(true)}` : t("↑ 2% 最坏情景（极端气候 · CH2025 GWL 2.5）", "↑ 2% Worst-case (Extreme Climate · CH2025 GWL 2.5)")),
       element("div", "matrix-vertical"), horizontal,
-      element("div", "matrix-south", t("↓ 1% 照常发展（常规气候 · TMYx）", "↓ 1% BAU (Routine Climate · TMYx)")));
+      element("div", "matrix-south", isPublic() ? `↓ ${climateLabel(false)}` : t("↓ 1% 照常发展（常规气候 · TMYx）", "↓ 1% BAU (Routine Climate · TMYx)")));
     for (const high of [true, false]) {
       for (const te of [true, false]) {
         const prefix = `${high ? "2pct" : "1pct"}_${te ? "te" : "m1m2m3"}`;
@@ -1177,8 +1221,10 @@
         quadrant.dataset.row = high ? "north" : "south";
         quadrant.dataset.column = te ? "west" : "east";
         quadrant.setAttribute("aria-label", `${climateLabel(high)} · ${diffusionLabel(te)}`);
-        const tech = te ? t("纯经济性 TE", "TE") : t("综合社会经济效应 M1+M2+M3", "M1+M2+M3");
-        quadrant.appendChild(element("h3", "quadrant-heading", `${growthLabel(high)} · ${tech}`));
+        const tech = isPublic() ? techLabel(te)
+          : te ? t("纯经济性 TE", "TE") : t("综合社会经济效应 M1+M2+M3", "M1+M2+M3");
+        const climate = isPublic() && !high ? "1% Moderate Climate" : growthLabel(high);
+        quadrant.appendChild(element("h3", "quadrant-heading", `${climate} · ${tech}`));
         ordered.forEach((spec) => quadrant.appendChild(matrixChart(spec, ids, palette)));
         matrix.appendChild(quadrant);
       }
@@ -1242,7 +1288,11 @@
   }
 
   function renderOverview(scope = comparisonScope()) {
-    if (scope.project) {
+    if (scope.project && isPublic()) {
+      scope.node("weather").textContent = "The 2024 baseline uses historical weather and installed rooftop solar. "
+        + "Electricity includes resistance heating. Both 2050 scenarios use 50% of suitable roof area for solar. "
+        + "Electricity covers private meters.";
+    } else if (scope.project) {
       const weather = scope.entries.map(({ key }) => state.core.scenarios[key].growth === "1pct"
         ? t("洛桑机场 TMYx", "Lausanne AP TMYx")
         : t("按 CH2025 GWL 2.5（Pully）调整的洛桑机场 TMYx", "Lausanne AP TMYx adjusted with CH2025 GWL 2.5 (Pully)"));
@@ -1253,7 +1303,7 @@
     comparisonPair(scope, scope.node("banner"), (panel, { data, title, key }) => {
       const meta = data.meta;
       panel.className = "comparison-banner";
-      const target = meta.target_cluster0_share;
+      const target = isPublic() ? meta.wfh_target : meta.target_cluster0_share;
       const { weather_label: weather, sampling_design: design } = meta.provenance ?? {};
       let weatherLabel = weather;
       if (weather?.startsWith("CH2025 Pully GWL2.5")) {
@@ -1266,16 +1316,17 @@
         ? t("耦合样本 n = {0}（{1} 既有 + {2} 新建）", "Coupled sample n = {0} ({1} existing + {2} new)",
           n, fmtInt(design.coupled_existing), fmtInt(design.new_build_stratified))
         : t("样本 n = {0}", "Sample n = {0}", n);
-      const technology = key && state.core.scenarios[key].technology === "te" ? "TE" : "M1+M2+M3";
-      const assumptions = [t("技术扩散 {0}", "{0} adoption", technology), weatherLabel, sample].filter(Boolean);
+      const technology = techLabel(key && state.core.scenarios[key].technology === "te");
+      const assumptions = isPublic() ? [`Stratified sample · ${n} buildings`]
+        : [t("技术扩散 {0}", "{0} adoption", technology), weatherLabel, sample].filter(Boolean);
       panel.innerHTML = `
         <h2>${esc(title)}</h2>
         <p class="comparison-stock">
-          <span>${t("<strong>{0}</strong> 栋建筑", "<strong>{0}</strong> buildings", fmtInt(meta.population_buildings))}</span>
+          ${isPublic() ? "<span>Simulation coverage</span>" : ""}<span>${t("<strong>{0}</strong> 栋建筑", "<strong>{0}</strong> buildings", fmtInt(meta.population_buildings))}</span>
           <span>${t("<strong>{0}</strong> 户住宅", "<strong>{0}</strong> dwellings", fmtInt(meta.population_dwellings))}</span>
         </p>
         <p>${t("工作日 09–17 时在家比例 {0}", "Weekday presence, 09:00–17:00 · {0}", fmtPct(meta.realized_weekday_daytime_presence_09_17))}
-          ${Number.isFinite(target) ? esc(t(" · 聚类 0 目标 {0}", " · Cluster 0 target {0}", fmtPct(target))) : ""}</p>
+          ${Number.isFinite(target) ? esc(isPublic() ? ` · Expanded WFH target ${fmtPct(target, 0)}` : t(" · 聚类 0 目标 {0}", " · Cluster 0 target {0}", fmtPct(target))) : ""}</p>
         <p class="comparison-assumptions">${esc(assumptions.join(" · "))}</p>`;
     }, false);
     renderComparisonEnergy(scope);
@@ -1985,7 +2036,7 @@
         <th scope="col">${t("2050 栋数", "2050 buildings")}</th>
         <th scope="col">${t("2050 户数", "2050 dwellings")}</th>
         <th scope="col">${t("样本数", "Sample n")}</th>
-        <th scope="col">${t("HT 加权户数", "HT-weighted dwellings")}</th>
+        <th scope="col">${isPublic() ? "Weighted dwellings" : t("HT 加权户数", "HT-weighted dwellings")}</th>
         ${ARMS.map((arm) => `<th scope="col">${esc(ARM_META[arm].label)}</th>`).join("")}
         <th scope="col">${t("意愿违背率", "Willingness conflicts")}<br>${t("自愿／选定情景", "Voluntary / selected")}</th>
         <th scope="col">${t("湿家电移峰", "Wet-appliance shift")} (MWh)</th>
@@ -2522,6 +2573,7 @@
     return ["1pct_routine", "1pct_wfh", "2pct_routine", "2pct_wfh"].map((key) => {
       const high = key.startsWith("2");
       const occupancy = key.endsWith("wfh") ? occupancyLabel(true) : t("常规作息", "Routine");
+      if (isPublic()) return [key, `${growthLabel(high)} · ${occupancy}`];
       return [key, `${growthLabel(high)} · ${occupancy} (${high ? "CH2025 GWL 2.5" : "TMYx"})`];
     });
   }
@@ -2553,12 +2605,12 @@
 
   function renderTechnology() {
     const pairs = techPairs();
-    const marks = [barMark({ id: "te", name: "TE", color: "#66788b" }),
-      barMark({ id: "m1m2m3", name: "M1+M2+M3", color: "#0b6e72" })];
+    const marks = [barMark({ id: "te", name: techLabel(true), color: "#66788b" }),
+      barMark({ id: "m1m2m3", name: techLabel(false), color: "#0b6e72" })];
     renderLegend($("#tech-legend"), marks);
     const labels = t([["热泵", "普及率"], ["光伏", "普及率"], ["改造率", "LR+HR"], ["区域", "自给率"],
       ["总用电量"], ["PV50", "发电量"], ["区域光伏", "消纳量"]],
-    [["HP", "adoption"], ["PV", "adoption"], ["Renovation", "LR+HR"], ["Regional", "self-suff."],
+    [["HP", "adoption"], ["PV", "adoption"], ["Renovation", isPublic() ? "Light + Heavy" : "LR+HR"], ["Regional", "self-suff."],
       ["Gross", "electricity"], ["PV50", "generation"], ["Regional PV", "absorption"]]);
     const values = (id) => {
       const { kpis: k, summary } = state.core.scenarios[id];
@@ -2614,7 +2666,7 @@
       const column = element("div", "comparison-panel");
       target.appendChild(column);
       ids.forEach((id, j) => {
-        const title = `${j ? "M1+M2+M3" : "TE"} · ${label}`;
+        const title = `${techLabel(!j)} · ${label}`;
         const panel = element("div", "tech-map");
         panel.dataset.scenario = id;
         column.appendChild(panel);
@@ -3508,7 +3560,7 @@
     $("#inspector-meta-strip").innerHTML = `
       <div class="meta-cell"><div class="k">${t("建筑 EGID", "Building EGID")}</div><div class="v" title="${esc(tags)}">${esc(record.egid)}</div></div>
       <div class="meta-cell"><div class="k">${t("热源系统", "Heating system")}</div><div class="v">${heatTag(m.heatingSystem, m.raw_heating_system)}</div></div>
-      <div class="meta-cell"><div class="k">${t("住宅类型 · 户数 · 权重 w_h", "Building type · Dwellings · Weight w_h")}</div><div class="v">${t("{0} · {1} 户 · ×{2}", m.dwellings === 1 ? "{0} · {1} dwelling · ×{2}" : "{0} · {1} dwellings · ×{2}", esc(CLASS_LABELS[m.dwelling_class] || m.dwelling_class), m.dwellings, fmt(m.w_h, 1))}</div></div>
+      <div class="meta-cell"><div class="k">${isPublic() ? "Building type · Dwellings · Sample weight" : t("住宅类型 · 户数 · 权重 w_h", "Building type · Dwellings · Weight w_h")}</div><div class="v">${t("{0} · {1} 户 · ×{2}", m.dwellings === 1 ? "{0} · {1} dwelling · ×{2}" : "{0} · {1} dwellings · ×{2}", esc(CLASS_LABELS[m.dwelling_class] || m.dwelling_class), m.dwellings, fmt(m.w_h, 1))}</div></div>
       <div class="meta-cell"><div class="k">${t("年代 · 热容 · 末端", "Era · Thermal mass · Emitter")}</div><div class="v">${esc(m.era)} · ${esc(massClassLabel(m.mass_class))} · ${esc(emitter)}</div></div>
       <div class="meta-cell"><div class="k">${t("屋顶光伏装机 (kWp)", "Rooftop PV capacity (kWp)")}</div><div class="v">${m.pvAdopted ? `${fmt(m.installed_kwp_50, 1)} kWp (${esc(orientation)})` : t("未安装", "Not installed")}</div></div>
       <div class="meta-cell"><div class="k">${t("评估周 · 对比机制", "Week · DR case")}</div><div class="v">${esc(WEEK_LABELS[wkKey])} · ${esc(ARM_META[cmpArm].label)}</div></div>
@@ -3864,7 +3916,7 @@
 
   function renderMethodFlow(page, graph) {
     const box = $(`#method-${page}-flow`);
-    const langIndex = language === "en" ? 1 : 0;
+    const langIndex = language === "en" && graph.title.length > 1 ? 1 : 0;
     const marker = `method-arrow-${page}`;
     const svg = svgEl("svg", {
       viewBox: `0 0 ${graph.width} ${graph.height}`, role: "img", "aria-label": graph.title[langIndex],
@@ -4379,7 +4431,8 @@
         t("{0}。全年共 {1} 个 15 分钟时段，最大能量平衡误差为 {2} MWh。", "{0}. {1} time steps. Maximum balance error {2} MWh.",
           stockLabel, fmtInt(stock.steps), stock.max_closure_error_MWh.toExponential(1))],
       [t("供暖强度、翻新与峰值", "Heating intensity, renovation and peaks"),
-        t("按模拟年份和建造年代分组后，有 {0} 组与同一批建筑的 RegEner 数据相差超过 20%。{1}相对 REAL 的偏差为 {2}。",
+        isPublic() ? `${flagged} groups by simulation year and building vintage differ by more than 20% from matched RegEner values. The 2050 simulation differs from the regional heating benchmark by ${validationSigned(heating.real_2050.signed_error_pct)}.`
+          : t("按模拟年份和建造年代分组后，有 {0} 组与同一批建筑的 RegEner 数据相差超过 20%。{1}相对 REAL 的偏差为 {2}。",
           "{0} groups by simulation year and building vintage differ by more than 20% from matched RegEner values. The difference between the {1} and REAL is {2}.",
           flagged, validationFutureRun(), validationSigned(heating.real_2050.signed_error_pct))],
       [t("沃州居民购电与天然气实测对比", "Vaud electricity and natural gas meter comparisons"),
@@ -4387,7 +4440,8 @@
           "Relative to household meters, electricity differs by {0} across 16 communes and gas by {1} across 26 communes.",
           validationSigned(vaud.electricity.error_pct), validationSigned(vaud.gas.error_pct))],
       [t("公寓户内用电曲线与用电量", "Apartment load profiles and electricity use"),
-        t("冬季公寓每周峰值与平均功率之比，模拟为 {0}，实测为 {1}。错开各户曲线的起始日后，相隔 21 天的用电相关性从 {2} 降至 {3}。",
+        isPublic() ? `The winter weekly peak-to-average ratio for apartments is ${fmt(a.modeled, 2)} in the model and ${fmt(a.observed, 2)} in EKZ.`
+          : t("冬季公寓每周峰值与平均功率之比，模拟为 {0}，实测为 {1}。错开各户曲线的起始日后，相隔 21 天的用电相关性从 {2} 降至 {3}。",
           "The winter weekly peak-to-average ratio for apartments is {0} in the model and {1} in EKZ. Staggering the profile start dates reduces 21-day autocorrelation from {2} to {3}.",
           fmt(a.modeled, 2), fmt(a.observed, 2), fmt(ekz.replay.lag21d, 3), fmt(ekz.replay.phased_lag21d, 3))],
       [t("热泵冷日峰值与季节效率", "Heat pump cold-day peaks and seasonal efficiency"),
@@ -4416,6 +4470,7 @@
       <tbody>${scorecard.map(({ check, classes, status }) => {
         const [title, finding] = copy[check - 1];
         const sources = validationSources[check - 1].map(([label, url]) =>
+          isPublic() && !url?.startsWith("https://") ? esc(label) :
           `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(label)}</a>`).join(" · ");
         return `<tr><td>${check}</td><th scope="row">${esc(title)}</th><td>${esc(classes.join(" / "))}</td>
           <td><span class="validation-status status-${esc(status)}">${esc(statuses[status])}</span></td>
@@ -4685,9 +4740,15 @@
         [t("17:00–21:00 用电占比", "17:00–21:00 share"), pair(day.evening_17_21_pct, validationPercent)],
         [t("每周峰值与平均功率之比", "Weekly peak-to-average ratio"), pair(profile.weekly_peak_mean, (v) => fmt(v, 2))],
       ];
-      note = t("本模型复用早期 {0} 户试点家庭的 {1} 天工作日用电曲线循环拼接，导致傍晚高峰比 EKZ 实测更集中。",
-        "The model repeats {1}-day blocks of weekday load profiles from {0} pilot households. This produces a sharper evening peak than EKZ records.",
-        ekz.replay.donor_households, ekz.replay.replay_days);
+      if (isPublic()) {
+        note = "The synthetic residential load profiles produce a somewhat sharper evening peak than the EKZ aggregate meter benchmark, reflecting lower diversity across the current residential activity templates.";
+      } else {
+        // @internal-begin
+        note = t("本模型复用早期 {0} 户试点家庭的 {1} 天工作日用电曲线循环拼接，导致傍晚高峰比 EKZ 实测更集中。",
+          "The model repeats {1}-day blocks of weekday load profiles from {0} pilot households. This produces a sharper evening peak than EKZ records.",
+          ekz.replay.donor_households, ekz.replay.replay_days);
+        // @internal-end
+      }
     }
     lines = lines.map(profileMark);
     methodLineChart("validation-ekz-chart", title, lines, { height: 244, ...options });
@@ -4757,7 +4818,8 @@
       warmup, fmt(drop_K.median, 2), fmt(nominal_C_over_UA_h.median));
   }
 
-  function renderValidationDiagnostics({ ablation, pv, cooling }) {
+  function renderValidationAblation(ablation) {
+    // @internal-begin
     const stageNames = {
       A0_legacy_baseline: t("A0 旧基线", "A0 Legacy baseline"),
       A1_era_repair: t("A1 修正异常建筑面积", "A1 Correct outlier floor areas"),
@@ -4786,7 +4848,11 @@
       "基线假设有人在家时，晚间开窗每小时额外换气 0.25 次。关闭晚间开窗通风后，全年供暖量变化 {0}，冬季同步停机 2 小时后的冷暴露变化 {1}，夏季评估周的热暴露变化 {2}。",
       "The baseline adds 0.25 air changes per hour when homes are occupied in the evening. Turning off this airing changes annual heating by {0}, cold exposure after a synchronized 2-hour winter cut by {1}, and heat exposure in the summer assessment week by {2}.",
       change("useful_heat_gwh", 1), change("winter_2h_sync_cold19_dwkh", 0), change("summer_base_hot28_dwkh", 0));
+    // @internal-end
+  }
 
+  function renderValidationDiagnostics({ ablation, pv, cooling }) {
+    if (!isPublic()) renderValidationAblation(ablation);
     const { hindcast, vaud, production_PV50: future } = pv;
     $("#validation-pv").innerHTML = methodTable([
       t("对象", "Case"), t("按装机运行时长折算（kWh/kWp）", "Yield adjusted for time in service (kWh/kWp)"),
@@ -4800,7 +4866,9 @@
       [validationFutureRun(), fmtInt(future.yield_exposure_kWh_kWp), fmtInt(future.yield_year_end_kWh_kWp),
         validationPercent(future.self_consumption_pct)],
     ]);
-    $("#validation-pv-note").textContent = t(
+    $("#validation-pv-note").textContent = isPublic()
+      ? "The 2024 Lausanne synthetic building stock records all rooftop solar capacity at the earliest installation date, so later additions may count too early. The 2050 projection uses typical Lausanne weather and 50% of suitable roof area. Vaud uses midyear capacity to estimate annual average capacity."
+      : t(
       "PopSynth 把每栋建筑的全部光伏容量记在最早的安装日期，后续扩容有可能被提前计入 2024 年的发电量。模拟根据建筑编号分配 {0} 种朝向（南向、西南向、东西向），2050 年采用 PV50 情景和 TMYx 典型气象年。沃州用年中装机容量估算全年平均容量。Walch 等（2021）的平屋顶发电量估计比实测高 {1}%。",
       "PopSynth assigns a building’s total PV capacity to its earliest installation date, so later additions may count too early in the 2024 run. The model assigns one of {0} orientations (south, southwest and east–west) from the building ID. The 2050 run uses the PV50 scenario and typical-year TMYx weather. Vaud uses midyear capacity as a proxy for the annual average. Walch et al. (2021) estimated {1}% more annual generation than measured on flat roofs.",
       Object.keys(pv.orientations).length, pv.walch.Aargau_16_roofs_annual_bias_pct);
@@ -4817,7 +4885,9 @@
       [t("2050 年可逆热泵全部用于制冷（本模型）", "2050 cooling with all reversible heat pumps (ours)"),
         fmt(full.cooling_GWh_e, 3), fmt(full.jja_heating_GWh_th), exposure(full)],
     ]);
-    $("#validation-cooling-note").textContent = t(
+    $("#validation-cooling-note").textContent = isPublic()
+      ? "Both cases use the same 2050 synthetic building stock and typical Lausanne weather. The free-running case starts from June 1 indoor conditions simulated without cooling."
+      : t(
       "关闭制冷和夏季供暖的情景，以全年无制冷模拟在 6 月 1 日的室温为起点。修正编号为 {0} 的建筑面积后，用电最多的一栋建筑占总制冷用电的比例从 {1} 降至 {2}。两种情景采用同一批 2050 年建筑和 TMYx 典型气象年。",
       "The free-running scenario starts from the June 1 thermal state of the annual run with cooling off. After correcting floor area for building {0}, the largest single-building share of cooling electricity fell from {1} to {2}. Both cases use the same 2050 building stock and typical-year TMYx weather.",
       legacy.top_building_egid, validationPercent(legacy.top_building_share_pct), validationPercent(full.top_building_share_pct));
@@ -4931,9 +5001,11 @@
   }
 
   function renderReplaySummary() {
+    // @internal-begin
     const trajectories = state.core.meta.appliance_trajectories_per_season || {};
     $("#method-replay-summary").textContent =
       t("GMM 读取 13 项社会人口学输入，下游加入聚类标签形成 14 项。16 户洛桑住户各生成 10 条随机轨迹，冬季 {0} 条、春季 {1} 条。夏季采用对齐星期的春季回放。", "The GMM takes 13 demographic features. The occupancy and appliance models also receive the derived cluster label. Each of 16 Lausanne households has 10 stochastic profiles, with {0} winter and {1} spring profiles. Summer uses spring profiles aligned by weekday.", fmtInt(trajectories.winter), fmtInt(trajectories.spring));
+    // @internal-end
   }
 
   function renderWetDay() {

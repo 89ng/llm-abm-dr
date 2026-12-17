@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 from bisect import bisect_right
 from collections import Counter, defaultdict
+from contextlib import nullcontext
 import csv
 import functools
 from html import escape
@@ -363,9 +364,9 @@ def _method_flowcharts():
 PORTS = {"left": (0, 0.5), "right": (1, 0.5), "top": (0.5, 0), "bottom": (0.5, 1)}
 
 
-def _drawio_xml(name, graph):
+def _drawio_xml(name, graph, languages=("zh", "en")):
     mxfile = ET.Element("mxfile", host="app.diagrams.net")
-    for index, lang in enumerate(("zh", "en")):
+    for index, lang in enumerate(languages):
         diagram = ET.SubElement(mxfile, "diagram", id=f"{name}-{lang}", name=graph["title"][index])
         _drawio_page(diagram, graph, index)
     ET.indent(mxfile)
@@ -655,13 +656,16 @@ def _overview_summary(bundle: dict) -> dict:
     }
 
 
-def _write_json(path: Path, payload: dict) -> None:
+def _write_json(path: Path, payload: dict, *, public=False) -> None:
     data = json.dumps(payload, allow_nan=False, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if public:
+        # Keep arm keys consistent with the exported controls and script, including inspectors.
+        data = data.replace(b'"direct_2h_staggered"', b'"staggered"')
     if not path.is_file() or path.read_bytes() != data:
         path.write_bytes(data)
 
 
-def _scenario_detail(bundle: dict, insp_dir: Path) -> dict:
+def _scenario_detail(bundle: dict, insp_dir: Path, *, public=False) -> dict:
     insp_dir.mkdir(parents=True, exist_ok=True)
     primary = bundle.get("inspector_buildings", {})
     supplemental = bundle.get("inspector_buildings_supplemental", {})
@@ -681,7 +685,7 @@ def _scenario_detail(bundle: dict, insp_dir: Path) -> dict:
         }
         out_file = insp_dir / f"{egid}.json"
         stale_files.discard(out_file)
-        _write_json(out_file, payload)
+        _write_json(out_file, payload, public=public)
         inspector_index.append(
             {
                 "egid": egid,
@@ -924,10 +928,18 @@ def _spatial_columns(geo, growth, stock, outcomes):
                 outcomes={k: columns(v) for k, v in outcomes.items()})
 
 
-def _portal_methods(bundle, output_dir, thermal_map_json):
+def _portal_methods(bundle, output_dir, thermal_map_json, *, public=False):
     reference = load_method_reference(bundle, thermal_map_json)
     diagrams = output_dir / "diagrams"
     diagrams.mkdir(exist_ok=True)
+    if public:
+        from .public_portal import project_methods
+
+        reference = project_methods(reference)
+        graph = reference["flowcharts"]["dr"]
+        (diagrams / DIAGRAM_FILES["dr"]).write_bytes(_drawio_xml("dr", graph, ("en",)))
+        _write_json(output_dir / "data/methods.json", {"method_reference": reference}, public=True)
+        return
     for name, filename in DIAGRAM_FILES.items():
         (diagrams / filename).write_bytes(_drawio_xml(name, reference["flowcharts"][name]))
     _write_json(output_dir / "data/methods.json", {
@@ -936,15 +948,27 @@ def _portal_methods(bundle, output_dir, thermal_map_json):
     })
 
 
-def build_portal(study_dir: Path, output_dir: Path, *, scenario_ids=None,
+def build_portal(study_dir: Path, output_dir: Path, *, public=False, scenario_ids=None,
                  boundary_geojson: Path = DEFAULT_BOUNDARY, communes_csv: Path = DEFAULT_COMMUNES,
                  thermal_map_json: Path = DEFAULT_THERMAL_MAP, herus_root: Path = Path("HERUS_ABM_data")) -> dict:
     """Package schema v2, retaining only compact summaries and keyed arrays between bundles."""
+    from . import public_portal
+
+    study_dir, output_dir = Path(study_dir), Path(output_dir)
+    destination = (public_portal.destination(output_dir, study_dir, Path(herus_root))
+                   if public else nullcontext(output_dir))
+    with destination as target:
+        return _package_portal(study_dir, target, scenario_ids, boundary_geojson, communes_csv,
+                               thermal_map_json, herus_root, public=public)
+
+
+def _package_portal(study_dir, output_dir, scenario_ids, boundary_geojson, communes_csv,
+                    thermal_map_json, herus_root, *, public):
+    from . import public_portal
     from .herus_sampler import load_herus_population
     from .regional_portal_metrics import METRIC_DEFINITIONS, PRIMARY_ENERGY_PROFILE, WATER, quadrant_kpis
     from .regional_scenarios import BUNDLE, LEGACY_PAIR, S1, S2, SCENARIO_ORDER, SCENARIO_SPECS
 
-    study_dir, output_dir = Path(study_dir), Path(output_dir)
     ids = list(SCENARIO_ORDER if scenario_ids is None else scenario_ids)
     if not ids or len(set(ids)) != len(ids) or set(ids).difference(SCENARIO_ORDER):
         raise ValueError("expected distinct registered scenario IDs")
@@ -976,7 +1000,7 @@ def build_portal(study_dir: Path, output_dir: Path, *, scenario_ids=None,
             totals[spec.stock_key], stocks[spec.stock_key] = counts, cells
         bundle = json.loads(path.read_bytes())
         if key == S1:
-            _portal_methods(bundle, output_dir, thermal_map_json)
+            _portal_methods(bundle, output_dir, thermal_map_json, public=public)
         if key in ids:
             outcomes[key] = _portal_outcomes(key, bundle["spatial_grids"], growth[spec.growth], geo)
             stock = totals[spec.stock_key]
@@ -984,19 +1008,29 @@ def build_portal(study_dir: Path, output_dir: Path, *, scenario_ids=None,
                          summary=_portal_summary(bundle), detail_url=f"data/scenarios/{key}.json",
                          inspectors_dir=f"data/inspectors_{key}")
             core["scenarios"][key] = entry
-            detail = _scenario_detail(bundle, output_dir / entry["inspectors_dir"])
+            detail = _scenario_detail(bundle, output_dir / entry["inspectors_dir"], public=public)
             # The spatial tab needs membership without downloading multi-MB detail files.
             entry["inspector_egids"] = [item["egid"] for item in detail["inspector_index"]]
             del detail["spatial_grids"]
             inspector_count += len(detail["inspector_index"])
-            _write_json(output_dir / entry["detail_url"], detail)
+            if public:
+                # Only the inspector's timestep is needed from the run metadata.
+                detail["meta"] = _pick(detail["meta"], "time_step_minutes")
+                del detail["sensitivities"]
+            _write_json(output_dir / entry["detail_url"], detail, public=public)
             del detail
         del bundle
     _write_json(data / "spatial_overview.json", _spatial_columns(geo, growth, stocks, outcomes))
-    _write_json(data / "validation.json", load_validation_summary(study_dir))
-    _write_json(data / "core.json", core)
-    for name in ("index.html", "styles.css", "app.js"):
-        shutil.copy2(ASSETS_DIR / name, output_dir / name)
+    validation = load_validation_summary(study_dir)
+    if public:
+        public_portal.project_core(core)
+        validation = public_portal.project_validation(validation)
+        public_portal.write_assets(ASSETS_DIR, output_dir)
+    else:
+        for name in ("index.html", "styles.css", "app.js"):
+            shutil.copy2(ASSETS_DIR / name, output_dir / name)
+    _write_json(data / "validation.json", validation, public=public)
+    _write_json(data / "core.json", core, public=public)
     return dict(core_bytes=(data / "core.json").stat().st_size,
                 spatial_bytes=(data / "spatial_overview.json").stat().st_size,
                 grid_count=len(geo), inspector_count=inspector_count, scenario_count=len(ids))
@@ -1013,6 +1047,7 @@ def serve_dashboard(directory: Path, host: str, port: int) -> None:
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--portal", action="store_true", help="package the schema-v2 eight-scenario portal")
+    parser.add_argument("--public", action="store_true", help="export the English-only public portal (requires --portal)")
     parser.add_argument("--study-dir", type=Path, default=DEFAULT_INPUT.parent)
     parser.add_argument("--input-json", type=Path, default=DEFAULT_INPUT)
     parser.add_argument("--scenario2-json", type=Path, help="second scenario bundle (defaults to scenario_2pct_wfh/dashboard_data.json beside the primary input)")
@@ -1025,9 +1060,11 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--port", type=int, default=8890)
     args = parser.parse_args(argv)
 
+    if args.public and not args.portal:
+        parser.error("--public requires --portal")
     if args.portal:
-        output = args.output_dir or args.study_dir / "portal"
-        stats = build_portal(args.study_dir, output, boundary_geojson=args.boundary_geojson,
+        output = args.output_dir or args.study_dir / ("portal_public" if args.public else "portal")
+        stats = build_portal(args.study_dir, output, public=args.public, boundary_geojson=args.boundary_geojson,
                              communes_csv=args.communes_csv, thermal_map_json=args.thermal_map_json)
         print(f"Built portal in {output}: {stats}", flush=True)
         if args.serve:

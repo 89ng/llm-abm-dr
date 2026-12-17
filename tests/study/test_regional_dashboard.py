@@ -933,7 +933,7 @@ const controls = Object.fromEntries(Object.entries(markup.controls).map(([group,
     return button;
   }),
 ]));
-const languages = ["zh", "en"].map((lang) => {
+const languages = (markup.public ? [] : ["zh", "en"]).map((lang) => {
   const button = get("#lang-" + lang);
   button.dataset.lang = lang;
   return button;
@@ -986,9 +986,11 @@ get("#flt-search").value = "";
 const select = get("#ctrl-thermal-layer");
 select.selectedOptions = [{textContent: "H/A"}];
 get("#validation-ekz-day").value = "weekday";
+if (markup.public) get("html").className = "portal public";
 const document = {
   documentElement: get("html"),
   querySelector: (selector) => {
+    if (markup.public && /^#[\w-]+$/.test(selector) && !markup.ids.includes(selector.slice(1))) return null;
     const button = selector.match(/^#([^ ]+) \[data-value="([^"]+)"\]$/);
     return button ? controls[button[1]].find((entry) => entry.dataset.value === button[2]) : get(selector);
   },
@@ -1071,24 +1073,29 @@ const noHan = () => {
 """
 
 
-def run_study_harness(node, built_dashboard, script, *, portal=False):
+def run_study_harness(node, built_dashboard, script, *, portal=False, public=False):
+    source = built_dashboard if public else dash.ASSETS_DIR
     assets = DashboardMarkup()
-    assets.feed((dash.ASSETS_DIR / "index.html").read_text(encoding="utf-8"))
+    assets.feed((source / "index.html").read_text(encoding="utf-8"))
     markup = {
         "controls": {key: [{"attrs": attrs, "text": assets.text[id(attrs)]} for attrs in buttons]
                      for key, buttons in assets.controls.items()},
         "groups": [attrs for _, attrs in assets.tags if attrs.get("id") in assets.controls and "data-i18n-aria" in attrs],
         "tabs": [attrs["data-layer"] for _, attrs in assets.tags if attrs.get("role") == "tab"],
     }
+    if public:
+        markup["public"] = True
+        markup["ids"] = [attrs["id"] for _, attrs in assets.tags if "id" in attrs]
     if portal:
         markup["portal"] = True
         markup["staticText"] = [(assets.text.get(id(attrs), ""), attrs["data-i18n"])
                                 for _, attrs in assets.tags if "data-i18n" in attrs]
         markup["controls"].update({"po-" + key: buttons for key, buttons in markup["controls"].items()
                                    if key.startswith("comparison-")})
-    proc = subprocess.run([node, "-e", _STUDY_HARNESS + script, str(dash.ASSETS_DIR / "app.js"), str(built_dashboard)],
+    proc = subprocess.run([node, "-e", _STUDY_HARNESS + script, str(source / "app.js"), str(built_dashboard)],
                           input=json.dumps(markup), capture_output=True, text=True, timeout=30)
     assert proc.returncode == 0, proc.stderr
+    return proc.stdout
 
 
 def test_m3_renders_all_controls_and_preserves_selection(node, built_dashboard):
@@ -1961,17 +1968,18 @@ def test_inspector_records_and_pending_requests_are_scoped_to_scenario(node, bui
 """)
 
 
-@pytest.mark.parametrize("package", ["built_dashboard", "built_portal"])
+@pytest.mark.parametrize("package", ["built_dashboard", "built_portal", "built_public_portal"])
 def test_dashboard_browser_layout_at_audited_widths(tmp_path, request, package):
-    built_dashboard = request.getfixturevalue(package)
     browser = next((binary for name in ("chromium", "chromium-browser", "google-chrome", "chrome-headless-shell")
                     if (binary := shutil.which(name))), None)
     if not browser:
         pytest.skip("Chromium is required to measure browser SVG text and responsive layout")
+    built_dashboard = request.getfixturevalue(package)
     # Exercise each real package at exact CSS widths, including both sides of the matrix breakpoint.
     (tmp_path / "data").symlink_to(built_dashboard / "data", target_is_directory=True)
+    source = built_dashboard if package == "built_public_portal" else dash.ASSETS_DIR
     for filename in ("index.html", "app.js", "styles.css"):
-        shutil.copy2(dash.ASSETS_DIR / filename, tmp_path)
+        shutil.copy2(source / filename, tmp_path)
     runner = tmp_path / "layout.html"
     runner.write_text(r"""
 <!DOCTYPE html>
@@ -2013,8 +2021,9 @@ async function exercise(frame, width) {
     throw Error("Loading failed for " + layer + " " + doc.querySelector("#scenario-status").textContent);
   };
   if (portal) check(doc.querySelector(".layer.active").id === "layer-project-overview", "Default tab");
-  for (const lang of ["zh", "en"]) {
-    click(`#lang-switch [data-lang="${lang}"]`);
+  const external = doc.documentElement.classList.contains("public");
+  for (const lang of external ? ["en"] : ["zh", "en"]) {
+    if (!external) click(`#lang-switch [data-lang="${lang}"]`);
     const context = `${lang} ${width}px`;
     const swatches = () => {
       for (const el of doc.querySelectorAll(".layer.active .sw-svg")) {
@@ -2035,7 +2044,7 @@ async function exercise(frame, width) {
       const sameRow = (a,b) => Math.abs(a.getBoundingClientRect().top - b.getBoundingClientRect().top) < 1;
       check(sameRow(quadrants[0], quadrants[1]) === (width >= 1280), "Quadrant layout " + context);
       const charts = quadrants[0].querySelectorAll(".matrix-chart");
-      check(sameRow(charts[0], charts[1]) === (width >= 600), "Chart layout " + context);
+      check(sameRow(charts[0], charts[1]) === (width >= (external ? 680 : 600)), "Chart layout " + context);
       const overview = doc.querySelector("#layer-project-overview");
       check(!/\bEV\b|电动汽车|kWh\/15 min|×10³ kW|m³\/event/.test(overview.textContent), "Obsolete copy " + context);
       const tree = overview.querySelector("#po-intro svg.scenario-tree");
@@ -2055,6 +2064,15 @@ async function exercise(frame, width) {
         });
       };
       checkSvg(tree, context);
+      if (external) {
+        for (const label of tree.querySelectorAll(".tree-label")) {
+          const box = label.closest("svg").querySelectorAll(".tree-node");
+          check([...box].some(node => fits(label.getBoundingClientRect(), node.getBoundingClientRect())),
+            `Tree box clips ${label.textContent} at ${context}`);
+        }
+        for (const svg of doc.querySelectorAll("#tech-bars .chart-plot-scroll > svg")) checkSvg(svg, context);
+        check(doc.querySelector('#po-matrix-layout .active').dataset.value === "quad-2x3", "Public default");
+      }
       const matrix = doc.querySelector("#po-matrix");
       const layouts = [...doc.querySelectorAll("#po-matrix-layout button")];
       check(layouts.length === 4, "Layout switch " + context);
@@ -2073,6 +2091,10 @@ async function exercise(frame, width) {
         if (lang === "en") check(!/[\u4e00-\u9fff]/.test(matrix.closest("article").textContent), "Han text " + where);
         const swatches = [...doc.querySelectorAll("#po-matrix-key span")];
         check(swatches.length === (quad ? 3 : 5), "Legend count " + where);
+        if (external) for (const node of doc.querySelectorAll(
+          ".quadrant-heading, #po-matrix-key span, #tech-maps h3, #tech-bars h3, .comparison-banner, .scenario-caption")) {
+          check(node.scrollWidth <= node.clientWidth + 1, "Clipped heading " + where + node.textContent);
+        }
         for (const panel of panels) {
           const energy = [...panel.querySelectorAll('.matrix-chart[data-system="energy"]')];
           const water = [...panel.querySelectorAll('.matrix-chart[data-system="water"]')];
@@ -2117,7 +2139,7 @@ async function exercise(frame, width) {
       doc.querySelector("#layer-project-overview details").open = true;
       check(doc.documentElement.scrollWidth === doc.documentElement.clientWidth, "Open definitions " + context);
     }
-    if (width === 1440) {
+    if (!external && width === 1440) {
       click('[data-layer="overview"]');
       for (const tab of doc.querySelectorAll("#comparison-season-tabs button")) {
         tab.click();
@@ -2137,7 +2159,7 @@ async function exercise(frame, width) {
         }
       }
     }
-    await waitForLayer("summary");
+    if (!external) await waitForLayer("summary");
     for (const control of doc.querySelectorAll("#tradeoff-metric-tabs button, #sens-tabs button")) {
       control.click();
       axes();
@@ -2710,3 +2732,269 @@ test(async () => {
     assert.equal(requests.filter((path) => path === url).length, 1, url);
 });
 """, portal=True)
+
+
+@pytest.fixture(scope="module")
+def built_public_portal(tmp_path_factory):
+    from urban_energy.study.regional_scenarios import BUNDLE, SCENARIO_SPECS
+
+    study = dash.REPO_ROOT / dash.DEFAULT_INPUT.parent
+    if not all((study / spec.directory / BUNDLE).is_file() for spec in SCENARIO_SPECS.values()):
+        pytest.skip("Requires the eight Lausanne simulation bundles")
+    output = tmp_path_factory.mktemp("release") / "portal_public"
+    stats = dash.build_portal(study, output, public=True)
+    assert stats["scenario_count"] == 8 and stats["grid_count"] == 1470
+    return output
+
+
+_PUBLIC_BANNED = (
+    r"[\u4e00-\u9fff]|M1\+M2\+M3|\b(?:TE|HT|M1|M2|M3|EV)\b|HERUS|PopSynth|[Pp]laceholder|[Ii]llustrative|"
+    r"16 (?:pilot|Lausanne)|donor|21-day|direct_2h_staggered|Cluster 0|A0 → A4|Legacy Overview|"
+    r"file://|/home/zhang/|\.csv\b|propagator_parity|WCC α|LR *\+ *HR|\bBAU\b|Worst-case|\bTMYx\b"
+)
+
+
+def test_public_release_files_and_copy(built_public_portal):
+    output = built_public_portal
+    html = (output / "index.html").read_text()
+    assert '<html lang="en" class="portal public">' in html
+    assert "<title>Lausanne 2050 Residential Energy &amp; Demand Response</title>" in html
+    assert "Technology Diffusion · Economic-Only vs. Behavioral + Social" in html
+    assert "data-i18n" not in html
+    assert "Provisional" in html and "Preliminary · Updating" in html
+    assert "32,146 buildings, 151,293 dwellings" in html and "40,705 buildings, 195,464 dwellings" in html
+    assert "Lausanne 2050 synthetic building stock" in html and html.count("<dt>Release status</dt>") == 1
+    parsed = DashboardMarkup()
+    parsed.feed(html)
+    tabs = [(attrs["data-layer"], parsed.text[id(attrs)]) for _, attrs in parsed.tags if attrs.get("role") == "tab"]
+    assert tabs == [
+        ("project-overview", "01 Project Overview"), ("spatial", "02 Spatial Map"),
+        ("temporal", "03 Profiles & Equity"), ("inspector", "04 Building Inspector"),
+        ("method-dr", "Framework & DR"), ("validation", "Validation"),
+    ]
+    assert [a["id"] for _, a in parsed.tags if a.get("role") == "tabpanel"] == ["layer-" + tab for tab, _ in tabs]
+    ids = [a["id"] for _, a in parsed.tags if "id" in a]
+    assert len(ids) == len(set(ids))
+    assert {"lang-switch", "validation-ablation", "validation-ablation-note", "comparison-banner"}.isdisjoint(ids)
+    assert "po-comparison-banner" in ids
+    for b in parsed.controls["po-matrix-layout"]:
+        active = b["data-value"] == "quad-2x3"
+        assert (b["aria-pressed"] == "true") == ("active" in b["class"].split()) == active
+    for tag, attrs in parsed.tags:
+        for key in ("href", "src"):
+            if key in attrs:
+                assert (output / attrs[key]).is_file()
+    core = json.loads((output / "data/core.json").read_bytes())
+    assert core["release"] == "public"
+    for scenario in core["scenarios"].values():
+        low, routine = scenario["growth"] == "1pct", scenario["occupancy"] == "routine"
+        tech = "Economic-Only" if scenario["technology"] == "te" else "Behavioral + Social"
+        full = "1% Growth · Moderate Climate" if low else "2% Growth · High Warming (+2.5°C, ~RCP 6)"
+        short = "1% Moderate" if low else "2% High Warming (~RCP 6)"
+        assert scenario["label_en"] == f"{full} · {tech} · {'Routine' if routine else 'Expanded WFH'}"
+        assert scenario["short_en"] == f"{short} · {tech} · {'Routine' if routine else 'WFH'}"
+        assert (output / scenario["detail_url"]).is_file()
+        assert all((output / scenario["inspectors_dir"] / f"{egid}.json").is_file()
+                   for egid in scenario["inspector_egids"])
+    assert "ablation" not in json.loads((output / core["validation_url"]).read_bytes())
+    assert "Preliminary results — actively updated." in core["water"]["note_en"]
+    for file in output.rglob("*"):
+        assert not file.is_symlink()
+        if file.is_dir():
+            continue
+        assert file.is_file()
+        text = file.read_text()
+        assert not _HAN.search(text), file
+        if file.suffix == ".json":
+            # Skip the numeric time series, checking every unique key and string value.
+            text = "\n".join(set(re.findall(r'"((?:[^"\\]|\\.)*)"', text)))
+        # M2 in a path such as "M2 7 H30" is an SVG command, not a navigation label.
+        if file.suffix == ".js":
+            text = re.sub(r'"M\d+ [\d H]+"', "", text)
+        match = re.search(_PUBLIC_BANNED, text.replace(' placeholder="Search EGID / era…"', ""))
+        assert not match, (file, match.group())
+
+
+def test_public_all_tabs_layouts_and_routes(node, built_public_portal):
+    run_study_harness(node, built_public_portal, _PORTAL_HARNESS + f"const banned = new RegExp({json.dumps(_PUBLIC_BANNED)});" + r"""
+const copyOf = (node) => [node.textContent, node.innerHTML, node.title, node.attrs["aria-label"],
+  ...node.children.map(copyOf)].join(" ");
+const audit = () => {
+  noHan();
+  for (const [id, node] of nodes) {
+    const copy = copyOf(node);
+    const match = banned.exec(copy);
+    if (match) assert.fail(id + " " + copy.slice(Math.max(0, match.index-40), match.index+80));
+  }
+};
+test(async () => {
+  sandbox.window.location.href = "http://localhost/?lang=zh#layer-summary";
+  await loaded();
+  assert.equal(document.documentElement.lang, "en");
+  assert.equal(state.lang, "en");
+  assert.equal(state.layer, "project-overview");
+  assert.equal(document.querySelector("#lang-switch"), null);
+  for (const name of ["overview", "summary", "method-thermal", "method-nonhvac", "unknown"]) {
+    assert.equal(document.querySelector("#layer-" + name), null);
+    clickTab("spatial");
+    sandbox.window.location.href = "http://localhost/?lang=zh#" + name;
+    windowEvents.hashchange();
+    assert.equal(state.layer, "project-overview");
+  }
+  assert.equal(document.querySelector("#validation-ablation"), null);
+  const group = "po-matrix-layout";
+  assert.equal(portal.matrixLayout, "quad-2x3");
+  pressed(group, "quad-2x3");
+  assert.equal(optionCount("po-pair-a"), 8);
+  assert.equal(buttons(group).length, 4);
+  for (const id of state.core.scenario_order) {
+    change("po-pair-a", id);
+    audit();
+  }
+  assert.match(copyOf(get("#po-comparison-banner")), /Expanded WFH target 65%/);
+  assert.match(copyOf(get("#tech-legend")), /Economic-Only.*Behavioral \+ Social/);
+  assert.match(copyOf(get("#tech-maps")), /Behavioral \+ Social/);
+  for (const width of [1300, 959, 375]) {
+    sandbox.window.innerWidth = width;
+    windowEvents.treeResize();
+    const tree = chart("po-tree");
+    assert.match(copyOf(tree), /High Warming \(\+2.5°C, ~RCP 6\)/);
+    const boxes = marks(tree, "rect");
+    const labels = marks(tree, "text").filter(n => n.className.startsWith("tree-label"));
+    assert.equal(labels.length, boxes.length);
+    labels.forEach((label, i) => {
+      const box = boxes[i].attrs, half = label.getComputedTextLength()/2;
+      assert.ok(+label.attrs.x - half >= +box.x + 6 && +label.attrs.x + half <= +box.x + +box.width - 6,
+        label.textContent);
+    });
+    for (const layout of ["quad-3x2", "quad-2x3", "occ-lr", "occ-tb"]) {
+      click(group, layout);
+      pressed(group, layout);
+      const matrix = get("#po-matrix"), quad = layout.startsWith("quad");
+      assert.equal(matrix.dataset.layout, layout);
+      assert.match(copyOf(matrix), /Preliminary · Updating/);
+      assert.match(copyOf(get("#po-matrix-key")), /Water \(provisional\)/);
+      if (quad) {
+        for (const text of ["← Economic-Only", "Behavioral + Social →", "↑ 2% Growth · High Warming (+2.5°C, ~RCP 6)",
+          "↓ 1% Growth · Moderate Climate", "1% Moderate Climate · Economic-Only",
+          "2% High Warming (~RCP 6) · Behavioral + Social"]) assert.ok(copyOf(matrix).includes(text), text);
+      } else {
+        assert.deepEqual(get("#po-matrix-key").children.slice(0,4).map(n => n.textContent),
+          ["1% Moderate", "2% High Warming (~RCP 6)"].flatMap(c => [c+" · Economic-Only", c+" · Behavioral + Social"]));
+      }
+      const charts = findAll(matrix, "svg");
+      assert.equal(charts.length, quad ? 24 : 12);
+      for (const svg of charts) {
+        const [,,w,h] = svg.attrs.viewBox.split(" ").map(Number);
+        const values = marks(svg, "text").filter(n => n.className === "bar-value");
+        values.forEach(({attrs: {x, y}}, i) => {
+          assert.ok(+x >= 12 && +x <= w-12 && +y > 14 && +y < h-14);
+          if (i) assert.ok(x - values[i-1].attrs.x >= 24);
+        });
+      }
+      audit();
+    }
+  }
+  for (const tab of tabs) {
+    const name = tab.dataset.layer;
+    clickTab(name);
+    await settle();
+    assert.equal(state.layer, name);
+    assert.equal(get("#layer-" + name).hidden, false);
+    if (name === "inspector" || name === "temporal") {
+      for (const id of state.core.scenario_order) {
+        await change("ctrl-scenario", id);
+        await settle();
+        assert.equal(state.scenario, id);
+        if (name === "inspector") assert.ok(state.inspectorRecord);
+        if (name === "temporal") click("equity-dim-tabs", "location_tier", "dim");
+        audit();
+      }
+    }
+    if (name === "method-dr") assert.ok(chart("method-dr-flow") && chart("method-day-chart"));
+    if (name === "validation") {
+      const card = get("#validation-scorecard").innerHTML;
+      assert.match(card, /2024 Lausanne synthetic building stock/);
+      const links = [...card.matchAll(/href="([^"]+)"/g)];
+      assert.ok(links.length >= 8 && links.every(([,href]) => href.startsWith("https://")));
+      assert.match(get("#validation-ekz-note").textContent, /sharper evening peak than the EKZ aggregate meter benchmark/);
+      for (const group of ["meter", "heating", "ekz", "sion"]) for (const b of buttons("validation-"+group+"-tabs")) {
+        b.events.click();
+        audit();
+      }
+    }
+    audit();
+  }
+});
+""", portal=True, public=True)
+
+
+def test_public_matrix_svg_text_bounds(node, built_public_portal):
+    """Check the generated SVG coordinates with actual font advances even without a browser."""
+    image_font = pytest.importorskip("PIL.ImageFont")
+    if not shutil.which("fc-match"):
+        pytest.skip("fontconfig is required to resolve the matrix's Arial fallback")
+    fonts = {}
+    for bold in (False, True):
+        family = "Arial:style=Bold" if bold else "Arial"
+        path = subprocess.check_output(["fc-match", "-f", "%{file}", family], text=True)
+        fonts[bold] = image_font.truetype(path, 100)
+    charts = run_study_harness(node, built_public_portal, _PORTAL_HARNESS + r"""
+test(async () => {
+  await loaded();
+  const charts = [];
+  for (const width of [375, 1300]) {
+    sandbox.window.innerWidth = width;
+    for (const layout of ["quad-3x2", "quad-2x3", "occ-lr", "occ-tb"]) {
+      click("po-matrix-layout", layout);
+      for (const svg of findAll(get("#po-matrix"), "svg")) {
+        charts.push([layout, svg.attrs.viewBox,
+          marks(svg, "text").map(n => [n.textContent, n.attrs]),
+          marks(svg, "line").filter(n => n.className === "matrix-divider").map(n => +n.attrs.x1)]);
+      }
+    }
+  }
+  console.log(JSON.stringify(charts));
+});
+""", portal=True, public=True)
+    for layout, view, labels, dividers in json.loads(charts):
+        _, _, width, height = map(float, view.split())
+        scale = (10.5 if layout == "quad-2x3" else 11) / 100
+        bounds = []
+        for text, attrs in labels:
+            font = fonts[attrs.get("class") in ("metric-unit", "bar-value")]
+            x, y = float(attrs["x"]), float(attrs["y"])
+            advance = float(attrs.get("textLength", font.getlength(text) * scale))
+            left = x - advance * {"start": 0, "middle": .5, "end": 1}[attrs["text-anchor"]]
+            right = left + advance
+            _, ascent, _, descent = font.getbbox(text, anchor="ls")
+            top, bottom = y + ascent * scale, y + descent * scale
+            assert 0 <= left < right <= width and 0 <= top < bottom <= height, (layout, text)
+            if bottom > 29:
+                assert all(d <= left or d >= right for d in dividers), (layout, text)
+            for other, l, r, t, b in bounds:
+                assert right <= l or left >= r or bottom <= t or top >= b, (layout, text, other)
+            bounds.append((text, left, right, top, bottom))
+
+
+def test_public_destination_guards_and_rebuild(tmp_path):
+    from urban_energy.study.public_portal import destination
+
+    study, stock = tmp_path / "study", tmp_path / "stock"
+    for path in [study, study / "portal", study / "dashboard", study / "scenario_2pct_wfh",
+                 study / "scenarios" / "example", stock]:
+        with pytest.raises(ValueError, match="protected"), destination(path, study, stock):
+            pytest.fail("entered protected destination")
+    output = study / "portal_public"
+    with destination(output, study, stock) as site:
+        (site / "data").mkdir(parents=True)
+        (site / "data/core.json").write_text('{"release":"public"}')
+        (site / "stale").symlink_to(study)
+    with pytest.raises(RuntimeError), destination(output, study, stock):
+        raise RuntimeError("interrupted")
+    assert (output / "stale").is_symlink()
+    with destination(output, study, stock) as site:
+        site.mkdir()
+        (site / "index.html").write_text("new")
+    assert list(output.iterdir()) == [output / "index.html"]
+    assert (output / "index.html").read_text() == "new"
