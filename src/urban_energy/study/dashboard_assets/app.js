@@ -291,6 +291,7 @@
   }
 
   function loadResource(key) {
+    if (isPublic() && key !== "spatial") return;
     if (portal.pending.has(key)) return portal.pending.get(key);
     const url = state.core.scenarios[key]?.detail_url || state.core[`${key}_url`];
     portal.errors.delete(key);
@@ -354,17 +355,17 @@
 
   const scenarioOptions = () => state.core.scenario_order.map((id) =>
     [id, isPublic() ? localized(state.core.scenarios[id], "short") : scenarioLabel(id)]);
-  const pairControls = [
+  const pairControls = () => [
     ["pair", "po-pair-a", "po-pair-b", "po-pair-swap", () => renderOverview(comparisonScope(true))],
     ["contexts", "tech-ctx-left", "tech-ctx-right", "tech-ctx-swap", () => renderTechnology()],
     ["waterPair", "water-pair-a", "water-pair-b", "water-pair-swap", renderWater],
     ["mapPair", "ctrl-spatial-a", "ctrl-spatial-b", "ctrl-spatial-swap", () => renderSpatial()],
-  ];
+  ].filter(([, left, right, swap]) => $(`#${left}`) && $(`#${right}`) && $(`#${swap}`));
 
   function renderPortalControls() {
     const options = scenarioOptions();
-    fillSelect("ctrl-scenario", options, state.scenario);
-    for (const [key, left, right] of pairControls) {
+    if (!isPublic()) fillSelect("ctrl-scenario", options, state.scenario);
+    for (const [key, left, right] of pairControls()) {
       const [a, b] = portal[key];
       const choices = key === "contexts" ? contextOptions() : options;
       fillSelect(left, choices, a, b);
@@ -380,8 +381,7 @@
       state.pinnedGrid = state.hoveredGrid = state.inspEgid = state.inspectorRecord = null;
       indexScenarioBuildings();
     }
-    $("#ctrl-scenario").value = id;
-    if (isPublic()) updateSelectionLabel($("#ctrl-scenario"), localized(state.core.scenarios[id], "short"));
+    if (!isPublic()) $("#ctrl-scenario").value = id;
   }
 
   function setupPortal() {
@@ -391,7 +391,7 @@
     portal.waterPair = [...portal.pair];
     selectScenario(state.core.default_id);
     renderPortalControls();
-    for (const [key, left, right, swap, render] of pairControls) {
+    for (const [key, left, right, swap, render] of pairControls()) {
       const update = () => { renderPortalControls(); render(); };
       [left, right].forEach((id, i) => $(`#${id}`).addEventListener("change", (event) => {
         const next = event.target.value;
@@ -400,13 +400,14 @@
       }));
       $(`#${swap}`).addEventListener("click", () => { portal[key].reverse(); update(); });
     }
-    const route = () => {
+    const parseRoute = () => {
+      if (isPublic()) return switchLayer("project-overview");
       const url = new URL(window.location.href);
       selectScenario(url.searchParams.get("scenario") || state.scenario);
       const layer = url.hash.slice(1).replace(/^layer-/, "");
       switchLayer($$(".tab-btn").some((tab) => tab.dataset.layer === layer) ? layer : "project-overview");
     };
-    window.addEventListener("hashchange", route);
+    window.addEventListener("hashchange", parseRoute);
     setupMetricHelp();
     const header = $(".topbar");
     const offset = () => document.documentElement.style.setProperty("--topbar-h", `${header.offsetHeight}px`);
@@ -418,14 +419,14 @@
     window.matchMedia?.("(max-width: 959px)").addEventListener("change", renderScenarioTree);
     offset();
     loadResource("spatial");
-    route();
+    parseRoute();
   }
 
   function updateRoute() {
     if (!isPortal()) return;
     const url = new URL(window.location.href);
     url.hash = state.layer;
-    if (url.protocol !== "file:") url.searchParams.set("scenario", state.scenario);
+    if (!isPublic() && url.protocol !== "file:") url.searchParams.set("scenario", state.scenario);
     window.history.replaceState(null, "", url);
   }
 
@@ -468,7 +469,7 @@
   }
 
   function renderStudySetup() {
-    if (isPublic()) return; // The release drawer is static across all scenarios and tabs.
+    if (isPublic()) return; // The release drawer is static.
     // @internal-begin
     if (isPortal() && !needsDetail(state.layer)) {
       const frames = ["1pct", "2pct"].map((growth) => {
@@ -569,21 +570,9 @@
   }
 
   function setupControls() {
-    $$(".tab-btn").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        if (state.layer === btn.dataset.layer) return;
-        switchLayer(btn.dataset.layer);
-        window.scrollTo(0, 0);
-      });
-    });
-    $("#ctrl-scenario").addEventListener("change", (event) => {
-      if (state.scenario === event.target.value) return;
-      selectScenario(event.target.value);
-      updateRoute();
-      renderActiveLayer();
-      if (!isPortal() && !activeScenarioData()) return loadScenario2();
-      return portal.pending.get(state.scenario);
-    });
+    // @internal-begin
+    if (!isPublic()) setupInternalControls();
+    // @internal-end
     for (const project of isPortal() ? [false, true] : [false]) {
       const prefix = project ? "po-" : "";
       const controls = project ? portal.comparison : state.comparison;
@@ -623,6 +612,34 @@
         });
         select(button.dataset.value);
       }));
+    });
+    window.addEventListener("resize", () => {
+      if (state.layer === "overview" && state.core) renderComparisonMaps();
+      if (isPortal() ? missingResource(state.layer) : needsDetail(state.layer) && !activeScenarioData()) return;
+      if (state.layer === "project-overview") { renderComparisonMaps(comparisonScope(true)); renderTechMaps(); }
+      if (state.layer === "spatial") renderSpatial();
+      if (state.layer === "inspector" && state.inspEgid) loadAndRenderInspector(state.inspEgid);
+      if (state.layer.startsWith("method-")) renderMethodLayer();
+      if (state.layer === "validation") renderValidation();
+    });
+  }
+
+  // @internal-begin
+  function setupInternalControls() {
+    $$(".tab-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (state.layer === btn.dataset.layer) return;
+        switchLayer(btn.dataset.layer);
+        window.scrollTo(0, 0);
+      });
+    });
+    $("#ctrl-scenario").addEventListener("change", (event) => {
+      if (state.scenario === event.target.value) return;
+      selectScenario(event.target.value);
+      updateRoute();
+      renderActiveLayer();
+      if (!isPortal() && !activeScenarioData()) return loadScenario2();
+      return portal.pending.get(state.scenario);
     });
     $("#ctrl-week").addEventListener("change", (e) => {
       state.week = e.target.value;
@@ -701,7 +718,7 @@
       state.spatialShowBoundaries = e.target.checked;
       if (isPortal()) renderSpatial(); else drawSpatialCanvas();
     });
-    if (!isPublic()) setupThermalMap();
+    setupThermalMap();
 
     // Layer 3 temporal & equity controls
     $$("#annual-mode-tabs .seg-btn").forEach((b) => b.addEventListener("click", () => {
@@ -741,19 +758,11 @@
       $(sel).addEventListener("input", renderBuildingsTable);
       $(sel).addEventListener("change", renderBuildingsTable);
     });
-
-    window.addEventListener("resize", () => {
-      if (state.layer === "overview" && state.core) renderComparisonMaps();
-      if (isPortal() ? missingResource(state.layer) : needsDetail(state.layer) && !activeScenarioData()) return;
-      if (state.layer === "project-overview") { renderComparisonMaps(comparisonScope(true)); renderTechMaps(); }
-      if (state.layer === "spatial") renderSpatial();
-      if (state.layer === "inspector" && state.inspEgid) loadAndRenderInspector(state.inspEgid);
-      if (state.layer.startsWith("method-")) renderMethodLayer();
-      if (state.layer === "validation") renderValidation();
-    });
   }
+  // @internal-end
 
   function switchLayer(layer) {
+    if (isPublic()) layer = "project-overview";
     state.layer = layer;
     $$(".tab-btn").forEach((b) => {
       const on = b.dataset.layer === layer;
@@ -761,13 +770,14 @@
       b.setAttribute("aria-selected", String(on));
     });
     $$(".layer").forEach((sec) => sec.classList.toggle("active", sec.id === `layer-${layer}`));
-    $("#global-controls").hidden = !needsDetail(layer);
+    if (!isPublic()) $("#global-controls").hidden = !needsDetail(layer);
     if (isPortal()) { hideMetricHelp(); updateRoute(); }
     renderActiveLayer();
   }
 
   function renderActiveLayer() {
     if (!state.core) return;
+    if (isPublic()) state.layer = "project-overview";
     renderStudySetup();
     renderScenarioStatus();
     const key = isPortal() && missingResource(state.layer);
@@ -1073,7 +1083,10 @@
     const units = domain.map((_, axis) => metricUnit(metrics.find((m) => m.axis === axis).key));
     const colors = ["#354b4d", "#906225"];
     const { width, left, right } = matrixGeometry(spec);
-    const top = 38, bottom = 132, step = (right - left) / metrics.length;
+    // Shorten the public plot, keeping type, bar widths and help tracks at native scale.
+    const compact = isPublic() && portal.matrixLayout === "quad-2x3";
+    const top = compact ? 24 : 38, bottom = compact ? 78 : 132;
+    const height = compact ? 128 : 192, step = (right - left) / metrics.length;
     const chart = element("div", "matrix-chart");
     const pitch = Math.min(32, (step - 6) / ids.length);
     const barWidth = Math.min(22, pitch - 4);
@@ -1086,7 +1099,7 @@
     if (water) header.appendChild(isPublic()
       ? element("span", "provisional", state.core.water.badge)
       : element("span", "placeholder", t(state.core.water.badge, "Placeholder · Water")));
-    const svg = svgEl("svg", { viewBox: `0 0 ${width} 192`, role: "group",
+    const svg = svgEl("svg", { viewBox: `0 0 ${width} ${height}`, role: "group",
       "aria-label": metrics.map((m) => metricName(m.key)).join(" · "), "data-domain": chart.dataset.domain });
     const hatch = `hatch-${ids[0]}-${index}`;
     if (water) {
@@ -1109,12 +1122,12 @@
           "text-anchor": axis ? "start" : "end", fill: colors[axis] }, String(+value.toFixed(3))));
       });
     }
-    units.forEach((unit, i) => svg.appendChild(svgEl("text", { x: i ? width - 4 : 4, y: 14,
+    units.forEach((unit, i) => svg.appendChild(svgEl("text", { x: i ? width - 4 : 4, y: compact ? 10 : 14,
       fill: colors[i], "text-anchor": i ? "end" : "start" }, unit)));
     const split = metrics.findIndex((m) => m.axis === 1);
     if (split > 0) {
       const x = left + step * split;
-      svg.appendChild(svgEl("line", { x1: x, x2: x, y1: top - 9, y2: 184, class: "matrix-divider",
+      svg.appendChild(svgEl("line", { x1: x, x2: x, y1: top - 9, y2: height - 8, class: "matrix-divider",
         stroke: "#aabbb8", "stroke-dasharray": "3 4" }));
     }
     const help = element("div", "matrix-help");
@@ -1137,9 +1150,9 @@
           class: "bar-value", "text-anchor": "middle", fill: "#213e40" }, fmt(value, digits)));
       });
       const lines = m.label.split("|");
-      lines.forEach((line, row) => svg.appendChild(svgEl("text", { x, y: 162 - 15 * (lines.length - 1 - row),
+      lines.forEach((line, row) => svg.appendChild(svgEl("text", { x, y: (compact ? 105 : 162) - (compact ? 13 : 15) * (lines.length - 1 - row),
         "text-anchor": "middle", fill: colors[m.axis], class: "metric-label" }, line)));
-      svg.appendChild(svgEl("text", { x, y: 178, "text-anchor": "middle", fill: colors[m.axis],
+      svg.appendChild(svgEl("text", { x, y: compact ? 118 : 178, "text-anchor": "middle", fill: colors[m.axis],
         class: "metric-unit", "data-metric": m.key,
         ...(step < 65 && m.key === "heating_cooling_primary_energy_kwh_m2_yr"
           ? { textLength: step - 6, lengthAdjust: "spacingAndGlyphs" } : {}) }, `(${unit})`));

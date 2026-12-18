@@ -659,13 +659,13 @@ def _overview_summary(bundle: dict) -> dict:
 def _write_json(path: Path, payload: dict, *, public=False) -> None:
     data = json.dumps(payload, allow_nan=False, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     if public:
-        # Keep arm keys consistent with the exported controls and script, including inspectors.
+        # Keep arm keys consistent with the exported controls and script.
         data = data.replace(b'"direct_2h_staggered"', b'"staggered"')
     if not path.is_file() or path.read_bytes() != data:
         path.write_bytes(data)
 
 
-def _scenario_detail(bundle: dict, insp_dir: Path, *, public=False) -> dict:
+def _scenario_detail(bundle: dict, insp_dir: Path) -> dict:
     insp_dir.mkdir(parents=True, exist_ok=True)
     primary = bundle.get("inspector_buildings", {})
     supplemental = bundle.get("inspector_buildings_supplemental", {})
@@ -685,7 +685,7 @@ def _scenario_detail(bundle: dict, insp_dir: Path, *, public=False) -> dict:
         }
         out_file = insp_dir / f"{egid}.json"
         stale_files.discard(out_file)
-        _write_json(out_file, payload, public=public)
+        _write_json(out_file, payload)
         inspector_index.append(
             {
                 "egid": egid,
@@ -928,18 +928,10 @@ def _spatial_columns(geo, growth, stock, outcomes):
                 outcomes={k: columns(v) for k, v in outcomes.items()})
 
 
-def _portal_methods(bundle, output_dir, thermal_map_json, *, public=False):
+def _portal_methods(bundle, output_dir, thermal_map_json):
     reference = load_method_reference(bundle, thermal_map_json)
     diagrams = output_dir / "diagrams"
     diagrams.mkdir(exist_ok=True)
-    if public:
-        from .public_portal import project_methods
-
-        reference = project_methods(reference)
-        graph = reference["flowcharts"]["dr"]
-        (diagrams / DIAGRAM_FILES["dr"]).write_bytes(_drawio_xml("dr", graph, ("en",)))
-        _write_json(output_dir / "data/methods.json", {"method_reference": reference}, public=True)
-        return
     for name, filename in DIAGRAM_FILES.items():
         (diagrams / filename).write_bytes(_drawio_xml(name, reference["flowcharts"][name]))
     _write_json(output_dir / "data/methods.json", {
@@ -975,18 +967,22 @@ def _package_portal(study_dir, output_dir, scenario_ids, boundary_geojson, commu
     if (output_dir.resolve() == study_dir.resolve()
             or output_dir.resolve().is_relative_to((study_dir / SCENARIO_SPECS[S2].directory).resolve())):
         raise ValueError("refusing frozen portal destination")
-    sources = {key: study_dir / SCENARIO_SPECS[key].directory / BUNDLE for key in dict.fromkeys([*ids, S1])}
+    # Only the internal methods page requires S1 when it is outside the selection.
+    source_ids = ids if public or S1 in ids else [*ids, S1]
+    sources = {key: study_dir / SCENARIO_SPECS[key].directory / BUNDLE for key in source_ids}
     for path in sources.values():
         if not path.is_file():
             raise FileNotFoundError(f"missing scenario bundle: {path}")
     data = output_dir / "data"
-    (data / "scenarios").mkdir(parents=True, exist_ok=True)
+    data.mkdir(parents=True, exist_ok=True)
     core = dict(schema_version=2, default_id=S1 if S1 in ids else ids[0], legacy_pair=list(LEGACY_PAIR),
                 scenario_order=ids, scenarios={}, baseline_2024=load_baseline_2024(study_dir),
                 map_boundaries=load_map_boundaries(boundary_geojson, communes_csv),
                 primary_energy_profile=PRIMARY_ENERGY_PROFILE, water=WATER, metric_definitions=METRIC_DEFINITIONS,
-                spatial_url="data/spatial_overview.json", methods_url="data/methods.json",
-                validation_url="data/validation.json")
+                spatial_url="data/spatial_overview.json")
+    if not public:
+        (data / "scenarios").mkdir(exist_ok=True)
+        core.update(methods_url="data/methods.json", validation_url="data/validation.json")
     geo, growth, stocks, totals, outcomes = {}, {}, {}, {}, {}
     inspector_count = 0
     for key, path in sources.items():
@@ -999,37 +995,32 @@ def _package_portal(study_dir, output_dir, scenario_ids, boundary_geojson, commu
                 raise ValueError(f"inconsistent stock geometry or sample within {spec.growth}")
             totals[spec.stock_key], stocks[spec.stock_key] = counts, cells
         bundle = json.loads(path.read_bytes())
-        if key == S1:
-            _portal_methods(bundle, output_dir, thermal_map_json, public=public)
+        if key == S1 and not public:
+            _portal_methods(bundle, output_dir, thermal_map_json)
         if key in ids:
             outcomes[key] = _portal_outcomes(key, bundle["spatial_grids"], growth[spec.growth], geo)
             stock = totals[spec.stock_key]
             entry = dict(spec.labels(), stock=stock, kpis=quadrant_kpis(bundle, spec.sample_path(study_dir), stock),
-                         summary=_portal_summary(bundle), detail_url=f"data/scenarios/{key}.json",
-                         inspectors_dir=f"data/inspectors_{key}")
+                         summary=_portal_summary(bundle))
             core["scenarios"][key] = entry
-            detail = _scenario_detail(bundle, output_dir / entry["inspectors_dir"], public=public)
-            # The spatial tab needs membership without downloading multi-MB detail files.
-            entry["inspector_egids"] = [item["egid"] for item in detail["inspector_index"]]
-            del detail["spatial_grids"]
-            inspector_count += len(detail["inspector_index"])
-            if public:
-                # Only the inspector's timestep is needed from the run metadata.
-                detail["meta"] = _pick(detail["meta"], "time_step_minutes")
-                del detail["sensitivities"]
-            _write_json(output_dir / entry["detail_url"], detail, public=public)
-            del detail
+            if not public:
+                entry.update(detail_url=f"data/scenarios/{key}.json", inspectors_dir=f"data/inspectors_{key}")
+                detail = _scenario_detail(bundle, output_dir / entry["inspectors_dir"])
+                # The spatial tab needs membership without downloading multi-MB detail files.
+                entry["inspector_egids"] = [item["egid"] for item in detail["inspector_index"]]
+                del detail["spatial_grids"]
+                inspector_count += len(detail["inspector_index"])
+                _write_json(output_dir / entry["detail_url"], detail)
+                del detail
         del bundle
     _write_json(data / "spatial_overview.json", _spatial_columns(geo, growth, stocks, outcomes))
-    validation = load_validation_summary(study_dir)
     if public:
         public_portal.project_core(core)
-        validation = public_portal.project_validation(validation)
         public_portal.write_assets(ASSETS_DIR, output_dir)
     else:
         for name in ("index.html", "styles.css", "app.js"):
             shutil.copy2(ASSETS_DIR / name, output_dir / name)
-    _write_json(data / "validation.json", validation, public=public)
+        _write_json(data / "validation.json", load_validation_summary(study_dir))
     _write_json(data / "core.json", core, public=public)
     return dict(core_bytes=(data / "core.json").stat().st_size,
                 spatial_bytes=(data / "spatial_overview.json").stat().st_size,

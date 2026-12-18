@@ -975,9 +975,10 @@ const translatedText = (markup.staticText || []).map(([zh, en], i) => {
   node.setAttribute("data-i18n", en);
   return node;
 });
-const layers = tabs.map((tab) => {
-  const node = get("#layer-" + tab.dataset.layer);
-  node.id = "layer-" + tab.dataset.layer;
+const layerIds = markup.public ? markup.ids.filter(id => id.startsWith("layer-")) : tabs.map(tab => "layer-" + tab.dataset.layer);
+const layers = layerIds.map((id) => {
+  const node = get("#" + id);
+  node.id = id;
   return node;
 });
 const windowEvents = {};
@@ -2038,7 +2039,7 @@ async function exercise(frame, width) {
         `Axis clips at ${context}: ${axis.textContent}`);
     });
     if (portal) {
-      await waitForLayer("project-overview");
+      if (!external) await waitForLayer("project-overview");
       const quadrants = [...doc.querySelectorAll(".quadrant")];
       check(quadrants.length === 4 && doc.querySelectorAll(".matrix-chart svg").length === 24, "Matrix " + context);
       const sameRow = (a,b) => Math.abs(a.getBoundingClientRect().top - b.getBoundingClientRect().top) < 1;
@@ -2065,6 +2066,13 @@ async function exercise(frame, width) {
       };
       checkSvg(tree, context);
       if (external) {
+        for (const drawer of doc.querySelectorAll(".setup-drawer, #po-intro details")) {
+          const toggle = drawer.querySelector("summary");
+          toggle.click();
+          check(drawer.open && drawer.offsetHeight > toggle.offsetHeight, "Drawer failed to open " + context);
+          toggle.click();
+          check(!drawer.open, "Drawer failed to close " + context);
+        }
         for (const label of tree.querySelectorAll(".tree-label")) {
           const box = label.closest("svg").querySelectorAll(".tree-node");
           check([...box].some(node => fits(label.getBoundingClientRect(), node.getBoundingClientRect())),
@@ -2072,6 +2080,26 @@ async function exercise(frame, width) {
         }
         for (const svg of doc.querySelectorAll("#tech-bars .chart-plot-scroll > svg")) checkSvg(svg, context);
         check(doc.querySelector('#po-matrix-layout .active').dataset.value === "quad-2x3", "Public default");
+        if (width === 1440) {
+          const header = doc.querySelector(".topbar");
+          const card = doc.querySelector("#po-matrix").closest("article");
+          check(header.offsetHeight <= 70, "Tall public topbar " + header.offsetHeight);
+          check(card.getBoundingClientRect().height <= 800, "Tall matrix card " + card.getBoundingClientRect().height);
+          frame.contentWindow.scrollTo(0, card.getBoundingClientRect().top - header.offsetHeight - 1);
+          const bounds = card.getBoundingClientRect();
+          check(bounds.top >= header.getBoundingClientRect().bottom && bounds.bottom <= 900, "Matrix outside viewport");
+          for (const node of card.querySelectorAll(".quadrant, .matrix-north, .matrix-south, .matrix-horizontal")) {
+            check(node.offsetHeight > 0 && fits(node.getBoundingClientRect(), bounds), "Missing quadrant or axis");
+          }
+          frame.contentWindow.scrollTo(0, 0);
+          for (const tab of doc.querySelectorAll("#po-comparison-energy-tabs button, #po-comparison-season-tabs button")) {
+            tab.click();
+            for (const svg of doc.querySelectorAll("#po-energy svg:not(.sw-svg)")) checkSvg(svg, context);
+            for (const table of doc.querySelectorAll("#po-energy .table-wrap")) {
+              check(table.scrollWidth <= table.clientWidth, "Table overflow " + context);
+            }
+          }
+        }
       }
       const matrix = doc.querySelector("#po-matrix");
       const layouts = [...doc.querySelectorAll("#po-matrix-layout button")];
@@ -2744,6 +2772,7 @@ def built_public_portal(tmp_path_factory):
     output = tmp_path_factory.mktemp("release") / "portal_public"
     stats = dash.build_portal(study, output, public=True)
     assert stats["scenario_count"] == 8 and stats["grid_count"] == 1470
+    assert stats["inspector_count"] == 0
     return output
 
 
@@ -2766,14 +2795,17 @@ def test_public_release_files_and_copy(built_public_portal):
     assert "Lausanne 2050 synthetic building stock" in html and html.count("<dt>Release status</dt>") == 1
     parsed = DashboardMarkup()
     parsed.feed(html)
-    tabs = [(attrs["data-layer"], parsed.text[id(attrs)]) for _, attrs in parsed.tags if attrs.get("role") == "tab"]
-    assert tabs == [
-        ("project-overview", "01 Project Overview"), ("spatial", "02 Spatial Map"),
-        ("temporal", "03 Profiles & Equity"), ("inspector", "04 Building Inspector"),
-        ("method-dr", "Framework & DR"), ("validation", "Validation"),
-    ]
-    assert [a["id"] for _, a in parsed.tags if a.get("role") == "tabpanel"] == ["layer-" + tab for tab, _ in tabs]
+    assert {path.relative_to(output).as_posix() for path in output.rglob("*")} == {
+        "index.html", "styles.css", "app.js", "data", "data/core.json", "data/spatial_overview.json",
+    }
+    assert (output / "data").is_dir()
+    assert not any(a.get("role") == "tab" for _, a in parsed.tags)
+    classes = {name for _, a in parsed.tags for name in a.get("class", "").split()}
+    assert {"nav-strip", "tab-groups", "tab-btn"}.isdisjoint(classes)
     ids = [a["id"] for _, a in parsed.tags if "id" in a]
+    assert [key for key in ids if key.startswith("layer-")] == ["layer-project-overview"]
+    assert {"global-controls", "ctrl-scenario", "ctrl-week", "ctrl-arm"}.isdisjoint(ids)
+    assert "Study setup &amp; data sources" in html and "Metric definitions, formulas and primary energy factors" in html
     assert len(ids) == len(set(ids))
     assert {"lang-switch", "validation-ablation", "validation-ablation-note", "comparison-banner"}.isdisjoint(ids)
     assert "po-comparison-banner" in ids
@@ -2781,6 +2813,9 @@ def test_public_release_files_and_copy(built_public_portal):
         active = b["data-value"] == "quad-2x3"
         assert (b["aria-pressed"] == "true") == ("active" in b["class"].split()) == active
     for tag, attrs in parsed.tags:
+        if tag == "link" and attrs.get("rel") == "icon":
+            assert attrs["href"] == "data:,"
+            continue
         for key in ("href", "src"):
             if key in attrs:
                 assert (output / attrs[key]).is_file()
@@ -2793,10 +2828,9 @@ def test_public_release_files_and_copy(built_public_portal):
         short = "1% Moderate" if low else "2% High Warming (~RCP 6)"
         assert scenario["label_en"] == f"{full} · {tech} · {'Routine' if routine else 'Expanded WFH'}"
         assert scenario["short_en"] == f"{short} · {tech} · {'Routine' if routine else 'WFH'}"
-        assert (output / scenario["detail_url"]).is_file()
-        assert all((output / scenario["inspectors_dir"] / f"{egid}.json").is_file()
-                   for egid in scenario["inspector_egids"])
-    assert "ablation" not in json.loads((output / core["validation_url"]).read_bytes())
+        assert {"detail_url", "inspectors_dir", "inspector_egids"}.isdisjoint(scenario)
+    assert {"methods_url", "validation_url"}.isdisjoint(core)
+    assert core["spatial_url"] == "data/spatial_overview.json"
     assert "Preliminary results — actively updated." in core["water"]["note_en"]
     for file in output.rglob("*"):
         assert not file.is_symlink()
@@ -2805,17 +2839,11 @@ def test_public_release_files_and_copy(built_public_portal):
         assert file.is_file()
         text = file.read_text()
         assert not _HAN.search(text), file
-        if file.suffix == ".json":
-            # Skip the numeric time series, checking every unique key and string value.
-            text = "\n".join(set(re.findall(r'"((?:[^"\\]|\\.)*)"', text)))
-        # M2 in a path such as "M2 7 H30" is an SVG command, not a navigation label.
-        if file.suffix == ".js":
-            text = re.sub(r'"M\d+ [\d H]+"', "", text)
-        match = re.search(_PUBLIC_BANNED, text.replace(' placeholder="Search EGID / era…"', ""))
+        match = re.search(_PUBLIC_BANNED, text)
         assert not match, (file, match.group())
 
 
-def test_public_all_tabs_layouts_and_routes(node, built_public_portal):
+def test_public_overview_layouts_chapters_and_routes(node, built_public_portal):
     run_study_harness(node, built_public_portal, _PORTAL_HARNESS + f"const banned = new RegExp({json.dumps(_PUBLIC_BANNED)});" + r"""
 const copyOf = (node) => [node.textContent, node.innerHTML, node.title, node.attrs["aria-label"],
   ...node.children.map(copyOf)].join(" ");
@@ -2834,14 +2862,18 @@ test(async () => {
   assert.equal(state.lang, "en");
   assert.equal(state.layer, "project-overview");
   assert.equal(document.querySelector("#lang-switch"), null);
-  for (const name of ["overview", "summary", "method-thermal", "method-nonhvac", "unknown"]) {
+  assert.equal(tabs.length, 0);
+  assert.equal(layers.length, 1);
+  for (const name of ["overview", "summary", "method-thermal", "method-nonhvac", "method-dr",
+                      "spatial", "temporal", "inspector", "validation", "unknown"]) {
     assert.equal(document.querySelector("#layer-" + name), null);
-    clickTab("spatial");
     sandbox.window.location.href = "http://localhost/?lang=zh#" + name;
     windowEvents.hashchange();
     assert.equal(state.layer, "project-overview");
+    assert.equal(layers[0].hidden, false);
+    assert.ok(layers[0].classList.contains("active"));
   }
-  assert.equal(document.querySelector("#validation-ablation"), null);
+  assert.match(get("#po-definitions").innerHTML, /1 MW = 1,000 kW/);
   const group = "po-matrix-layout";
   assert.equal(portal.matrixLayout, "quad-2x3");
   pressed(group, "quad-2x3");
@@ -2892,44 +2924,94 @@ test(async () => {
           if (i) assert.ok(x - values[i-1].attrs.x >= 24);
         });
       }
+      const tip = get("#metric-popover");
+      const bar = findAll(matrix, "rect").find(n => n.attrs["data-metric"] === "hp_peak_kw");
+      bar.events.pointerenter();
+      assert.ok(!tip.hidden && /MW.*dwelling.*building/.test(tip.innerHTML));
+      bar.events.pointerleave();
+      assert.ok(tip.hidden);
+      for (const help of findAll(matrix, "button")) {
+        help.events.focus();
+        assert.ok(!tip.hidden && tip.innerHTML.includes(state.core.metric_definitions[help.dataset.metric].definition_en));
+        windowEvents.keydown({key: "Escape"});
+        assert.ok(tip.hidden);
+      }
       audit();
     }
   }
-  for (const tab of tabs) {
-    const name = tab.dataset.layer;
-    clickTab(name);
-    await settle();
-    assert.equal(state.layer, name);
-    assert.equal(get("#layer-" + name).hidden, false);
-    if (name === "inspector" || name === "temporal") {
-      for (const id of state.core.scenario_order) {
-        await change("ctrl-scenario", id);
-        await settle();
-        assert.equal(state.scenario, id);
-        if (name === "inspector") assert.ok(state.inspectorRecord);
-        if (name === "temporal") click("equity-dim-tabs", "location_tier", "dim");
-        audit();
+  const ids = state.core.scenario_order;
+  for (const side of ["left", "right"]) assert.equal(optionCount("tech-ctx-" + side), 4);
+  change("tech-ctx-left", "1pct_wfh");
+  change("tech-ctx-right", "2pct_routine");
+  swap("tech-ctx-swap");
+  assert.deepEqual([...portal.contexts], ["2pct_routine", "1pct_wfh"]);
+  const bars = findAll(get("#tech-bars"), "svg");
+  assert.equal(bars.length, 2);
+  for (const svg of bars) assert.equal(findAll(svg, "text").filter(n => n.className === "bar-value").length, 14);
+
+  // Hit the center of a populated 250 m cell in the harness's 640 x 244 map stage.
+  const {grid_x: xs, grid_y: ys} = portal.spatial.geo;
+  const nx = Math.max(...xs) - Math.min(...xs) + 1, ny = Math.max(...ys) - Math.min(...ys) + 1;
+  const px = Math.min((640 - 56) / nx, (244 - 74) / ny);
+  const i = portal.spatial.growth["1pct"].n_buildings.findIndex((n, i) => n && portal.spatial.growth["2pct"].n_buildings[i]);
+  const pointer = {clientX: (640 - nx * px)/2 + (xs[i] - Math.min(...xs) + .5)*px,
+    clientY: (244 - ny * px)/2 - 4 + (Math.max(...ys) - ys[i] + .5)*px};
+  const checkMaps = (id, controls, count) => {
+    for (const button of controls) {
+      button.events.click();
+      assert.equal(button.attrs["aria-pressed"], "true");
+      oneDomain(canvases(id), count);
+      const stages = descendants(get("#" + id)).filter(n => n.classList.contains("map-stage"));
+      assert.equal(stages.length, count);
+      for (const stage of stages) {
+        const canvas = findAll(stage, "canvas")[0], tip = stage.querySelector(".chart-tooltip");
+        assert.equal(canvas.attrs["data-map-metric"], button.dataset.value);
+        canvas.events.pointermove(pointer);
+        assert.ok(!tip.hidden && tip.innerHTML.includes("Cell " + xs[i] + ", " + ys[i]));
+        canvas.events.pointerleave();
+        assert.ok(tip.hidden);
       }
     }
-    if (name === "method-dr") assert.ok(chart("method-dr-flow") && chart("method-day-chart"));
-    if (name === "validation") {
-      const card = get("#validation-scorecard").innerHTML;
-      assert.match(card, /2024 Lausanne synthetic building stock/);
-      const links = [...card.matchAll(/href="([^"]+)"/g)];
-      assert.ok(links.length >= 8 && links.every(([,href]) => href.startsWith("https://")));
-      assert.match(get("#validation-ekz-note").textContent, /sharper evening peak than the EKZ aggregate meter benchmark/);
-      for (const group of ["meter", "heating", "ekz", "sion"]) for (const b of buttons("validation-"+group+"-tabs")) {
-        b.events.click();
-        audit();
-      }
+  };
+  assert.equal(get("#tech-metrics").children.length, 8);
+  checkMaps("tech-maps", get("#tech-metrics").children, 4);
+  for (const prefix of ["po-pair", "water-pair"]) {
+    for (const side of ["a", "b"]) assert.equal(optionCount(prefix + "-" + side), 8);
+    change(prefix + "-a", ids[2]);
+    change(prefix + "-b", ids[3]);
+    swap(prefix + "-swap");
+  }
+  assert.deepEqual(idsIn("water-summary"), [ids[3], ids[2]]);
+  for (const mode of ["heating", "electric"]) {
+    click("po-comparison-energy-tabs", mode);
+    pressed("po-comparison-energy-tabs", mode);
+    assert.equal(portal.comparison.energy, mode);
+    assert.ok(chart("po-comparison-monthly"));
+    assert.ok(get("#po-comparison-annual").innerHTML.includes(state.core.scenarios[ids[3]].short_en));
+  }
+  for (const week of ["spring", "summer", "winter"]) {
+    click("po-comparison-season-tabs", week);
+    pressed("po-comparison-season-tabs", week);
+    assert.equal(portal.comparison.week, week);
+    for (const key of ["monthly", "pv", "comfort", "location"]) {
+      assert.deepEqual(idsIn("po-comparison-" + key), [ids[3], ids[2]]);
+      assert.equal(findAll(get("#po-comparison-" + key), "svg").length, 2);
     }
+    assert.equal(findAll(get("#po-comparison-diurnal-rows"), "svg").filter(n => n.attrs["data-diurnal"]).length, 6);
+    const tables = descendants(get("#po-comparison-location")).filter(n => n.classList.contains("comparison-location-table"));
+    assert.equal(tables.length, 2);
+    for (const table of tables) assert.match(table.innerHTML, /Urban[\s\S]+Intermediate[\s\S]+Rural/);
     audit();
   }
+  assert.equal(buttons("po-comparison-map-tabs").length, 6);
+  checkMaps("po-comparison-maps", buttons("po-comparison-map-tabs"), 2);
+  await settle();
+  assert.deepEqual(requests, ["data/core.json", "data/spatial_overview.json"]);
 });
 """, portal=True, public=True)
 
 
-def test_public_matrix_svg_text_bounds(node, built_public_portal):
+def test_public_matrix_and_chapter_svg_text_bounds(node, built_public_portal):
     """Check the generated SVG coordinates with actual font advances even without a browser."""
     image_font = pytest.importorskip("PIL.ImageFont")
     if not shutil.which("fc-match"):
@@ -2954,21 +3036,51 @@ test(async () => {
       }
     }
   }
+  const capture = (id) => {
+    for (const svg of findAll(get("#" + id), "svg")) {
+      const labels = findAll(svg, "text").filter(n => n.attrs.visibility !== "hidden");
+      if (labels.length) charts.push([id, svg.attrs.viewBox, labels.map(n => [n.textContent, n.attrs]), []]);
+    }
+  };
+  capture("tech-bars");
+  for (const mode of ["electric", "heating"]) {
+    click("po-comparison-energy-tabs", mode);
+    capture("po-comparison-monthly");
+  }
+  for (const week of ["winter", "spring", "summer"]) {
+    click("po-comparison-season-tabs", week);
+    for (const id of ["pv", "comfort", "diurnal-rows", "location"]) capture("po-comparison-" + id);
+  }
   console.log(JSON.stringify(charts));
 });
 """, portal=True, public=True)
     for layout, view, labels, dividers in json.loads(charts):
         _, _, width, height = map(float, view.split())
-        scale = (10.5 if layout == "quad-2x3" else 11) / 100
         bounds = []
         for text, attrs in labels:
-            font = fonts[attrs.get("class") in ("metric-unit", "bar-value")]
+            kind = attrs.get("class")
+            if layout.startswith(("quad-", "occ-")):
+                size = 10.5 if layout == "quad-2x3" else 11
+            elif kind == "axis-title" or (kind == "bar-value" and layout in {"po-comparison-pv", "tech-bars"}):
+                size = 10
+            elif kind in {"bar-category", "bar-value"}:
+                size = 10 if layout == "tech-bars" else 11
+            else:
+                size = 12
+            scale = size / 100
+            font = fonts[kind in ("metric-unit", "bar-value") or attrs.get("font-weight") == "650"]
             x, y = float(attrs["x"]), float(attrs["y"])
             advance = float(attrs.get("textLength", font.getlength(text) * scale))
-            left = x - advance * {"start": 0, "middle": .5, "end": 1}[attrs["text-anchor"]]
+            left = -advance * {"start": 0, "middle": .5, "end": 1}[attrs.get("text-anchor", "start")]
             right = left + advance
             _, ascent, _, descent = font.getbbox(text, anchor="ls")
-            top, bottom = y + ascent * scale, y + descent * scale
+            top, bottom = ascent * scale, descent * scale
+            if kind == "axis-title":
+                if attrs["data-axis"] == "left":
+                    left, right, top, bottom = top, bottom, -right, -left
+                else:
+                    left, right, top, bottom = -bottom, -top, left, right
+            left, right, top, bottom = x + left, x + right, y + top, y + bottom
             assert 0 <= left < right <= width and 0 <= top < bottom <= height, (layout, text)
             if bottom > 29:
                 assert all(d <= left or d >= right for d in dividers), (layout, text)

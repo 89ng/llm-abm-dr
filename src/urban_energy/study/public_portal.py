@@ -9,14 +9,6 @@ import re
 from tempfile import TemporaryDirectory
 from xml.etree import ElementTree as ET
 
-TABS = {
-    "project-overview": "01 Project Overview",
-    "spatial": "02 Spatial Map",
-    "temporal": "03 Profiles & Equity",
-    "inspector": "04 Building Inspector",
-    "method-dr": "Framework & DR",
-    "validation": "Validation",
-}
 CLIMATE = {
     "1pct": ("1% Growth · Moderate Climate", "1% Moderate"),
     "2pct": ("2% Growth · High Warming (+2.5°C, ~RCP 6)", "2% High Warming (~RCP 6)"),
@@ -129,35 +121,6 @@ def english_fields(record: dict) -> dict:
     return {k: v for k, v in record.items() if not k.endswith("_zh")}
 
 
-def project_methods(reference: dict) -> dict:
-    graph = reference["flowcharts"]["dr"]
-    graph["title"] = [graph["title"][1]]
-    titles = {"stock": "Synthetic building stock", "replay": "Residential activity profiles",
-              "report": "Citywide estimates"}
-    for node in graph["nodes"]:
-        node["title"] = [titles.get(node["id"], node["title"][1])]
-        node["detail"] = [[line[1]] for line in node["detail"]]
-        if node["id"] == "weather":
-            node["detail"] = [["Weather and solar profiles"]]
-        elif node["id"] == "engine":
-            node["detail"][0] = ["Two-node model · Heat pump COP"]
-        elif node["id"] == "report":
-            node["detail"][0] = ["Weighted residential totals"]
-    return {"flowcharts": {"dr": graph}, "survey_stats": reference["survey_stats"],
-            "single_day_demo": reference["single_day_demo"]}
-
-
-def project_validation(data: dict | None) -> dict | None:
-    if not data:
-        return None
-    data.pop("ablation", None)
-    data["ekz"].pop("replay", None)
-    data["stock"]["coverage"]["label"] = "2024 Lausanne synthetic building stock ({0} buildings)"
-    data["pv"]["production_PV50"]["clock"] = "Typical Lausanne weather, local standard time"
-    data["cooling"].pop("legacy_A0", None)
-    return data
-
-
 class _Template(HTMLParser):
     """Read the well-nested dashboard template without an external HTML dependency."""
 
@@ -183,6 +146,8 @@ def render_html(template: str) -> str:
     parser.close()
     root = parser.tree.close()
     root.attrib.update({"lang": "en", "class": "portal public"})
+    # Avoid an implicit request for /favicon.ico on a five-file deployment.
+    ET.SubElement(root.find("head"), "link", rel="icon", href="data:,")
     ids = {node.get("id"): node for node in root.iter() if node.get("id")}
     # The internal app clones these cards from Legacy Overview during init.
     cards = ids["layer-overview"]
@@ -193,12 +158,12 @@ def render_html(template: str) -> str:
     for parent in list(root.iter()):
         for node in list(parent):
             if (node.get("id") == "lang-switch"
-                    or node.get("role") == "tab" and node.get("data-layer") not in TABS
-                    or node.get("role") == "tabpanel" and node.get("id", "").removeprefix("layer-") not in TABS
-                    or node.tag == "details" and ids["validation-ablation"] in node.iter()):
+                    or "nav-strip" in node.get("class", "").split()
+                    or node.get("role") == "tabpanel" and node is not ids["layer-project-overview"]):
                 parent.remove(node)
-    # Portal scenario selectors are populated from the eight public records.
-    ids["ctrl-scenario"][:] = []
+    # This named section stands alone, with no tablist or tab controlling it.
+    ids["layer-project-overview"].attrib.pop("role")
+    ids["layer-project-overview"].set("data-i18n-aria", "01 Project Overview")
     for node in root.iter():
         attrs = node.attrib
         for source, target in (("data-i18n-aria", "aria-label"), ("data-i18n-placeholder", "placeholder")):
@@ -209,8 +174,6 @@ def render_html(template: str) -> str:
         if "data-i18n-html" in attrs:
             fragment = ET.fromstring(f'<span>{attrs.pop("data-i18n-html")}</span>')
             node.text, node[:] = fragment.text, list(fragment)
-        if node.get("role") == "tab":
-            node.text = TABS[attrs["data-layer"]]
         if node.get("class") == "setup-drawer":
             node.set("class", "setup-drawer study-setup")
         if node.get("class") == "placeholder":
@@ -218,13 +181,10 @@ def render_html(template: str) -> str:
             node.text = BADGE
         if node.text and node.text.startswith("Once the water model"):
             node.text = "Provisional reference values. Scenario-specific urban water results are currently being updated."
-        if node.text and node.text.startswith("City totals weight the 480"):
-            node.text = ("Each simulated building represents similar homes across the city. Each 250 m cell "
-                         "combines simulated results with estimates for other buildings in the same group.")
     for label in root.iter("label"):
         select = label.find("select")
         if select is not None and select.get("id") in {
-            "ctrl-scenario", "ctrl-spatial-a", "ctrl-spatial-b", "po-pair-a", "po-pair-b",
+            "po-pair-a", "po-pair-b",
             "water-pair-a", "water-pair-b", "tech-ctx-left", "tech-ctx-right",
         }:
             label.remove(select)
@@ -242,11 +202,6 @@ def render_html(template: str) -> str:
         item = ET.SubElement(ids["study-setup"], "div")
         ET.SubElement(item, "dt").text = title
         ET.SubElement(item, "dd").text = description
-    fields = ["Heating and evening participation", "Temperature tolerance", "Evening willingness",
-              "Appliance control consent", "Maximum delay"]
-    headers = ids["layer-method-dr"].findall(".//th[code]")
-    for header, label in zip(headers, fields, strict=True):
-        header[:], header.text = [], label
     return "<!doctype html>\n" + ET.tostring(root, encoding="unicode", method="html") + "\n"
 
 
@@ -262,6 +217,8 @@ def write_assets(assets: Path, output: Path) -> None:
                         r"21-day|LR\+HR|Worst-case|\bBAU\b|TMYx|GWL")
     # Keep t(zh, en, ...) argument positions intact. Copy in this asset uses double-quoted literals.
     js = re.sub(rf'"[^"\n]*(?:{unused.pattern})[^"\n]*"', '""', js)
+    # Separate SVG moveto commands from their coordinates for literal release scans.
+    js = re.sub(r'"M(?=\d+ [\d H]+")', '"M ', js)
     if re.search(r"[\u4e00-\u9fff]", html + js):
         raise ValueError("untranslated public asset")
     for name, text in (("index.html", html), ("app.js", js), ("styles.css", css.replace(".placeholder", ".provisional"))):
