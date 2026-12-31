@@ -3,7 +3,6 @@ restore equivalence, cumulative state, determinism."""
 from __future__ import annotations
 
 import pytest
-
 from ph_builders import (
     EquipmentMode,
     default_wcc,
@@ -16,10 +15,20 @@ from ph_builders import (
     wcc_household,
     weather,
 )
-from urban_energy.contracts.enums import CarrierKind
+
 from urban_energy.parameters.thermal import BuildingThermalParams
 from urban_energy.thermal import ThermalBackend
-from urban_energy.thermal.state import BackendState
+from urban_energy.thermal.state import BackendState, HouseholdState
+
+
+def test_fleet_energy_rounds_once_for_canonical_replay() -> None:
+    households = {
+        str(i): HouseholdState(t_air_C=20.0, cumulative_thermal_delivered_kWh=kwh)
+        for i, kwh in enumerate((1.0, 2.0**-53, 2.0**-53))
+    }
+    for order in (households, dict(reversed(list(households.items())))):
+        state = BackendState(households=order).to_next_state(modes={})
+        assert state.cumulative_thermal_delivered_kWh == 1.0 + 2.0**-52
 
 
 def test_multi_person_does_not_multiply_household_load() -> None:
@@ -97,7 +106,7 @@ def test_checkpoint_restore_identical() -> None:
         return out, be
 
     full, _ = run_to(10)
-    part, be_part = run_to(5)
+    part, _be_part = run_to(5)
     snap_state = BackendState.from_next_state(part.next_state)
     cont, _ = run_to(5, {"state": snap_state.model_dump()})
     assert full.next_state.model_dump() == cont.next_state.model_dump()
@@ -113,6 +122,7 @@ def test_checkpoint_restore_identical() -> None:
         out = be6.step(be6.state, 300, weather(-2.0),
                        frame(hb_row("h1"), elapsed_s=i * 300), hh_controls(h1=21.0))
         be6.commit(BackendState.from_next_state(out.next_state))
+    assert out is not None
     assert full.next_state.model_dump() == out.next_state.model_dump()
 
 

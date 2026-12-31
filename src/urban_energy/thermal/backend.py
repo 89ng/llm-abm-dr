@@ -27,7 +27,8 @@ controls are applied, and only where the equipment physically supports them.
 from __future__ import annotations
 
 import math
-from typing import Any, Mapping, NamedTuple
+from collections.abc import Mapping
+from typing import Any, NamedTuple, cast
 
 import numpy as np
 from pydantic import Field
@@ -84,6 +85,9 @@ def initial_state_from_scenario(scenario: Any) -> dict[str, Any]:
         "households": {
             h.household_id: {
                 "t_air_C": h.initial_temperature_C,
+                **({"t_mass_C": h.initial_mass_temperature_C
+                    if h.initial_mass_temperature_C is not None else h.initial_temperature_C}
+                   if scenario.thermal_model == ThermalModel.RC_2R2C else {}),
                 "room_target_C": h.initial_target_C,
             }
             for h in scenario.households
@@ -103,11 +107,17 @@ class _IntervalAccum(NamedTuple):
     last_supply_req_C: float | None
 
 
+def _extended(value: float) -> float:
+    # The solver accepts real scalars. Keep the wider NumPy value through the
+    # balance check (a runtime float() here would round it prematurely).
+    return cast(float, np.longdouble(value))
+
+
 def _split_gains(gains: HouseholdGains, r2: TwoR2CParams) -> tuple[float, float]:
     conv = r2.gains_conv_fraction
     if r2.h_out_mass_W_K != 0.0:
-        total = np.longdouble(gains.total_gain_W)
-        solar = np.longdouble(gains.solar_gain_W)
+        total = _extended(gains.total_gain_W)
+        solar = _extended(gains.solar_gain_W)
         if r2.solar_conv_fraction is None:
             q_conv = total * conv
         else:
@@ -123,7 +133,9 @@ def _split_gains(gains: HouseholdGains, r2: TwoR2CParams) -> tuple[float, float]
 class ThermalBackend(_protocols.ThermalBackend):
     """CPU float64 reference backend. See module docstring."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, record_substeps: bool = False) -> None:
+        self.record_substeps = record_substeps
+        self.temperature_paths: dict[str, list[tuple[float, float | None]]] = {}
         self.params: ThermalParameterSet | None = None
         self._state: BackendState | None = None
         self._ventilation: VentilationParameters | None = None
@@ -173,6 +185,16 @@ class ThermalBackend(_protocols.ThermalBackend):
 
         flags: dict[str, list[str]] = {hid: [] for hid in params.households}
 
+        compressor_locks = validated_controls.compressor_locks if validated_controls else []
+        if compressor_locks:
+            # Effective capacity only for this interval. Targets and valve
+            # hysteresis continue to evolve under the normal controller.
+            households = params.households.copy()
+            for hid in compressor_locks:
+                households[hid] = households[hid].model_copy(update={"heating_capacity_W": 0.0})
+                flags[hid].append("compressor_locked")
+            params = params.model_copy(update={"households": households})
+
         # 1. apply resolver-validated controls -> persistent effective state
         target_changed = self._apply_controls(st, controls=validated_controls,
                                               flags=flags)
@@ -195,6 +217,8 @@ class ThermalBackend(_protocols.ThermalBackend):
             for hid in params.households
         }
 
+        # Optional transient diagnostics. Never part of the authoritative checkpoint.
+        self.temperature_paths = {hid: [] for hid in dynamic} if self.record_substeps else {}
         if dynamic:
             self._advance_dynamic(
                 st, params, w, gains, dynamic, dt_s, target_changed,
@@ -225,7 +249,9 @@ class ThermalBackend(_protocols.ThermalBackend):
         return {"state": self._state.model_dump()}
 
     def restore(self, state: dict) -> None:
-        if "state" in state and isinstance(state["state"], Mapping):
+        if self.params is not None:
+            self._state = self._build_initial_state(self.params, state)
+        elif "state" in state and isinstance(state["state"], Mapping):
             self._state = BackendState.coerce(dict(state["state"]))
         else:
             self._state = BackendState.coerce(dict(state))
@@ -313,7 +339,7 @@ class ThermalBackend(_protocols.ThermalBackend):
                     }
                 )
             else:
-                sample = next(iter(hh.values()), {})
+                sample: Any = next(iter(hh.values()), {})
                 if isinstance(sample, Mapping) and "T_air_C" in sample:
                     st = BackendState.from_next_state(
                         NextState.model_validate(dict(initial_state))
@@ -553,7 +579,7 @@ class ThermalBackend(_protocols.ThermalBackend):
             qnet = q_heat_W - q_cool_W
             gains_conv, gains_rad = _split_gains(gains, r2)
             if r2.h_out_mass_W_K != 0.0:
-                qnet = np.longdouble(q_heat_W) - np.longdouble(q_cool_W)
+                qnet = _extended(q_heat_W) - _extended(q_cool_W)
                 emitter_conv = qnet * r2.heat_conv_fraction
                 q_conv = gains_conv + emitter_conv
                 q_rad = gains_rad + (qnet - emitter_conv)
@@ -566,12 +592,12 @@ class ThermalBackend(_protocols.ThermalBackend):
                 r2.h_out_W_K, r2.h_mass_W_K, r2.c_air_J_K, r2.c_mass_J_K, ds,
                 r2.h_out_mass_W_K,
             )
-            return r.t_air_end_C, r.t_mass_end_C, r.envelope_int_J
-        r = step_1r1c(
+            return cast(tuple[float, float, float], (r.t_air_end_C, r.t_mass_end_C, r.envelope_int_J))
+        lumped = step_1r1c(
             t_air_C, t_out_C, gains.total_gain_W + q_heat_W - q_cool_W,
             hp.ua_W_K, hp.c_J_K, ds,
         )
-        return r.t_end_C, t_mass_C, r.envelope_int_J
+        return lumped.t_end_C, t_mass_C, lumped.envelope_int_J
 
     def _advance_static_ideal(
         self,
@@ -621,11 +647,11 @@ class ThermalBackend(_protocols.ThermalBackend):
     ) -> None:
         n_sub = max(1, math.ceil(dt_s / params.physics_substep_s))
         ds = dt_s / n_sub
-        split_ds = np.longdouble(dt_s) / n_sub
+        split_ds = _extended(dt_s) / n_sub
         durations = {
             hid: split_ds if (
                 params.thermal_model == ThermalModel.RC_2R2C
-                and params.households[hid].r2c2.h_out_mass_W_K != 0.0
+                and (r2 := params.households[hid].r2c2) is not None and r2.h_out_mass_W_K != 0.0
             ) else ds
             for hid in dynamic
         }
@@ -683,7 +709,7 @@ class ThermalBackend(_protocols.ThermalBackend):
                 )
                 if ev.latch_open is not None:
                     hs.latch_open = ev.latch_open
-                req[hid] = ev.demand.q_W
+                req[hid] = 0.0 if hp.heating_capacity_W == 0 else ev.demand.q_W
                 emit_req_J[hid] += ev.demand.q_W * ds
                 m_dot[hid] = ev.demand.m_dot_kg_s
                 last[hid]["opening"] = ev.opening
@@ -717,11 +743,12 @@ class ThermalBackend(_protocols.ThermalBackend):
                     flags[hid].append("no_household_capacity_declared")
 
                 q_cool = ideal_cool.get(hid, 0.0)
+                curve = params.wcc_for(hid)
                 if (
                     hp.equipment_mode != EquipmentMode.IDEAL_ROOM_TRACKING
                     and hp.cooling_enabled and req[hid] == 0.0
                     and (hs.cooling_target_C is not None
-                         or not params.wcc_for(hid).heating_active(t_out))
+                         or (curve is not None and not curve.heating_active(t_out)))
                 ):
                     d = self._ideal_demand(
                         params, hp, hs, gains[hid], t_out, ds, heating_enabled=False,
@@ -734,11 +761,15 @@ class ThermalBackend(_protocols.ThermalBackend):
                 )
                 hs.t_air_C = t_air
                 hs.t_mass_C = t_mass
+                if self.record_substeps:
+                    self.temperature_paths[hid].append(
+                        (float(t_air), float(t_mass) if t_mass is not None else None)
+                    )
                 heat_J[hid] += q * durations[hid]
                 cool_J[hid] += q_cool * durations[hid]
                 env_J[hid] += env_int
                 if hp.equipment_mode != EquipmentMode.IDEAL_ROOM_TRACKING:
-                    wcc = params.wcc_for(hid)
+                    wcc = curve
                     assert wcc is not None
                     if wcc.heating_active(t_out):
                         last[hid]["supply"] = wcc.supply_temperature_C(
@@ -858,14 +889,15 @@ class ThermalBackend(_protocols.ThermalBackend):
                 energy_balance_residual_J=residual,
                 capacity_limited=acc.capacity_limited,
                 unmet_target_K_end=unmet,
-                unmet_cooling_K_end=unmet_cooling,
+                unmet_cooling_K_end=float(unmet_cooling) if unmet_cooling is not None else None,
                 cooling_target_C=cool_target,
                 quality_flags=hh_flags,
-                # mode diagnostics (extra fields allowed by contract)
-                terminal_opening_end=acc.last_opening,
-                emitter_requested_kWh=acc.emitter_req_J / J_PER_KWH,
-                supply_temperature_C=t_supply_C,
-                return_temperature_C=acc.last_return_C,
+                # Extras bypass Pydantic's field conversion. Keep extended
+                # precision through energy accounting, then emit JSON floats.
+                terminal_opening_end=(float(acc.last_opening) if acc.last_opening is not None else None),
+                emitter_requested_kWh=float(acc.emitter_req_J / J_PER_KWH),
+                supply_temperature_C=float(t_supply_C) if t_supply_C is not None else None,
+                return_temperature_C=(float(acc.last_return_C) if acc.last_return_C is not None else None),
                 cooling_removed_kWh=cool_kWh,
             ))
 

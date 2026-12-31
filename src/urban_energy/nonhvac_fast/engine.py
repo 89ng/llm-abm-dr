@@ -1,42 +1,18 @@
 """NumPy-only execution of a compiled population on a fixed 96-slot civil day."""
-from concurrent.futures import ProcessPoolExecutor
-from dataclasses import dataclass
-from datetime import date, datetime, timedelta, timezone
 import json
 import os
+from concurrent.futures import ProcessPoolExecutor
+from datetime import UTC, date, datetime, timedelta, timezone
 from pathlib import Path
 
 import numpy as np
 
-from .behavior import WET, hourly, jitter, occurrences, pick_blocks, stream, starts
-from .compiler import THREADS, load_bundle
+from .behavior import WET, hourly, jitter, occurrences, pick_blocks, starts, stream
+from .compiler import ACTIVITIES, THREADS, load_bundle
 from .ledger import schedule
-from .render import Home, render
 from .params import ApplianceParameters
-
-
-@dataclass
-class Traces:
-    ids: tuple
-    start_date: str
-    private_meter_w: np.ndarray
-    private_gain_w: np.ndarray
-    occupancy: np.ndarray
-    sleeping: np.ndarray
-    wet_w: np.ndarray
-    cycles: np.ndarray
-    metadata: dict
-
-    @property
-    def boundary_jobs(self):
-        return self.cycles[self.cycles["start"] < 0]
-
-    def write(self, path):
-        folder = Path(path)
-        folder.mkdir(parents=True, exist_ok=True)
-        np.savez(folder / "traces.npz", **{k: v for k, v in vars(self).items() if k != "metadata"},
-                 wet_channels=WET)
-        (folder / "household_metadata.json").write_text(json.dumps(self.metadata, allow_nan=False))
+from .render import Home, render
+from .traces import Traces
 
 
 def _weekend(occupied, weekdays, hid, seed, start):
@@ -46,7 +22,7 @@ def _weekend(occupied, weekdays, hid, seed, start):
     epoch = datetime.fromisoformat(start).replace(tzinfo=timezone(timedelta(hours=1)))
     for d, slot in zip(*np.nonzero(starts(eligible))):
         stamp = epoch + timedelta(minutes=int(d*96+36+slot)*15)
-        key = json.dumps(["weekend_daytime_presence_v1", seed, str(hid), stamp.astimezone(timezone.utc).isoformat()])
+        key = json.dumps(["weekend_daytime_presence_v1", seed, str(hid), stamp.astimezone(UTC).isoformat()])
         if draw_u64(key) < .75:
             length = int(eligible[d, slot:].cumprod().sum())
             occupied[d, 36+slot:36+slot+length] = True
@@ -60,6 +36,7 @@ def _chunk(b, p, options, indices):
     meter, gain = np.empty(shape, "f4"), np.empty(shape, "f4")
     home, sleeping = np.empty(shape, bool), np.empty(shape, bool)
     wet = np.empty((*shape, 5), "f4")
+    activities = np.empty((*shape, len(ACTIVITIES)), bool)
     ledger, metadata = [], {}
     for j, i in enumerate(indices):
         hid = str(b["ids"][i])
@@ -71,6 +48,8 @@ def _chunk(b, p, options, indices):
             _weekend(occupied, weekdays, hid, seed, start)
         sleep = acts[j, :, -1].repeat(4, axis=1)
         home[j], sleeping[j] = occupied.ravel(), (occupied & sleep).ravel()
+        activities[j] = acts[j].transpose(0, 2, 1).reshape(-1, len(ACTIVITIES)).repeat(4, axis=0)
+        activities[j] &= home[j, :, None]
         rng = stream(seed, hid, start, "appliances")
         app = occurrences(b, i, acts[j].transpose(1, 0, 2), clusters[j], rng, p)
         for name, enabled in (("vacuum", p.ENABLE_VACUUM), ("air_conditioner", p.ENABLE_AIR_CONDITIONER)):
@@ -84,21 +63,25 @@ def _chunk(b, p, options, indices):
             extra = stream(seed, hid, start, "optional")
         load, jobs = render(dwelling, app, occupied, sleep, stream(seed, hid, start, "load"), p,
                             optional_rng=extra)
-        wet[j], cycles = schedule(j, occupied & ~sleep, jobs, p, np.float32)
+        carry: list[dict] = []
+        wet[j], cycles = schedule(j, occupied & ~sleep, jobs, p, np.float32, carry=carry)
         ledger.append(cycles)
         private = wet[j, :, :3].sum(axis=1, dtype=float)
         meter[j] = load.ravel()+private
         gain[j] = load.ravel()*p.base_sensible_fraction + private*p.wet_sensible_fraction
-        metadata[hid] = dict(gmm_cluster=int(b["native_cluster"][i]), weekday_cluster_override=override,
-                             household_size=int(dwelling.members), building=str(b["building"][i]),
-                             fixed_laundry=bool(b["fixed_time_use_washer_dryer"][i]),
-                             shared_laundry=bool(b["washer_dryer_shared"][i]),
-                             fixed={k: int(b[k][i]) for k in (*p.APPLIANCE_COUNT_COLS, *p.APPLIANCE_USAGE_COLS)},
-                             probabilities=dict(zip(b["response_names"], b["response"][i])),
-                             deadlines=dict(zip(WET, b["deadlines"][i].tolist())))
+        metadata[hid] = {"gmm_cluster": int(b["native_cluster"][i]), "weekday_cluster_override": override,
+                             "household_size": int(dwelling.members), "building": str(b["building"][i]),
+                             "fixed_laundry": bool(b["fixed_time_use_washer_dryer"][i]),
+                             "shared_laundry": bool(b["washer_dryer_shared"][i]),
+                             "fixed": {k: int(b[k][i]) for k in (*p.APPLIANCE_COUNT_COLS, *p.APPLIANCE_USAGE_COLS)},
+                             "probabilities": dict(zip(b["response_names"], b["response"][i])),
+                             "wet_carry": carry,
+                             "deadlines": {name: int(v) if v >= 0 else None
+                                        for name, v in zip(WET, b["deadlines"][i])}}
     if not np.isfinite(meter).all() or meter.min() < 0:
         raise ValueError("Invalid private load")
-    return Traces(tuple(metadata), start, meter, gain, home, sleeping, wet, np.concatenate(ledger), metadata)
+    return Traces(tuple(metadata), start, meter, gain, home, sleeping, wet, np.concatenate(ledger),
+                  metadata, activities, p.sha256())
 
 
 def _summary(t, b, indices):
@@ -111,15 +94,15 @@ def _summary(t, b, indices):
         return np.einsum("i,ij->j", w, t.private_meter_w[:, selected])
     rows = t.cycles
     active = rows["start"] >= 0
-    return dict(meter=t.private_meter_w.sum(dtype=float)/4000, occupied=home.sum(),
-                asleep=t.sleeping.sum(), weekday=home[:, weekdays].sum(), weekend=home[:, ~weekdays].sum(),
-                weekday_daytime=home[:, weekdays, 36:68].sum(), weekend_daytime=home[:, ~weekdays, 36:68].sum(),
-                wet=t.wet_w.sum(axis=(0, 1), dtype=float)/4000,
-                counts=np.bincount(rows["channel"][active], minlength=5), pending=(~active).sum(),
-                pending_kwh=rows["full_cycle_kwh"][~active].sum(),
-                clipped_kwh=(rows["full_cycle_kwh"]-rows["kwh"])[active].sum(),
-                winter=weighted(weights), apartment=weighted(weights*~b["house"][indices]),
-                mfh=weighted(weights*b["mfh"][indices]))
+    return {"meter": t.private_meter_w.sum(dtype=float)/4000, "occupied": home.sum(),
+                "asleep": t.sleeping.sum(), "weekday": home[:, weekdays].sum(), "weekend": home[:, ~weekdays].sum(),
+                "weekday_daytime": home[:, weekdays, 36:68].sum(), "weekend_daytime": home[:, ~weekdays, 36:68].sum(),
+                "wet": t.wet_w.sum(axis=(0, 1), dtype=float)/4000,
+                "counts": np.bincount(rows["channel"][active], minlength=5), "pending": (~active).sum(),
+                "pending_kwh": rows["full_cycle_kwh"][~active].sum(),
+                "clipped_kwh": (rows["full_cycle_kwh"]-rows["kwh"])[active].sum(),
+                "winter": weighted(weights), "apartment": weighted(weights*~b["house"][indices]),
+                "mfh": weighted(weights*b["mfh"][indices])}
 
 
 def _metrics(sums, options, n):
@@ -130,18 +113,21 @@ def _metrics(sums, options, n):
     def peak(key):
         series = sums[key]
         return float(series.max()/series.mean()) if series.mean() else None
-    return dict(mean_private_kwh_per_dwelling=float(sums["meter"]/n),
-                mean_combined_kwh_per_dwelling=float((sums["meter"]+sums["wet"][3:].sum())/n),
-                occupancy_share=share("occupied", days), sleeping_share=share("asleep", days),
-                awake_at_home_share=share("occupied", days)-share("asleep", days),
-                weekday_presence=share("weekday", work), weekend_presence=share("weekend", days-work),
-                weekday_09_17=share("weekday_daytime", work, 32), weekend_09_17=share("weekend_daytime", days-work, 32),
-                wet_kwh_per_dwelling=dict(zip(WET, (sums["wet"]/n).tolist())),
-                cycles=dict(zip(WET, sums["counts"].tolist())), unstarted=int(sums["pending"]),
-                unstarted_kwh=float(sums["pending_kwh"]), clipped_kwh=float(sums["clipped_kwh"]),
-                weighted_winter_week_peak_to_average=peak("winter"),
-                weighted_apartment_winter_week_peak_to_average=peak("apartment"),
-                weighted_mfh_winter_week_peak_to_average=peak("mfh"))
+    return {"mean_private_kwh_per_dwelling": float(sums["meter"]/n),
+                "mean_combined_kwh_per_dwelling": float((sums["meter"]+sums["wet"][3:].sum())/n),
+                "occupancy_share": share("occupied", days), "sleeping_share": share("asleep", days),
+                "awake_at_home_share": share("occupied", days)-share("asleep", days),
+                "weekday_presence": share("weekday", work), "weekend_presence": share("weekend", days-work),
+                "weekday_09_17": share("weekday_daytime", work, 32), "weekend_09_17": share("weekend_daytime", days-work, 32),
+                "wet_kwh_per_dwelling": dict(zip(WET, (sums["wet"]/n).tolist())),
+                "cycles": dict(zip(WET, sums["counts"].tolist())), "unstarted": int(sums["pending"]),
+                "unstarted_kwh": float(sums["pending_kwh"]), "clipped_kwh": float(sums["clipped_kwh"]),
+                "weighted_winter_week_peak_to_average": peak("winter"),
+                "weighted_apartment_winter_week_peak_to_average": peak("apartment"),
+                "weighted_mfh_winter_week_peak_to_average": peak("mfh")}
+
+
+_worker_args: tuple
 
 
 def _init(*args):
@@ -212,7 +198,9 @@ def simulate(bundle, params=None, *, start_date="2050-01-01", n_days=365, seed=4
         output.mkdir(parents=True, exist_ok=True)
     b = bundle if isinstance(bundle, dict) else load_bundle(bundle)
     options = (str(start_date), n_days, seed, weekday_cluster_override, weekend_daytime_correction)
-    args = (b, params or ApplianceParameters.default(), options, mode, output)
+    params = params or ApplianceParameters.default()
+    locked_sha256 = params.sha256()
+    args = (b, params, options, mode, output)
     tasks = enumerate(_batches(b, chunk_size, mode == "buildings"))
     results = _parallel(args, tasks, workers)
     if mode != "full":
@@ -227,16 +215,22 @@ def simulate(bundle, params=None, *, start_date="2050-01-01", n_days=365, seed=4
     shape = (len(b["ids"]), n_days*96)
     arrays = [np.empty(shape, dtype) for dtype in ("f4", "f4", bool, bool)]
     arrays.append(np.empty((*shape, 5), "f4"))
+    activities = np.empty((*shape, len(ACTIVITIES)), bool)
     ledger, metadata = [], {}
     offset = 0
     for part in results:
         for dest, name in zip(arrays, ("private_meter_w", "private_gain_w", "occupancy", "sleeping", "wet_w")):
             dest[offset:offset+len(part.ids)] = getattr(part, name)
+        if part.appliance_sha256 != locked_sha256:
+            raise ValueError("appliance parameters changed during simulation")
+        activities[offset:offset+len(part.ids)] = part.activities
         part.cycles["household"] += offset
         ledger.append(part.cycles)
         metadata.update(part.metadata)
         offset += len(part.ids)
-    result = Traces(tuple(metadata), str(start_date), *arrays, np.concatenate(ledger), metadata)
+    meter, gain, occupied, sleeping, wet = arrays
+    result = Traces(tuple(metadata), str(start_date), meter, gain, occupied, sleeping, wet,
+                    np.concatenate(ledger), metadata, activities, locked_sha256)
     if output:
         result.write(output)
     return result

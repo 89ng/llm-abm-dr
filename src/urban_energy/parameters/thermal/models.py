@@ -15,6 +15,7 @@ from pydantic import Field, model_validator
 
 from ...contracts.base import ContractModel
 from ...contracts.enums import ActionType, CarrierKind, EquipmentMode, ThermalModel
+from ...contracts.scenario import TwoR2CParams
 
 C_WATER_J_KG_K = 4186.0  # declared constant, not fitted
 
@@ -176,32 +177,6 @@ class CarrierComponent(ContractModel):
         # district / other / unknown: declared factor, not an implied electric
         # resistance fallback. unknown stays out of "grid savings" numbers.
         return heat_kWh / self.efficiency
-
-
-class TwoR2CParams(ContractModel):
-    """Explicit 2R2C parameters (optional second model order).
-
-        C_air  dT_air/dt  = H_out(T_out-T_air) + H_mass(T_mass-T_air) + Q_conv
-        C_mass dT_mass/dt = H_out_mass(T_out-T_mass) + H_mass(T_air-T_mass) + Q_rad
-
-    These are a compact comparison model: the two capacitances and the
-    coupling are NOT identifiable from a single lumped capacitance, so all
-    values must be supplied explicitly (archetype/sensitivity config) with a
-    provenance label — never randomly invented per household.
-    """
-
-    c_air_J_K: float = Field(gt=0.0)
-    c_mass_J_K: float = Field(gt=0.0)
-    h_out_W_K: float = Field(ge=0.0)
-    h_mass_W_K: float = Field(ge=0.0)
-    h_out_mass_W_K: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
-    # Legacy parameters use the same fraction for both gains. ISO parameters
-    # specify distinct fractions for internal and solar gains.
-    gains_conv_fraction: float = Field(default=0.6, ge=0.0, le=1.0)
-    solar_conv_fraction: float | None = Field(default=None, ge=0.0, le=1.0)
-    # delivered heating/cooling acts on the air node (convective emitters)
-    heat_conv_fraction: float = Field(default=1.0, ge=0.0, le=1.0)
-    provenance: str
 
 
 class HouseholdThermalParams(ContractModel):

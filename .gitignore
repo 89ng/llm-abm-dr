@@ -42,3 +42,8 @@ outputs
 HERUS_ABM_data/
 PopSynth-main/
 household_energy_simulator/
+
+# Local survey manuscripts, literature PDFs, and private chat logs
+HVAC_survey/
+other_literature/
+references/legacy_chat/

@@ -391,7 +391,21 @@ def _good_handler(req):
 
 
 def test_probe_all_pass_with_capable_endpoint(tmp_path):
-    rc, report = _run_probe_with_mock(tmp_path, _good_handler)
+    from urban_energy.simulation.cli import _LIVE_PROBE_REQUESTS
+
+    sent = []
+
+    def capture(request):
+        sent.append(json.loads(request.content))
+        return _good_handler(request)
+
+    rc, report = _run_probe_with_mock(tmp_path, capture)
+    for body, probe in zip(sent, _LIVE_PROBE_REQUESTS, strict=True):
+        kwargs = probe["kwargs"]
+        assert body["max_tokens"] == kwargs["max_tokens"]
+        assert body["temperature"] == kwargs["temperature"]
+        assert body.get("chat_template_kwargs") == kwargs.get("provider_options", {}).get(
+            "chat_template_kwargs")
     assert rc == 0, json.dumps(report["verdicts"])
     assert report["verdicts"]["plain_text"] == "pass"
     assert report["verdicts"]["json_object"] == "pass"

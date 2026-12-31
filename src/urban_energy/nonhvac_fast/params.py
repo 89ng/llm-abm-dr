@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import ast
+from collections.abc import Mapping
+import hashlib
+from types import MappingProxyType
 from dataclasses import dataclass, fields, replace
 from functools import cached_property
 import json
@@ -29,9 +32,29 @@ def _inspect(root):
             {"RANDOM_SEED", "HOURS_18", "HOURS_24", "SOCIO_FEATURES"}}
 
 
+def _freeze(value):
+    if isinstance(value, Mapping):
+        return MappingProxyType({k: _freeze(v) for k, v in value.items()})
+    if isinstance(value, (list, tuple)):
+        return tuple(map(_freeze, value))
+    if isinstance(value, (set, frozenset)):
+        return frozenset(value)
+    return value
+
+
+def _plain(value):
+    if isinstance(value, Mapping):
+        return {k: _plain(v) for k, v in value.items()}
+    if isinstance(value, (tuple, list)):
+        return list(map(_plain, value))
+    if isinstance(value, (set, frozenset)):
+        return sorted(value)
+    return value
+
+
 def _convert(old, new, key):
     if isinstance(old, dict):
-        if not isinstance(new, dict):
+        if not isinstance(new, Mapping):
             raise ValueError(key)
         out = old.copy()
         for k, value in new.items():
@@ -42,7 +65,7 @@ def _convert(old, new, key):
             out[k] = _convert(old[k], value, f"{key}.{k}")
         return out
     if isinstance(old, (tuple, list, set)):
-        if not isinstance(new, (list, tuple, set)):
+        if not isinstance(new, (list, tuple, set, frozenset)):
             raise ValueError(key)
         if isinstance(old, tuple) and len(old) != len(new) and not (
                 key.startswith("WET_APPLIANCE_PROGRAM_MIX.") and isinstance(old[0], dict)
@@ -67,22 +90,22 @@ def _convert(old, new, key):
 @dataclass(frozen=True)
 class ApplianceParameters:
     """Field names match the simulator. Nested JSON objects merge by key."""
-    ACTIVITY_COLS: dict
+    ACTIVITY_COLS: Mapping
     SLEEP_COL: str
     OCCUPANCY_COL: str
-    APPLIANCE_COUNT_COLS: list
-    APPLIANCE_USAGE_COLS: list
-    APPLIANCE_SHORT_TO_COUNT: dict
-    APPLIANCE_SHORT_TO_USAGE: dict
-    ACTIVITY_APPLIANCE_MAP: dict
-    EXPECTED_HOURS: dict
-    USAGE_LEVEL_TO_DAILY_MEAN: dict
-    DISHWASHER_USAGE_LEVEL_TO_DAILY_MEAN: dict
-    COOKING_USAGE_LEVEL_TO_DAILY_MEAN: dict
-    OVEN_USAGE_LEVEL_TO_DAILY_MEAN: dict
-    DEFAULT_ACTIVITY_ALLOWED_HOURS: dict
-    TV_DAYTIME_HOURS: set
-    TV_EVENING_HOURS: set
+    APPLIANCE_COUNT_COLS: tuple
+    APPLIANCE_USAGE_COLS: tuple
+    APPLIANCE_SHORT_TO_COUNT: Mapping
+    APPLIANCE_SHORT_TO_USAGE: Mapping
+    ACTIVITY_APPLIANCE_MAP: Mapping
+    EXPECTED_HOURS: Mapping
+    USAGE_LEVEL_TO_DAILY_MEAN: Mapping
+    DISHWASHER_USAGE_LEVEL_TO_DAILY_MEAN: Mapping
+    COOKING_USAGE_LEVEL_TO_DAILY_MEAN: Mapping
+    OVEN_USAGE_LEVEL_TO_DAILY_MEAN: Mapping
+    DEFAULT_ACTIVITY_ALLOWED_HOURS: Mapping
+    TV_DAYTIME_HOURS: frozenset
+    TV_EVENING_HOURS: frozenset
     TV_DAILY_SESSION_RANGE: tuple
     TV_SESSION_CONTINUE_PROBABILITY: float
     TV_NONWORKING_DAYTIME_WEIGHT_MULTIPLIER: float
@@ -93,16 +116,16 @@ class ApplianceParameters:
     TIME_STEP_MINUTES: int
     INTERVALS_PER_HOUR: int
     INTERVAL_HOURS: float
-    APPLIANCE_EFFECTIVE_POWER_W: dict
-    APPLIANCE_POWER_ALIAS: dict
-    SHARED_LAUNDRY_APPLIANCES: set
-    WET_LOAD_APPLIANCES: set
-    DR_WILLINGNESS_SIMULATED_PREDICTOR_COLS: list
-    EXCLUDED_LOAD_APPLIANCES: set
-    OCCUPANCY_GATED_LOAD_APPLIANCES: set
-    APPLIANCE_EFFECTIVE_POWER_RANGE_W: dict
+    APPLIANCE_EFFECTIVE_POWER_W: Mapping
+    APPLIANCE_POWER_ALIAS: Mapping
+    SHARED_LAUNDRY_APPLIANCES: frozenset
+    WET_LOAD_APPLIANCES: frozenset
+    DR_WILLINGNESS_SIMULATED_PREDICTOR_COLS: tuple
+    EXCLUDED_LOAD_APPLIANCES: frozenset
+    OCCUPANCY_GATED_LOAD_APPLIANCES: frozenset
+    APPLIANCE_EFFECTIVE_POWER_RANGE_W: Mapping
     DESKTOP_LAPTOP_WORKING_USE_MULTIPLIER_RANGE: tuple
-    DESKTOP_LAPTOP_DAYTIME_MULTI_DEVICE_HOURS: set
+    DESKTOP_LAPTOP_DAYTIME_MULTI_DEVICE_HOURS: frozenset
     DESKTOP_LAPTOP_DAYTIME_TWO_DEVICE_PROBABILITY: float
     DEVICE_CHARGER_LOAD_RANGE_KW: tuple
     DEVICE_CHARGER_NOISE: float
@@ -111,19 +134,19 @@ class ApplianceParameters:
     SET_TOP_BOX_OWNERSHIP_PROBABILITY: float
     SET_TOP_BOX_STANDBY_POWER_RANGE_KW: tuple
     SET_TOP_BOX_ACTIVE_POWER_RANGE_KW: tuple
-    TV_SECOND_DEVICE_PROBABILITY_BY_MEMBERS: dict
-    SHORT_USE_APPLIANCES: dict
-    EVENT_DURATION_APPLIANCES: dict
-    SHORT_USE_APPLIANCE_POWER_RANGE_W: dict
-    CYCLE_APPLIANCES: dict
-    DISHWASHER_PROGRAM_MIX: dict
-    DISHWASHER_EVENT_ENERGY_RANGE_KWH: dict
-    WET_APPLIANCE_PROGRAM_MIX: dict
+    TV_SECOND_DEVICE_PROBABILITY_BY_MEMBERS: Mapping
+    SHORT_USE_APPLIANCES: Mapping
+    EVENT_DURATION_APPLIANCES: Mapping
+    SHORT_USE_APPLIANCE_POWER_RANGE_W: Mapping
+    CYCLE_APPLIANCES: Mapping
+    DISHWASHER_PROGRAM_MIX: Mapping
+    DISHWASHER_EVENT_ENERGY_RANGE_KWH: Mapping
+    WET_APPLIANCE_PROGRAM_MIX: Mapping
     DRYER_TRANSFER_DELAY_MINUTES: int
     DISHWASHER_AFTER_COOKING_DELAY_RANGE_MINUTES: tuple
     COOKING_STOVE_OVEN_GAP_MINUTES: tuple
     COOKING_STOVE_OVEN_TIMING_MODES: tuple
-    CYCLE_PHASE_PROFILES: dict
+    CYCLE_PHASE_PROFILES: Mapping
     MISC_BASE_LOAD_W: int
     MISC_BASE_LOAD_RANGE_W: tuple
     MISC_BASE_HALF_HOUR_NOISE: float
@@ -145,8 +168,8 @@ class ApplianceParameters:
     ENABLE_SMALL_KITCHEN_PLUG_EVENTS: bool
     SMALL_KITCHEN_EVENT_ENERGY_RANGE_KWH: tuple
     SMALL_KITCHEN_EVENT_DURATION_MINUTES: int
-    SMALL_KITCHEN_EVENT_PROBABILITY_BY_MEMBERS: dict
-    SMALL_KITCHEN_EVENT_COUNT_WEIGHTS_BY_MEMBERS: dict
+    SMALL_KITCHEN_EVENT_PROBABILITY_BY_MEMBERS: Mapping
+    SMALL_KITCHEN_EVENT_COUNT_WEIGHTS_BY_MEMBERS: Mapping
     SMALL_KITCHEN_DAYTIME_WINDOWS: tuple
     SMALL_KITCHEN_COOKING_OVERLAP_WEIGHT: float
     REFRIGERATOR_HALF_HOUR_NOISE: float
@@ -161,15 +184,15 @@ class ApplianceParameters:
     LIGHTING_DAYLIGHT_PROBABILITY: float
     LIGHTING_TWILIGHT_LOW_ELEVATION_DEG: float
     LIGHTING_TWILIGHT_HIGH_ELEVATION_DEG: float
-    ELECTRIC_STOVE_EVENT_ENERGY_BY_MEMBERS_KWH: dict
+    ELECTRIC_STOVE_EVENT_ENERGY_BY_MEMBERS_KWH: Mapping
     OVEN_LONG_EVENT_PROBABILITY: float
     OVEN_LONG_EVENT_DURATION_RANGE_MINUTES: tuple
     OVEN_EFFECTIVE_POWER_RANGE_KW: tuple
-    OVEN_EVENT_ENERGY_BOUNDS_KWH: dict
-    CYCLE_EVENT_ENERGY_RANGE_KWH: dict
-    APARTMENT_BASE_LOAD_BY_MEMBERS_KW: dict
-    HOUSE_BASE_LOAD_BY_MEMBERS_KW: dict
-    APPLIANCE_TO_ACTIVITY: dict
+    OVEN_EVENT_ENERGY_BOUNDS_KWH: Mapping
+    CYCLE_EVENT_ENERGY_RANGE_KWH: Mapping
+    APARTMENT_BASE_LOAD_BY_MEMBERS_KW: Mapping
+    HOUSE_BASE_LOAD_BY_MEMBERS_KW: Mapping
+    APPLIANCE_TO_ACTIVITY: Mapping
     TV_EVENING_WEIGHT: float
     TV_EXTRA_SESSION_THRESHOLD: float
     TV_EXTRA_SESSION_PROBABILITY: float
@@ -203,7 +226,7 @@ class ApplianceParameters:
             key = name if name in DEFAULTS else name.upper()
             if key not in DEFAULTS:
                 raise ValueError(f"Unknown parameter {name}")
-            current = getattr(self, key)
+            current = _convert(DEFAULTS[key], getattr(self, key), key)
             if isinstance(current, (tuple, set, list)) and not current:
                 current = DEFAULTS[key]
             changes[key] = _convert(current, value, key)
@@ -220,15 +243,27 @@ class ApplianceParameters:
     def from_json(cls, path):
         return cls.default().with_overrides(json.loads(Path(path).read_text()))
 
+    def _resolved(self):
+        return {f.name: _plain(getattr(self, f.name)) for f in fields(self)}
+
+    def __reduce__(self):
+        # MappingProxyType itself cannot cross a process boundary.
+        return type(self), tuple(self._resolved().values())
+
+    def sha256(self):
+        payload = {"version": 1, "parameters": self._resolved()}
+        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        return hashlib.sha256(canonical.encode()).hexdigest()
+
     def to_json(self, path):
-        data = {f.name: getattr(self, f.name) for f in fields(self)}
-        Path(path).write_text(json.dumps(data, indent=2, default=sorted, allow_nan=False) + "\n")
+        Path(path).write_text(json.dumps(self._resolved(), indent=2, allow_nan=False) + "\n")
 
     def __post_init__(self):
         for field in fields(self):
             k = field.name
             value = getattr(self, k)
-            _convert(DEFAULTS[k], value, k)
+            value = _convert(DEFAULTS[k], value, k)
+            object.__setattr__(self, k, _freeze(value))
             if (isinstance(value, tuple) and len(value) == 2
                     and isinstance(value[0], (int, float)) and value[0] > value[1]):
                 raise ValueError(k)
@@ -286,6 +321,10 @@ class ApplianceParameters:
 
     @cached_property
     def lighting(self):
+        # A bytes-backed array cannot have its writeable flag re-enabled.
+        return np.frombuffer(np.asarray(self._lighting(), dtype=float).tobytes(), dtype=float)
+
+    def _lighting(self):
         h = np.arange(96) / 4
         if not self.LIGHTING_USE_DAYLIGHT_PROXY:
             return np.asarray(self.LIGHTING_FALLBACK)[np.searchsorted([6, 8, 17, 23], h, side="right")]

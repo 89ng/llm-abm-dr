@@ -95,6 +95,8 @@ class PersonObservation(ContractModel):
     requested_setpoint_C: float | None = None
     current_applied_control: AppliedControl | None = None
     previous_action_outcome: ActionOutcome | None = None
+    previous_action_outcomes: list[ActionOutcome] = Field(default_factory=list)
+    local_heating_authority: bool = True
 
     control_capabilities: list[ActionType] = Field(default_factory=list)
     control_permissions: list[ActionType] = Field(default_factory=list)

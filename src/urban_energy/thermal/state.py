@@ -8,14 +8,15 @@ without a contract change.
 """
 from __future__ import annotations
 
-from typing import Any, Mapping
+import math
+from collections.abc import Mapping
+from typing import Any
 
 from pydantic import Field
 
 from ..contracts.base import ContractModel
 from ..contracts.step_result import (
     BuildingNextState,
-    CarrierEnergy,
     HouseholdNextState,
     NextState,
 )
@@ -79,27 +80,27 @@ class BackendState(ContractModel):
                 cumulative_non_hvac_kWh=st.cumulative_non_hvac_kWh,
             )
         bd: dict[str, BuildingNextState] = {}
-        for bid, st in self.buildings.items():
+        for bid, building in self.buildings.items():
             bd[bid] = BuildingNextState(
                 heating_capacity_W=(building_capacities or {}).get(bid),
-                wcc_offset_K=st.wcc_offset_K,
-                cumulative_thermal_delivered_kWh=(
-                    st.cumulative_thermal_delivered_kWh
-                ),
+                wcc_offset_K=building.wcc_offset_K,
+                cumulative_thermal_delivered_kWh=building.cumulative_thermal_delivered_kWh,
             )
         return NextState(
             elapsed_s=self.elapsed_s,
             tick_id=self.tick_id,
             households=hh,
             buildings=bd,
-            cumulative_thermal_delivered_kWh=sum(
+            # The built-in float summation algorithm changed in Python 3.12.
+            # This total is part of the canonical cross-interpreter replay digest.
+            cumulative_thermal_delivered_kWh=math.fsum(
                 st.cumulative_thermal_delivered_kWh
                 for st in self.households.values()
             ),
         )
 
     @classmethod
-    def from_next_state(cls, ns: NextState) -> "BackendState":
+    def from_next_state(cls, ns: NextState) -> BackendState:
         hh = {}
         for hid, h in ns.households.items():
             extra: Mapping[str, Any] = h.model_extra or {}
@@ -138,7 +139,7 @@ class BackendState(ContractModel):
         )
 
     @classmethod
-    def coerce(cls, state: "BackendState | NextState | dict") -> "BackendState":
+    def coerce(cls, state: BackendState | NextState | dict) -> BackendState:
         if isinstance(state, BackendState):
             return state
         if isinstance(state, NextState):

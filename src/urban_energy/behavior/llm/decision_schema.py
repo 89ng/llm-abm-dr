@@ -1,0 +1,93 @@
+"""Strict, action-specific resident output. Only syntax may be repaired locally."""
+
+from __future__ import annotations
+
+import json
+import re
+from typing import Annotated, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator
+
+from ...contracts.enums import ActionType
+from ...contracts.observation import PersonObservation
+
+
+class Choice(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+    reason: str = Field(min_length=1, max_length=240)
+
+    @field_validator("reason")
+    @classmethod
+    def short_plain_reason(cls, value: str) -> str:
+        if not 1 <= len(value.split()) <= 20 or any(c in value for c in "\r\n<>"):
+            raise ValueError("Give a plain reason of 1 to 20 words")
+        return value
+
+
+class Hold(Choice):
+    action_type: Literal["hold"]
+
+
+class Setpoint(Choice):
+    action_type: Literal["request_local_setpoint"]
+    requested_value: float = Field(ge=5, le=30)
+    unit: Literal["degC"]
+
+
+class ProtocolChoice(Choice):
+    dr_event_id: str = Field(min_length=1)
+
+
+class Accept(ProtocolChoice):
+    action_type: Literal["accept_dr"]
+    requested_value: float = Field(gt=0)
+    unit: Literal["K"]
+
+
+class Decline(ProtocolChoice):
+    action_type: Literal["decline_dr"]
+
+
+class Withdraw(ProtocolChoice):
+    action_type: Literal["withdraw_dr"]
+
+
+DecisionChoice = Annotated[
+    Hold | Setpoint | Accept | Decline | Withdraw, Field(discriminator="action_type")
+]
+DECISION = TypeAdapter(DecisionChoice)
+
+
+def _unique(pairs: list[tuple]) -> dict:
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("Duplicate JSON keys")
+    return obj
+
+
+def parse_choice(
+    content: str, finish_reason: str | None, person: PersonObservation, allowed: frozenset[ActionType]
+) -> tuple[DecisionChoice, bool]:
+    if finish_reason != "stop" or re.search(r"<\s*/?\s*think\b", content, re.IGNORECASE):
+        raise ValueError("Require a completed response without reasoning traces")
+    text = content.strip()
+    fence = re.fullmatch(r"\x60{3}(?:json)?\s*(\{.*\})\s*\x60{3}", text, re.DOTALL | re.IGNORECASE)
+    if fence:
+        text = fence[1]
+    repaired = bool(fence)
+    try:
+        obj = json.loads(text, object_pairs_hook=_unique)
+    except json.JSONDecodeError:
+        # One trailing comma before the final brace. Never synthesize fields or values.
+        obj = json.loads(re.sub(r",\s*\}$", "}", text), object_pairs_hook=_unique)
+        repaired = True
+    choice = DECISION.validate_python(obj)
+    if ActionType(choice.action_type) not in allowed:
+        raise ValueError("Select one of the permitted actions")
+    if isinstance(choice, ProtocolChoice):
+        event = person.dr_event
+        if not event or choice.dr_event_id != event.event_id:
+            raise ValueError("Supply the current dr_event_id")
+        if isinstance(choice, Accept) and choice.requested_value > abs(event.offered_delta_K or 0):
+            raise ValueError("Reduction must not exceed offered_delta_K")
+    return choice, repaired

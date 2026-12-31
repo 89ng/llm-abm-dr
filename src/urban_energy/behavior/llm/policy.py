@@ -42,6 +42,7 @@ from ...contracts import (
     OutcomeStatus,
     PersonObservation,
     PolicyKind,
+    SimEvent,
 )
 from .client import (
     LLMClient,
@@ -438,22 +439,19 @@ def _allowed_actions(
     terminal/WCC actions only when the device-mode experiment enabled
     them via ``cfg.enable_equipment_actions``.
     """
-    permitted = set(p.control_permissions)
-    allowed = permitted & ROUND1_ACTIONS
+    from ...contracts.feasibility import feasible_actions
+
+    allowed = feasible_actions(p) & (ROUND1_ACTIONS | DR_PROTOCOL_ACTIONS | {ActionType.HOLD})
     if cfg.enable_equipment_actions:
-        allowed |= permitted & EQUIPMENT_GATED_ACTIONS
-    # C-02: DR protocol actions are phase-bound — only the ones the shared
-    # protocol layer currently advertises via control_capabilities are
-    # offered (offered→accept/decline, accepted+live→withdraw); static
-    # permissions alone never expose them.
-    caps = set(p.control_capabilities or [])
-    allowed -= DR_PROTOCOL_ACTIONS
-    allowed |= DR_PROTOCOL_ACTIONS & caps & permitted
-    allowed.add(ActionType.HOLD)
+        # Legacy synthetic tool probes without a HOLD capability use
+        # the explicit equipment experiment switch as their device roster.
+        if p.dr_event is None and DR_PROTOCOL_ACTIONS.issubset(p.control_capabilities):
+            p = p.model_copy(update={"control_capabilities": [*p.control_capabilities, *EQUIPMENT_GATED_ACTIONS]})
+        allowed |= feasible_actions(p) & EQUIPMENT_GATED_ACTIONS
     return sorted(a.value for a in allowed)
 
 
-def _tool_schema(allowed: list[str]) -> dict:
+def _tool_schema(allowed: list[str]) -> Any:
     """Forced tool-call schema; only permitted value params are exposed."""
     allowed_set = set(allowed)
     properties: dict[str, Any] = {

@@ -3,7 +3,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .behavior import H, Q, WET, choose, jitter, starts
+from .behavior import Q, WET, choose, jitter, starts
 from .events import events, start_slot, distribute
 from .params import ApplianceParameters
 
@@ -179,6 +179,14 @@ def render(home, app, occupied, sleep, rng, p, exact=False, optional_rng=None):
     return load*1000, jobs
 
 
+class RenderedJobs(list):
+    """The exact oracle iterates placements only. Keep every request alongside that view."""
+
+    def __init__(self, obligations):
+        self.obligations = tuple(obligations)
+        super().__init__((j.channel, j.slot, j.watts) for j in obligations if j.slot is not None)
+
+
 def render_day(sim, rng, params=None):
     """Replay a single fitted sim record with the wrapper's exact draw order."""
     p = params or ApplianceParameters.default()
@@ -191,8 +199,9 @@ def render_day(sim, rng, params=None):
     app = {key: np.asarray(seq, bool)[None] for key, seq in sim["app_use"].items()}
     meter, jobs = render(home, app, occupied, sleep, rng, p, exact=True)
     wet = np.zeros((96, len(WET)))
-    for channel, slot, values in jobs[0]:
+    placements = RenderedJobs(jobs[0])
+    for channel, slot, values in placements:
         if slot < 96:
             wet[slot:slot+len(values), channel] = values[:96-slot]
     history = np.column_stack((meter[0]+wet[:, :3].sum(axis=1), occupied[0], sleep[0] & occupied[0]))
-    return history, wet, jobs[0]
+    return history, wet, placements

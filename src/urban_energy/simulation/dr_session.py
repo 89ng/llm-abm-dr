@@ -61,11 +61,13 @@ the runner (no silent reinterpretation of pre-repair state).
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from math import isfinite
 
 from ..contracts.decisions import (
     ActionOutcome,
     Decision,
     DecisionBatch,
+    ValidatedAction,
 )
 from ..contracts.enums import (
     ActionType,
@@ -73,7 +75,8 @@ from ..contracts.enums import (
     OutcomeStatus,
     PolicyKind,
 )
-from ..contracts.observation import DRSpec, ObservationBatch
+from ..contracts.feasibility import feasible_actions, phase_actions
+from ..contracts.observation import DRSpec, ObservationBatch, PersonObservation
 from .action_resolver import batch_matches_snapshot
 
 # participation statuses (DRSpec.status projection)
@@ -136,6 +139,7 @@ class Participation:
     confirmed_target_C: float | None = None
     control_state: str | None = None
     applied_target_C: float | None = None
+    clipped: bool = False
     apply_rid: str | None = None  # the apply companion's request id
     # restore bookkeeping (DR-03): emitted -> outcome -> terminal state
     restore_state: str | None = None  # pending|applied|superseded|failed_*
@@ -206,12 +210,18 @@ class DRSessionManager:
         person_ids: list[str],
         person_household: dict[str, str],
         current_targets: dict[str, float | None],
+        eligible: set[str] | None = None,
     ) -> None:
         """Advance event-global state to ``elapsed_s``; create/expire
         participations, queue restores, retry failed restores.
         Idempotent for a given time."""
         for raw in wiring_events or []:
             spec = DRSpec.model_validate(raw)
+            if spec.offered_delta_K is not None:
+                if not isfinite(spec.offered_delta_K):
+                    raise ValueError("Offer magnitude must be finite")
+                spec.offered_delta_K = abs(spec.offered_delta_K)
+                spec.direction = spec.direction or "heating"
             start = spec.start_s or 0
             end = spec.end_s if spec.end_s is not None else _FAR_FUTURE
             targets = (
@@ -219,7 +229,7 @@ class DRSessionManager:
             )
             for pid in targets:
                 hid = person_household.get(pid)
-                if hid is None:
+                if hid is None or (eligible is not None and pid not in eligible):
                     continue
                 key = (pid, spec.event_id)
                 part = self.parts.get(key)
@@ -286,10 +296,7 @@ class DRSessionManager:
         for (pid, _), p in self.parts.items():
             if pid != person_id:
                 continue
-            if p.status == DR_OFFERED:
-                out |= {ActionType.ACCEPT_DR, ActionType.DECLINE_DR}
-            elif p.status == DR_ACCEPTED:
-                out.add(ActionType.WITHDRAW_DR)
+            out.update(phase_actions(p.status))
         return sorted(out, key=lambda a: a.value)
 
     # --------------------------------------------------- protocol input ---
@@ -385,14 +392,14 @@ class DRSessionManager:
 
         # 5) event identity, permission, phase — state-changing path
         outcome, companion = self._handle_protocol_decision(
-            d, set(person_obs.control_permissions or []),
+            d, person_obs,
             elapsed, current_targets, fp)
         return outcome, companion
 
     def _handle_protocol_decision(
         self,
         d: Decision,
-        perms: set,
+        person_obs: PersonObservation,
         elapsed: int,
         current_targets: dict[str, float | None],
         fp: tuple,
@@ -404,7 +411,7 @@ class DRSessionManager:
             return self._reject(d, R_EVENT_EXPIRED), None
 
         # permission (protocol actions still need it)
-        if action not in perms:
+        if action not in person_obs.control_permissions or not person_obs.local_heating_authority:
             return self._reject(d, "no_permission"), None
 
         # settled action re-submitted under a NEW request id -> duplicate
@@ -414,16 +421,11 @@ class DRSessionManager:
                 d, R_DUPLICATE, status=OutcomeStatus.DUPLICATE), None
 
         # phase checks
-        ok_phase = (
-            (action == ActionType.WITHDRAW_DR and part.status == DR_ACCEPTED)
-            or (
-                action in (ActionType.ACCEPT_DR, ActionType.DECLINE_DR)
-                and part.status == DR_OFFERED
-            )
-        )
-        if not ok_phase:
+        if action not in phase_actions(part.status):
             return self._reject(d, R_NOT_OFFERED), None
 
+        if action not in feasible_actions(person_obs, phase=part.status):
+            return self._reject(d, "no_permission"), None
         if action == ActionType.ACCEPT_DR:
             if self._has_other_active(pid, part.event_id):
                 return self._reject(d, R_OVERLAP), None
@@ -461,6 +463,8 @@ class DRSessionManager:
         # resident's tolerated magnitude (unit K) or explicit target (degC)
         req_delta: float | None = None
         if d.requested_value is not None:
+            if not isfinite(d.requested_value) or (d.unit or "K").lower() not in ("k", "degc"):
+                raise ValueError("Invalid DR magnitude or unit")
             if (d.unit or "K").lower() == "degc" and baseline is not None:
                 req_delta = abs(float(d.requested_value) - baseline)
             else:
@@ -635,6 +639,7 @@ class DRSessionManager:
     ) -> None:
         if executed:
             part.control_state = "applied"
+            part.clipped = o.status == OutcomeStatus.CLIPPED
             if (o.applied_action is not None
                     and o.applied_action.room_target_C is not None):
                 part.applied_target_C = o.applied_action.room_target_C
@@ -673,6 +678,14 @@ class DRSessionManager:
             f"{pid}|{eid}": {
                 "status": p.status,
                 "household_id": p.household_id,
+                "offered_delta_K": p.spec.get("offered_delta_K"),
+                "clipped": p.clipped,
+                "failed": (p.control_state or "").startswith("failed:"),
+                "restored": p.restored,
+                "accepted_delta_K": p.confirmed_delta_K,
+                "applied_delta_K": (abs(p.applied_target_C - p.baseline_target_C)
+                                    if p.applied_target_C is not None and p.baseline_target_C is not None
+                                    else None),
                 "baseline_target_C": p.baseline_target_C,
                 "confirmed_delta_K": p.confirmed_delta_K,
                 "confirmed_target_C": p.confirmed_target_C,
@@ -713,7 +726,13 @@ class DRSessionManager:
     def _ok(
         self, d: Decision, reason: str, fp: tuple
     ) -> ActionOutcome:
+        confirmation = None
+        if d.action_type == ActionType.ACCEPT_DR:
+            part = self._bind(d)
+            if part is not None and part.confirmed_delta_K is not None:
+                confirmation = ValidatedAction(action_type=d.action_type, value=part.confirmed_delta_K, unit="K")
         o = ActionOutcome(
+            validated_action=confirmation,
             request_id=d.request_id,
             status=OutcomeStatus.ACCEPTED,
             reason_code=reason,
@@ -758,6 +777,7 @@ class DRSessionManager:
                     "control_state": p.control_state,
                     "applied_target_C": p.applied_target_C,
                     "apply_rid": p.apply_rid,
+                    "clipped": p.clipped,
                     "restore_state": p.restore_state,
                     "restore_attempts": p.restore_attempts,
                     "restore_rid": p.restore_rid,
@@ -793,6 +813,7 @@ class DRSessionManager:
                 control_state=raw.get("control_state"),
                 applied_target_C=raw.get("applied_target_C"),
                 apply_rid=raw.get("apply_rid"),
+                clipped=raw.get("clipped", False),
                 restore_state=(
                     raw.get("restore_state")
                     # legacy migration: restored=True -> applied

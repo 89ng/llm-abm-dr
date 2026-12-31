@@ -27,6 +27,7 @@ class HouseholdBehavior(ContractModel):
     authoritative_power: str | None = None  # "aggregate" | "appliance_states"
 
     activity_code: str | None = None
+    activity_indicators: dict[str, bool] | None = None
     person_activity: dict[str, str] | None = None
 
     quality_flags: list[str] = Field(default_factory=list)
@@ -35,6 +36,8 @@ class HouseholdBehavior(ContractModel):
     @model_serializer(mode="wrap")
     def _serialize(self, serialize: SerializerFunctionWrapHandler):
         payload = serialize(self)
+        if self.activity_indicators is None:
+            payload.pop("activity_indicators", None)
         if self.non_hvac_sensible_gain_W is None:
             payload.pop("non_hvac_sensible_gain_W", None)
         return payload

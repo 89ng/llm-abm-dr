@@ -1,9 +1,22 @@
 """Sparse event kernels. All powers are kW until the wet ledger boundary."""
+from dataclasses import dataclass
 from math import ceil
 
 import numpy as np
 
 from .behavior import WET, starts
+
+
+@dataclass
+class WetJob:
+    """One sampled request. A missing placement leaves its program intact."""
+
+    channel: int
+    requested_slot: int
+    minutes: float
+    power_kw: float
+    slot: int | None = None
+    watts: np.ndarray | None = None
 
 
 class _EventDraws:
@@ -162,6 +175,8 @@ def events(app, home, members, rng, p, exact):
                 continue
             hour = int(wet[name][d])
             minutes, power = sample_program(name, day_rng, p)
+            job = WetJob(channel, hour * 4, minutes, power)
+            pending[channel].append((d, job))
             slot = None
             if channel == 0 and last_finish:
                 delay = day_rng.uniform(*p.DISHWASHER_AFTER_COOKING_DELAY_RANGE_MINUTES)
@@ -174,12 +189,13 @@ def events(app, home, members, rng, p, exact):
                 slot = max(slot, washer_end+transfer)
             if channel in (1, 3):
                 washer_end = slot+ceil(minutes/15)
-            pending[channel].append((d, slot, minutes, power))
+            job.slot = slot
     for channel, entries in enumerate(pending):
         if not entries:
             continue
-        days, slots, durations, power = zip(*entries)
-        values = cycle_profiles(WET[channel], durations, power, p)
-        for d, slot, minutes, profile in zip(days, slots, durations, values):
-            jobs[d].append((channel, slot, profile[:ceil(minutes/15)]))
+        values = cycle_profiles(WET[channel], [j.minutes for _, j in entries],
+                                [j.power_kw for _, j in entries], p)
+        for (d, job), profile in zip(entries, values):
+            job.watts = profile[:ceil(job.minutes/15)]
+            jobs[d].append(job)
     return cooking*home, jobs

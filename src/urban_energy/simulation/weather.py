@@ -78,8 +78,10 @@ class EpwWeatherProvider:
         calendar_start_dt: datetime | None = None,
         emit_ghi: bool = True,
         provenance: str | None = None,
+        identity_path: str | None = None,
     ) -> None:
         self._epw = epw
+        self._identity_path = identity_path or epw.path
         self._emit_ghi = emit_ghi
         offset = std_utc_offset_h
         if offset is None:
@@ -126,7 +128,8 @@ class EpwWeatherProvider:
                     f"{cursor.hour} (sim standard time; TMY stitched year, "
                     "Feb 29 or partial-file gaps are not substituted)"
                 ) from e
-            if pt.dry_bulb_C is None or (self._emit_ghi and pt.ghi_W_m2 is None):
+            ghi = pt.ghi_W_m2 if self._emit_ghi else 0.0
+            if pt.dry_bulb_C is None or ghi is None:
                 raise EpwCoverageError(
                     f"{self._provenance}: EPW cell {pt.month:02d}-{pt.day:02d} "
                     f"hour_index={pt.hour_index} holds a missing-data sentinel "
@@ -135,7 +138,7 @@ class EpwWeatherProvider:
             spans.append(_CellSpan(
                 weight_s=(seg_end - cursor).total_seconds(),
                 dry_bulb_C=pt.dry_bulb_C,
-                ghi_W_m2=pt.ghi_W_m2 if self._emit_ghi else 0.0))
+                ghi_W_m2=ghi))
             cursor = seg_end
         return spans
 
@@ -148,7 +151,6 @@ class EpwWeatherProvider:
         tot = sum(s.weight_s for s in spans)
         tdb = sum(s.dry_bulb_C * s.weight_s for s in spans) / tot
         ghi = sum(s.ghi_W_m2 * s.weight_s for s in spans) / tot
-        first = spans[0]
         return WeatherSlice(
             outdoor_temperature_C=tdb,
             solar_gain_W=ghi if self._emit_ghi else 0.0,
@@ -161,7 +163,7 @@ class EpwWeatherProvider:
         return {"kind": "epw", "provenance": self._provenance}
 
     def describe(self) -> dict:
-        return {"kind": "epw", "path": self._epw.path,
+        return {"kind": "epw", "path": self._identity_path,
                 "location": self._epw.location,
                 "n_rows": self._epw.n_rows,
                 "std_utc_offset_h": self._std_tz.utcoffset(
@@ -245,6 +247,7 @@ def make_weather_provider(
             std_utc_offset_h=wspec.get("std_utc_offset_h"),
             calendar_start_dt=calendar_start_dt,
             emit_ghi=(solar == "ghi_times_aperture"),
+            identity_path=w.epw_path if wspec.get("portable") else None,
             provenance=f"epw:{path.name}"
                        f"|sha256:{hashlib.sha256(path.read_bytes()).hexdigest()[:12]}")
     if w.outdoor_temperature_C is None and not wspec:

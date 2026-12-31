@@ -99,6 +99,8 @@ class ValidatedControls(Envelope):
     snapshot_id: str
     household_controls: list[HouseholdControl] = Field(default_factory=list)
     building_controls: list[BuildingControl] = Field(default_factory=list)
+    # Coordinator-only equipment intervention, never a resident control.
+    compressor_locks: list[str] = Field(default_factory=list)
     outcomes: list[ActionOutcome] = Field(default_factory=list)
 
 

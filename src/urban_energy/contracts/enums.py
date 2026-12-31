@@ -73,6 +73,8 @@ class SourceKind(str, Enum):
 
 class PolicyKind(str, Enum):
     LLM = "llm"
+    DECISION_ONLY = "decision_only"
+    DECISION_REPLAY = "decision_replay"
     SURVEY_FEEDBACK_V0 = "survey_feedback_v0"
     SCRIPTED_FEEDBACK = "scripted_feedback"
     STOCHASTIC_GENERATOR = "stochastic_generator"

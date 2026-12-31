@@ -127,6 +127,7 @@ class PolicyState:
     # or followed by a repeated decide — must reproduce the reasons verbatim
     # or the resumed run diverges from the uninterrupted one.
     due: dict[str, list[str]] = field(default_factory=dict)
+    prior_penalties: dict[str, float] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

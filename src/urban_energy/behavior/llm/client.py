@@ -51,12 +51,14 @@ import logging
 import math
 import os
 import random
+import re
+import tempfile
 import threading
 import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, Optional, Union
+from typing import Any, Union, cast
 
 import httpx
 from openai import (
@@ -140,18 +142,29 @@ def classify_error(exc: BaseException) -> tuple[bool, str]:
     return False, "other_error"
 
 
+async def _loopback_request(request: httpx.Request) -> None:
+    # The SDK requires a nonempty token at construction. Never send its
+    # placeholder (or an inherited credential) to the local model server.
+    if (request.url.scheme, request.url.host, request.url.port) != ("http", "127.0.0.1", 8000):
+        raise ValueError("Loopback provider cannot send to another origin")
+    request.headers.pop("authorization", None)
+
+
 def retry_after_seconds(exc: BaseException) -> float | None:
     """Numeric Retry-After hint from an APIStatusError, if the server sent one."""
     response = getattr(exc, "response", None)
     headers = getattr(response, "headers", None)
-    if not headers:
-        return None
-    raw = headers.get("retry-after")
-    if raw is None:
-        return None
+    raw = (headers or {}).get("retry-after")
     try:
-        return max(0.0, float(raw))
+        return max(0.0, float(raw if raw is not None else ""))
     except (TypeError, ValueError):
+        if getattr(response, "status_code", None) == 429 or getattr(exc, "status_code", None) == 429:
+            message = str(exc)
+            if response is not None and getattr(response, "is_stream_consumed", False):
+                message += " " + response.text
+            match = re.search(r"try again in\s+(\d+(?:\.\d+)?)\s+seconds?", message, re.IGNORECASE)
+            if match:
+                return float(match[1])
         return None
 
 
@@ -186,6 +199,7 @@ class ConcurrencyLimiter:
         self._limit = max(self._min, min(self._max, init))
         self._in_flight = 0
         self._cond = asyncio.Condition()
+        self._loop: asyncio.AbstractEventLoop | None = None
 
     @property
     def max_permits(self) -> int:
@@ -216,6 +230,14 @@ class ConcurrencyLimiter:
                 ) from e
 
     async def _acquire(self) -> None:
+        # Registries survive successive asyncio.run() benchmark arms. A
+        # condition with earlier waiters is bound to its now-closed loop.
+        loop = asyncio.get_running_loop()
+        if self._loop is not loop:
+            if self._loop is not None and (not self._loop.is_closed() or self._in_flight):
+                raise RuntimeError("A shared quota group requires a single active event loop")
+            self._cond = asyncio.Condition()
+            self._loop = loop
         async with self._cond:
             while self._in_flight >= self._limit:
                 await self._cond.wait()
@@ -276,10 +298,17 @@ _RESERVED_EXTRA_BODY_KEYS = frozenset({
 # different-but-comparable BPE family (Qwen shares the family). When
 # tiktoken is absent the fallback is the serialized UTF-8 BYTE length —
 # a strict bound: a BPE token never encodes fewer than one byte.
+_TIKTOKEN_ENC: Any = None
 try:
     import tiktoken
 
-    _TIKTOKEN_ENC = tiktoken.get_encoding("cl100k_base")
+    # get_encoding may download a vocabulary on cache miss. Offline and
+    # replay imports must never initiate network I/O. This is tiktoken's
+    # cache filename for cl100k_base.tiktoken.
+    _cache_root = os.environ.get("TIKTOKEN_CACHE_DIR", os.environ.get(
+        "DATA_GYM_CACHE_DIR", str(Path(tempfile.gettempdir()) / "data-gym-cache")))
+    if _cache_root and (Path(_cache_root) / "9b5ad71b2ce5302211f9c61530b329a4922fc6a4").is_file():
+        _TIKTOKEN_ENC = tiktoken.get_encoding("cl100k_base")
 except Exception:  # pragma: no cover - optional dependency
     _TIKTOKEN_ENC = None
 
@@ -356,6 +385,13 @@ class RetryPolicy:
         return delay
 
 
+def scientific_temperature(value: float) -> float:
+    """Primary deterministic decoding and the predeclared BS 2027 sensitivity."""
+    if type(value) not in (int, float) or value not in (0.0, 0.3):
+        raise ValueError("scientific temperature must be 0.0 or 0.3")
+    return float(value)
+
+
 @dataclass
 class LLMClientConfig:
     """Configuration for :class:`LLMClient`.
@@ -377,6 +413,10 @@ class LLMClientConfig:
     # LLMMissingAPIKeyError otherwise, at construction time.
     api_key_env: str | None = "OPENAI_API_KEY"
     offline: bool = False
+    loopback: bool = False
+    scientific: bool = False
+    scientific_temperature: float = 0.0
+    max_input_tokens: int | None = None
 
     # concurrency budget
     max_in_flight: int = 200  # per quota group hard cap
@@ -486,8 +526,12 @@ class LLMClient:
         self.config = config
         self._owns_http = http_client is None
         self._closed = False
-        api_key = config.resolved_api_key()
-        if not api_key and self._owns_http and not config.offline:
+        if config.loopback and config.base_url != "http://127.0.0.1:8000/v1":
+            raise ValueError("Credential-free transport requires the exact loopback URL")
+        if config.loopback and http_client is not None:
+            raise ValueError("Loopback transport must be managed with proxy inheritance disabled")
+        api_key = "" if config.loopback or config.offline else config.resolved_api_key()
+        if not api_key and self._owns_http and not config.offline and not config.loopback:
             # EMPTY endpoint mode on a managed transport is a wiring bug:
             # fail here (construction == wiring/reset boundary) naming the
             # missing env var, rather than 401-ing every call at runtime.
@@ -504,6 +548,8 @@ class LLMClient:
                 "LLMClientConfig.offline=True."
             )
         self._http = http_client or httpx.AsyncClient(
+            trust_env=not config.loopback,
+            event_hooks={"request": [_loopback_request]} if config.loopback else None,
             timeout=httpx.Timeout(
                 connect=config.connect_timeout_s,
                 read=config.read_timeout_s,
@@ -518,7 +564,7 @@ class LLMClient:
         self._client = AsyncOpenAI(
             api_key=api_key or "EMPTY",
             base_url=config.base_url,
-            http_client=self._http,
+            http_client=cast(Any, self._http),
             max_retries=0,  # outer loop is the only retry layer
             timeout=config.attempt_timeout_s,
         )
@@ -636,7 +682,8 @@ class LLMClient:
         tool_choice: Union[
             ChatCompletionToolChoiceOptionParam, NotGiven
         ] = NOT_GIVEN,
-        temperature: float = 1.0,
+        temperature: float | NotGiven = NOT_GIVEN,
+        seed: int | None = None,
         max_tokens: int | None = None,
         top_p: float | None = None,
         frequency_penalty: float | None = None,
@@ -657,6 +704,17 @@ class LLMClient:
         Cancellation propagates and always releases held permits.
         """
         cfg = self.config
+        if cfg.offline and self._owns_http:
+            raise ValueError("offline mode requires a mock transport")
+        if seed is not None and type(seed) is not int:
+            raise ValueError("seed must be an integer")
+        if isinstance(temperature, NotGiven):
+            temperature = cfg.scientific_temperature if cfg.scientific else 1.0
+        if cfg.scientific:
+            temperature, max_tokens = scientific_temperature(temperature), 256
+            top_p = frequency_penalty = presence_penalty = None
+            thinking = NOT_GIVEN
+            provider_options = {"chat_template_kwargs": {"enable_thinking": False}}
         req_id = request_id or uuid.uuid4().hex
         deadline = time.monotonic() + (deadline_s or cfg.deadline_s)
         wall_clock = cfg.wall_clock
@@ -696,32 +754,26 @@ class LLMClient:
             _estimate_input_tokens(
                 messages, response_format, tools, extra_body
             )
-            if gate is not None
+            if gate is not None or cfg.max_input_tokens is not None
             else 0
         )
+        if cfg.max_input_tokens is not None and est_input_tokens > cfg.max_input_tokens:
+            raise ValueError("provider input exceeds the context budget")
         if gate is not None:
             rec.input_tokens_est = est_input_tokens
             rec.estimator = _input_estimator_name()
-        if cfg.omit_none_optionals:
-            # allowlisted opt-out: translate None to NOT_GIVEN so the
-            # keys stay absent from the request body
-            _max_tokens = NOT_GIVEN if max_tokens is None else max_tokens
-            _top_p = NOT_GIVEN if top_p is None else top_p
-            _freq_pen = (
-                NOT_GIVEN if frequency_penalty is None
-                else frequency_penalty
-            )
-            _pres_pen = (
-                NOT_GIVEN if presence_penalty is None
-                else presence_penalty
-            )
-        else:
-            # verbatim scalars: None serializes as JSON null on the wire —
-            # byte-parity with the vendored actor's original request form
-            _max_tokens = max_tokens
-            _top_p = top_p
-            _freq_pen = frequency_penalty
-            _pres_pen = presence_penalty
+        # Preserve explicit nulls for the historical actor parity profile.
+        # Omit absent fields at the SDK boundary across OpenAI SDK versions.
+        wire: dict[str, Any] = {
+            "temperature": temperature, "max_tokens": max_tokens, "top_p": top_p,
+            "frequency_penalty": frequency_penalty, "presence_penalty": presence_penalty,
+            "response_format": response_format, "tools": tools, "tool_choice": tool_choice,
+            "extra_body": extra_body,
+        }
+        if seed is not None:
+            wire["seed"] = seed
+        wire = {k: v for k, v in wire.items() if not isinstance(v, NotGiven)
+                and not (v is None and (cfg.omit_none_optionals or cfg.scientific))}
 
         permits: list[ConcurrencyLimiter] = []
         last_error: BaseException | None = None
@@ -800,25 +852,10 @@ class LLMClient:
                     # Client-side wait_for guarantees the attempt cannot hang
                     # past its budget even if the transport ignores per-request
                     # timeouts; the SDK timeout arg is kept for real transports.
-                    response = await asyncio.wait_for(
+                    response: ChatCompletion = await asyncio.wait_for(
                         self._client.chat.completions.create(
-                            model=cfg.model,
-                            messages=messages,  # type: ignore[arg-type]
-                            response_format=response_format,
-                            tools=tools,
-                            tool_choice=tool_choice,
-                            temperature=temperature,
-                            max_tokens=_max_tokens,
-                            top_p=_top_p,
-                            frequency_penalty=_freq_pen,
-                            presence_penalty=_pres_pen,
-                            stream=False,
-                            timeout=attempt_budget,
-                            extra_body=(
-                                None
-                                if isinstance(extra_body, NotGiven)
-                                else extra_body
-                            ),
+                            model=cfg.model, messages=cast(list[ChatCompletionMessageParam], messages),
+                            stream=False, timeout=attempt_budget, **wire,
                         ),
                         timeout=attempt_budget,
                     )
@@ -834,11 +871,13 @@ class LLMClient:
                         details = getattr(
                             usage, "prompt_tokens_details", None
                         )
-                        if details is not None:
-                            att_cached = int(
-                                getattr(details, "cached_tokens", None) or 0
-                            )
-                            rec.cached_input_tokens += att_cached
+                        att_cached = int(
+                            getattr(details, "cached_tokens", None)
+                            or getattr(usage, "cached_tokens", None)
+                            or getattr(usage, "prompt_cache_hit_tokens", None)
+                            or getattr(usage, "cache_read_input_tokens", None) or 0
+                        )
+                        rec.cached_input_tokens += att_cached
                     self._settle_attempt(
                         gate_token, "ok",
                         input_tokens=att_in if usage is not None else None,

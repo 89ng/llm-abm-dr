@@ -17,6 +17,10 @@ Conflict rule version: ``resolver-rules-0.1``.
 """
 from __future__ import annotations
 
+import math
+
+from ..contracts.feasibility import DEVICE_UNITS, feasible_actions
+
 from ..contracts import (
     ActionOutcome,
     ActionType,
@@ -144,16 +148,31 @@ class ActionResolverSkeleton:
             if obs is None:
                 outcomes.append(self._outcome(d, OutcomeStatus.REJECTED, "unknown_person"))
                 continue
-            if d.action_type not in obs.control_permissions:
+            if obs.household_id != d.household_id:
+                outcomes.append(self._outcome(d, OutcomeStatus.REJECTED, "household_mismatch"))
+                continue
+            if d.valid_until_s is not None and d.valid_until_s <= snapshot.elapsed_s:
+                outcomes.append(self._outcome(d, OutcomeStatus.REJECTED, "expired_request"))
+                continue
+            if d.action_type != ActionType.HOLD and d.action_type not in obs.control_permissions:
                 outcomes.append(self._outcome(
                     d, OutcomeStatus.REJECTED, "no_permission",
                     permission_rule="person_permissions"))
                 continue
-            if d.action_type not in obs.control_capabilities:
+            if d.action_type not in feasible_actions(obs) or (
+                d.action_type != ActionType.HOLD and d.action_type not in DEVICE_UNITS
+            ):
                 outcomes.append(self._outcome(
                     d, OutcomeStatus.REJECTED, "unsupported_action",
                     permission_rule="device_capabilities"))
                 continue
+            if d.action_type in DEVICE_UNITS:
+                if d.requested_value is None or not math.isfinite(d.requested_value):
+                    outcomes.append(self._outcome(d, OutcomeStatus.REJECTED, "invalid_value"))
+                    continue
+                if d.unit != DEVICE_UNITS[d.action_type]:
+                    outcomes.append(self._outcome(d, OutcomeStatus.REJECTED, "invalid_unit"))
+                    continue
             allowed.append(d)
 
         # 3) stable per-household merge: sort by (priority, person_id, request_id)
@@ -213,6 +232,8 @@ class ActionResolverSkeleton:
             if (d.action_type == ActionType.REQUEST_LOCAL_SETPOINT
                     and won and hc.room_target_C is None):
                 hc.room_target_C = value  # first winner by stable order
+            elif d.action_type == ActionType.REQUEST_TERMINAL_OPENING:
+                hc.terminal_opening = value
             elif d.action_type == ActionType.REQUEST_WCC_OFFSET and d.requested_value is not None:
                 obs = obs_by_person[d.person_id]
                 bid = obs.building_id or d.household_id

@@ -19,7 +19,8 @@ Rules (docs/handoff/04, 09):
 """
 from __future__ import annotations
 
-from typing import Any, Mapping
+from collections.abc import Mapping
+from typing import Any, Literal
 
 from pydantic import Field
 
@@ -45,6 +46,10 @@ class ComfortSegment(ContractModel):
     dt_s: float = Field(gt=0)
     t_start_C: float
     t_end_C: float
+    t_mass_start_C: float | None = None
+    t_mass_end_C: float | None = None
+    # Local seconds since midnight. Unclocked segments are already windowed.
+    local_start_s: float | None = None
     # person_id -> present during the segment. Persons absent from the map
     # fall back to ``household_occupied`` then to the evaluator's
     # unknown-presence policy.
@@ -107,10 +112,61 @@ def _trailing_out_s(
     return dt - max(crossings)
 
 
+def positive_degree_hours(a: float, b: float, dt_s: float) -> float:
+    """Exact integral of the positive part of an affine excess, including a zero crossing."""
+    if min(a, b) < 0 < max(a, b):
+        return max(a, b) ** 2 / abs(a - b) * dt_s / 7200
+    return (max(a, 0.0) + max(b, 0.0)) * dt_s / 7200
+
+
+class NormativeExposure(ContractModel):
+    """Cumulative occupied evening degree-hours, independent of personal preferences."""
+
+    c19_Kh: float = 0.0
+    c20_Kh: float = 0.0
+    operative_c19_Kh: float | None = None
+    operative_c20_Kh: float | None = None
+
+    def add(self, seg: ComfortSegment, occupied: bool) -> None:
+        if (seg.t_mass_start_C is not None and seg.t_mass_end_C is not None
+                and self.operative_c19_Kh is None):
+            self.operative_c19_Kh = self.operative_c20_Kh = 0.0
+        if not occupied:
+            return
+        start = seg.local_start_s
+        if start is None:
+            self._integrate(seg, 0.0, seg.dt_s)
+            return
+        # Clip first, interpolating the two temperatures at both window edges.
+        day = start // 86400 * 86400
+        while day < start + seg.dt_s:
+            left = max(0.0, day + 17 * 3600 - start)
+            right = min(seg.dt_s, day + 23 * 3600 - start)
+            if right > left:
+                self._integrate(seg, left, right)
+            day += 86400
+
+    def _integrate(self, seg: ComfortSegment, left: float, right: float) -> None:
+        def exposure(a: float, b: float, threshold: float) -> float:
+            slope = (b - a) / seg.dt_s
+            return positive_degree_hours(threshold - a - slope * left,
+                                         threshold - a - slope * right, right - left)
+
+        self.c19_Kh += exposure(seg.t_start_C, seg.t_end_C, 19)
+        self.c20_Kh += exposure(seg.t_start_C, seg.t_end_C, 20)
+        if seg.t_mass_start_C is not None and seg.t_mass_end_C is not None:
+            a = (seg.t_start_C + seg.t_mass_start_C) / 2
+            b = (seg.t_end_C + seg.t_mass_end_C) / 2
+            self.operative_c19_Kh = (self.operative_c19_Kh or 0) + exposure(a, b, 19)
+            self.operative_c20_Kh = (self.operative_c20_Kh or 0) + exposure(a, b, 20)
+
+
 class _PersonInternal(ContractModel):
     """Evaluator-private accumulators per person (float, exact)."""
 
     continuous_discomfort_s: float = 0.0
+    polarity: Literal["cold", "hot"] | None = None
+    normative: NormativeExposure = Field(default_factory=NormativeExposure)
     uncomfortable_occupied_s: float = 0.0
     action_history: list[dict] = Field(default_factory=list)
 
@@ -129,7 +185,7 @@ class ComfortEvaluator(_protocols.ComfortEvaluator):
     # -- protocol ---------------------------------------------------------
 
     def reset(self, profiles: Any, initial_state: Any = None) -> None:
-        profs = []
+        profs: list[Any] = []
         if isinstance(profiles, Mapping):
             profs = profiles.get("persons") or profiles.get("profiles") or []
         elif profiles is not None:
@@ -185,6 +241,9 @@ class ComfortEvaluator(_protocols.ComfortEvaluator):
                 else ComfortState.model_validate(cur or {})
             ).model_copy()
 
+        by_household: dict[str, list[PersonComfortProfile]] = {}
+        for prof in self._profiles.values():
+            by_household.setdefault(prof.household_id, []).append(prof)
         segments = list(completed_physics_segments or [])
         for seg_raw in segments:
             seg = (
@@ -192,9 +251,8 @@ class ComfortEvaluator(_protocols.ComfortEvaluator):
                 if isinstance(seg_raw, ComfortSegment)
                 else ComfortSegment.model_validate(dict(seg_raw))
             )
-            for pid, prof in self._profiles.items():
-                if prof.household_id != seg.household_id:
-                    continue
+            for prof in by_household.get(seg.household_id, []):
+                pid = prof.person_id
                 occupied = seg.persons_present.get(pid)
                 if occupied is None:
                     occupied = seg.household_occupied
@@ -206,6 +264,7 @@ class ComfortEvaluator(_protocols.ComfortEvaluator):
                 )
                 cs = out[pid]
                 internal = self._internal[pid]
+                internal.normative.add(seg, occupied)
                 if occupied:
                     cs.occupied_cold_degree_hours = (
                         cs.occupied_cold_degree_hours or 0.0
@@ -226,16 +285,21 @@ class ComfortEvaluator(_protocols.ComfortEvaluator):
                         seg.t_start_C, seg.t_end_C,
                         prof.low_C, prof.high_C, seg.dt_s,
                     )
-                    # streak>0 requires the previous segment to have ended
-                    # out of band, so a simple accumulation is exact
+                    polarity: Literal["cold", "hot"] | None = ("cold" if seg.t_end_C < prof.low_C else
+                                "hot" if seg.t_end_C > prof.high_C else None)
+                    continues = (
+                        polarity == internal.polarity and
+                        ((polarity == "cold" and seg.t_start_C < prof.low_C)
+                         or (polarity == "hot" and seg.t_start_C > prof.high_C))
+                    )
                     internal.continuous_discomfort_s = (
-                        0.0
-                        if trailing == 0.0
-                        else internal.continuous_discomfort_s + trailing
+                        internal.continuous_discomfort_s + trailing if continues else trailing
                     )
-                    cs.continuous_discomfort_s = int(
-                        round(internal.continuous_discomfort_s)
-                    )
+                    internal.polarity = polarity
+                else:
+                    internal.continuous_discomfort_s = 0.0
+                    internal.polarity = None
+                cs.continuous_discomfort_s = round(internal.continuous_discomfort_s)
                 # current deviations are reported regardless of presence
                 cs.cold_excess_K = max(0.0, prof.low_C - seg.t_end_C)
                 cs.hot_excess_K = max(0.0, seg.t_end_C - prof.high_C)
@@ -272,6 +336,9 @@ class ComfortEvaluator(_protocols.ComfortEvaluator):
     @property
     def profiles(self) -> dict[str, PersonComfortProfile]:
         return dict(self._profiles)
+
+    def normative_exposure(self, person_id: str) -> NormativeExposure:
+        return self._internal[person_id].normative.model_copy()
 
     def continuous_discomfort_s(self, person_id: str) -> float:
         return self._internal[person_id].continuous_discomfort_s

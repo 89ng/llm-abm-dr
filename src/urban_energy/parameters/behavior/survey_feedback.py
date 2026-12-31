@@ -135,6 +135,8 @@ class SurveyFeedbackV0Params(ContractModel):
     source-tagged. See DEFAULTS_DOC before treating defaults as facts."""
 
     policy_name: str = "survey_feedback_v0"
+    prior_discomfort_beta: float = Field(default=0.0, ge=0, allow_inf_nan=False)
+    prior_withdrawal_gamma: float = Field(default=0.0, ge=0, allow_inf_nan=False)
 
     # --- Shared profile construction block (D11): identical block must be
     #     handed to every policy family consuming this profile ---

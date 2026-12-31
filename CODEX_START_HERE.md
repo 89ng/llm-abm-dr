@@ -32,6 +32,7 @@ Devin的SWE-2团队负责实现、修复和内部测试。Codex负责独立技�
 | 问卷参数化用户怎样响应舒适 | docs/handoff/09_SURVEY_FEEDBACK_POLICY.md |
 | Devin如何分工推进 | docs/handoff/10_SWE2_COORDINATOR_PROMPT.md |
 | 具体源码和资料出处 | docs/handoff/07_SOURCE_INDEX.md |
+| EPFL RCP / ICP 连接、Qwen4 复跑、托管推理 | [当前入口与跨年只读检查](docs/reviews/REVIEW_2026-12-30_RCP_ICP.md) |
 
 若实现采用了新的科学设置，查明对应决策及配套验证，连同当前结果一起评价。代码注释、进度声明和测试数量都需要对应具体实现与测试内容。
 
@@ -124,6 +125,8 @@ Codex重点检查决定研究可信度的部分：实际调用链、因果时间
 会话读取工具若不可用，先按交接包继续；只有影响科学设置或接口的具体缺口才向用户询问。需要补充Windows文件时，访问其原路径，WSL中的对应入口是 `/mnt/c/Users/zhang/switchdrive/Institution/llm_abm`。后续开发和验收写入WSL权威项目。
 
 ## 路径与命令环境
+
+本项目的容器任务使用本地 WSL `/home/zhang/flow_flex/rcp_access/shared_skills/epfl-rcp/SKILL.md`，与 Flow Flex 使用独立的终端、状态目录和所有者。保留现有 SSH 入口及 Run:ai。元旦后首次实际登录时先核对官方通知，再做只读预检。新操作从现行技能重新生成命令，已有任务先检查原回执。校方托管推理直接按 AIaaS 接口核对权限。
 
 - 本地WSL项目：`/home/zhang/llm_abm`。
 - Windows原生文件访问：`\\wsl.localhost\Ubuntu\home\zhang\llm_abm`。

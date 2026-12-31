@@ -35,7 +35,7 @@ from __future__ import annotations
 import json
 from typing import Any, Mapping
 
-from ...contracts.enums import CarrierKind, EquipmentMode
+from ...contracts.enums import CarrierKind, EquipmentMode, ThermalModel
 from ...contracts.scenario import ScenarioConfig
 from .models import (
     BuildingThermalParams,
@@ -46,6 +46,7 @@ from .models import (
     ThermalParameterSet,
     WccParams,
 )
+from .r2c2_iso import build_iso_2r2c_params
 
 # Old script assumptions. NOT implicit defaults: only used when a caller
 # explicitly passes legacy_compat=True, and always recorded in provenance.
@@ -181,10 +182,10 @@ def carrier_components_from_source(
     # composite source: explicit shares required
     if composite_shares:
         comps = []
-        for carrier, share in composite_shares.items():
+        for carrier_name, share in composite_shares.items():
             comps.append(
                 CarrierComponent(
-                    carrier=CarrierKind(carrier),
+                    carrier=CarrierKind(carrier_name),
                     share=share,
                     provenance=f"composite:{label};share_declared",
                 )
@@ -391,6 +392,21 @@ def params_from_scenario(
     households: dict[str, HouseholdThermalParams] = {}
     for h in scenario.households:
         ov = dict(overrides.get(h.household_id, {}))
+        r2c2 = ov.pop("r2c2", None)
+        iso = ov.pop("r2c2_iso", None)
+        if sum(v is not None for v in (r2c2, iso, h.r2c2)) > 1:
+            raise ValueError(f"{h.household_id}: ambiguous r2c2 configuration")
+        if iso is not None:
+            if not isinstance(iso, Mapping) or ov.get("area_m2") is None:
+                raise ValueError("r2c2_iso requires an options mapping and area_m2")
+            r2c2 = build_iso_2r2c_params(ov["area_m2"], h.UA_W_K, h.C_J_K, **iso)
+        elif r2c2 is None:
+            r2c2 = h.r2c2
+        if scenario.thermal_model == ThermalModel.RC_2R2C:
+            if r2c2 is None:
+                raise ValueError(f"{h.household_id}: rc_2r2c requires explicit r2c2 or r2c2_iso")
+        elif r2c2 is not None or h.initial_mass_temperature_C is not None:
+            raise ValueError(f"{h.household_id}: mass node requires rc_2r2c")
         carriers = ov.pop("carriers", None)
         cflags: list[str] = []
         if carriers is None:
@@ -404,6 +420,7 @@ def params_from_scenario(
             household_id=h.household_id,
             building_id=h.building_id,
             equipment_mode=equipment_mode,
+            r2c2=r2c2,
             c_J_K=h.C_J_K,
             ua_W_K=h.UA_W_K,
             area_m2=ov.pop("area_m2", None),

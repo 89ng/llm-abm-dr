@@ -335,21 +335,89 @@ def test_snapshot_restore_merges_never_regresses(tmp_path):
     assert st["input_tokens"] == 40
 
 
-def test_record_flushes_orphaned_inflight_conservatively(tmp_path):
-    """record() is the metrics sink + a safety net: an attempt still
-    in-flight when the call record arrives (consumer wired gate without
-    settle) is settled CONSERVATIVELY as unknown — never released as
-    zero."""
+def test_metrics_never_settle_an_unrelated_inflight_attempt(tmp_path):
     b = _budget(tmp_path)
     tok = b.gate(1, 100)
     b.record(_rec(attempts=1, in_tok=9999, out_tok=9999))
     st = b.snapshot()
-    assert st["attempts"] == 1
-    assert st["input_tokens"] == 100  # reservation kept as the charge
-    assert st["reserved_attempts_in_flight"] == 0
-    # the flushed attempt cannot be re-settled with fabricated usage
+    assert st["attempts"] == 0
+    assert st["reserved_input_tokens"] == 100
+    assert st["reserved_attempts_in_flight"] == 1
     b.settle_attempt(tok, "ok", input_tokens=10, output_tokens=5)
-    assert b.snapshot()["input_tokens"] == 100
+    assert b.snapshot()["input_tokens"] == 10
+
+
+@pytest.mark.anyio
+async def test_concurrent_usage_settles_only_the_completing_attempt(tmp_path):
+    n = 32
+    budget = _budget(tmp_path)
+    ready = asyncio.Event()
+    release = asyncio.Event()
+
+    async def reply(body, request):
+        i = int(body["messages"][0]["content"])
+        if len(endpoint.requests) == n:
+            ready.set()
+        await ready.wait()
+        if i:
+            await release.wait()
+        return chat_response(usage={
+            "prompt_tokens": 50 + i, "completion_tokens": 5 + i,
+            "total_tokens": 55 + 2 * i,
+            "prompt_tokens_details": {"cached_tokens": i + 1},
+        })
+
+    endpoint = ScriptedEndpoint(reply)
+    client = _client(endpoint, budget, metrics=budget, max_in_flight=n,
+                     account_id="concurrent-ledger", offline=True)
+    tasks = [asyncio.create_task(client.complete(
+        [{"role": "user", "content": str(i)}], max_tokens=64,
+    )) for i in range(n)]
+    try:
+        await asyncio.wait_for(tasks[0], timeout=5)
+        first = budget.snapshot()
+        release.set()
+        await asyncio.gather(*tasks)
+        assert first["attempts"] == 1
+        assert first["reserved_attempts_in_flight"] == n - 1
+        st = budget.snapshot()
+        assert st["attempts"] == n and st["reserved_attempts_in_flight"] == 0
+        assert {e["status"] for e in st["attempt_ledger"]} == {"ok"}
+        assert st["input_tokens"] == sum(50 + i for i in range(n))
+        assert st["output_tokens"] == sum(5 + i for i in range(n))
+        assert st["cached_input_tokens"] == sum(1 + i for i in range(n))
+        assert st == _budget(tmp_path).snapshot()
+    finally:
+        release.set()
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await _release(client)
+
+
+def test_ledger_retains_slow_attempt_across_history_rollover(tmp_path, monkeypatch):
+    from urban_energy.behavior.llm import live_budget
+
+    monkeypatch.setattr(live_budget, "_LEDGER_KEEP", 4)
+    budget = _budget(tmp_path)
+    slow = budget.gate(1, 100)
+    for _ in range(20):
+        budget.settle_attempt(budget.gate(1, 10), "ok", input_tokens=8, output_tokens=1)
+    assert len(budget._state.attempt_ledger) == 4
+    snap = budget.snapshot()
+    assert snap["attempt_ledger"][0]["attempt_id"] == slow
+    assert snap["attempts"] == 20 and snap["reserved_input_tokens"] == 100
+    restored = LiveBudget(LiveBudgetConfig())
+    restored.restore(snap)
+    restored.settle_attempt(slow, "ok", input_tokens=25, output_tokens=3)
+    assert restored.snapshot()["input_tokens"] == 185
+    restored.settle_attempt(restored.gate(1, 10, 64), "ok", input_tokens=4, output_tokens=2)
+    latest = restored.snapshot()
+    restored.restore(snap)
+    assert restored.snapshot() == latest
+    recovered = _budget(tmp_path).snapshot()
+    assert recovered["attempts"] == 21 and recovered["input_tokens"] == 260
+    assert recovered["attempt_ledger"][0]["status"] == "crashed_in_flight"
 
 
 def test_record_noop_when_settle_wired(tmp_path):

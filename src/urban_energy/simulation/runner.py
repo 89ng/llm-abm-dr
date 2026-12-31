@@ -17,7 +17,6 @@ resolution, or the contract cadence.
 """
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import inspect
 import json
@@ -28,6 +27,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from ..behavior.adapters.activity_map import PRESENCE as _ACTIVITY_PRESENCE
 from ..contracts import (
     CONTRACT_VERSION,
     ActionOutcome,
@@ -35,7 +35,6 @@ from ..contracts import (
     AppliedControl,
     ComfortReference,
     ComfortState,
-    DRSpec,
     DecisionBatch,
     FeedbackBatch,
     FeedbackPerson,
@@ -47,6 +46,7 @@ from ..contracts import (
 )
 from ..comfort.evaluator import ComfortEvaluator, ComfortSegment, PersonComfortProfile
 from ..parameters.thermal import params_from_scenario
+from ..study.warmup import PhysicalWarmupArtifact, physical_config_sha256
 from ..thermal.backend import ThermalBackend, initial_state_from_scenario
 from ..thermal.ventilation import ExtraVentilationSchedule
 from .action_resolver import ActionResolverSkeleton, batch_matches_snapshot
@@ -64,13 +64,8 @@ def _write_checkpoint(run_dir: Path, ckpt: dict) -> Path:
     os.replace(tmp, final)
     return final
 
-log = logging.getLogger("urban_energy.simulation.runner")
 
-# Per-person presence derivation uses the adapter's canonical
-# activity_code -> declared presence prior as the single vocabulary
-# source (review B defect #3: an ad-hoc word list cannot stay in sync
-# with the mapper's canonical codes).
-from ..behavior.adapters.activity_map import PRESENCE as _ACTIVITY_PRESENCE
+log = logging.getLogger("urban_energy.simulation.runner")
 
 
 def _person_segment_presence(hb, person_id: str) -> bool | None:
@@ -117,24 +112,38 @@ def make_policy(spec: Any, scenario: ScenarioConfig,
         params = spec.get("params") if isinstance(spec, dict) else None
         return SurveyFeedbackPolicy(params)
     kind = spec.get("kind") if isinstance(spec, dict) else spec
+    if (isinstance(spec, dict) and (spec.get("llm") or {}).get("mode") == "endpoint"
+            and not live_ctx):
+        raise ValueError("policy.llm.mode='endpoint' is only reachable via --mode live-smoke")
     if kind == "scripted_feedback":
         from ..replay.scripted_policy import ScriptedFeedbackPolicy
 
         params = (spec or {}).get("params") if isinstance(spec, dict) else None
         return ScriptedFeedbackPolicy(params)
+    if kind == "decision_only":
+        from .resident_runtime import make_decision_policy
+        return make_decision_policy(spec if isinstance(spec, dict) else {}, scenario,
+                                    config_dir, repo_root, live_ctx)
+    if kind == "decision_replay":
+        from ..config import resolve_path
+        from ..replay.decision_policy import DecisionReplayPolicy
+        if live_ctx or not isinstance(spec, dict) or spec.get("llm") or not spec.get("path"):
+            raise ValueError("Decision replay is offline only and requires a path")
+        return DecisionReplayPolicy(resolve_path(spec["path"], config_dir, repo_root),
+                                    frozen_counterfactual=bool(spec.get("frozen_counterfactual")))
     if kind == "llm":
-        return _make_llm_policy(spec, scenario, config_dir, repo_root)
+        return _make_llm_policy(spec, scenario, config_dir, repo_root, live_ctx)
     if kind == "as1":
         return _make_as1_policy(spec, scenario, config_dir, repo_root,
                                 live_ctx=live_ctx)
     raise ValueError(
         f"unknown resident policy {kind!r}; "
-        "supported: survey_feedback_v0, scripted_feedback, llm, as1"
+        "supported: survey_feedback_v0, scripted_feedback, llm, as1, decision_only, decision_replay"
     )
 
 
 def _make_llm_policy(spec: dict, scenario: ScenarioConfig,
-                     config_dir, repo_root) -> Any:
+                     config_dir, repo_root, live_ctx=None) -> Any:
     """LLM resident policy: M1 LLMResidentPolicy + persona wiring (D10/D15).
 
     ``closed_loop.policy.llm.mode``:
@@ -142,8 +151,7 @@ def _make_llm_policy(spec: dict, scenario: ScenarioConfig,
     - ``mock`` (default): in-process scripted endpoint — real client/policy
       path, no sockets, no paid calls. ``mock_action`` fixes the tool-call
       payload for every decision.
-    - ``endpoint``: requires explicit ``base_url``/``model``/``api_key`` —
-      caller-owned budget, never silently assumed.
+    - ``endpoint``: authorized live execution with a durable budget.
     """
     import httpx
 
@@ -182,34 +190,22 @@ def _make_llm_policy(spec: dict, scenario: ScenarioConfig,
             action=llm_cfg.get("mock_action"),
             model=llm_cfg.get("model", "mock-model"))
         http_client = httpx.AsyncClient(transport=endpoint.transport())
-        base_url = "http://mock.local/v1"
+        client = LLMClient(LLMClientConfig(
+            model=endpoint.model, base_url="http://mock.local/v1",
+            api_key_env=None, offline=True,
+            retry=RetryPolicy(max_attempts=int(llm_cfg.get("max_attempts", 1))),
+        ), http_client=http_client)
     elif mode == "endpoint":
-        http_client = None
-        base_url = llm_cfg.get("base_url")
-        if not base_url:
-            raise ValueError(
-                "policy.llm.mode='endpoint' requires explicit base_url, "
-                "model and api_key — live calls are never assumed")
+        from ..behavior.llm.provider import ProviderFactory
+        client = ProviderFactory.create(llm_cfg, live_ctx)
     else:
         raise ValueError(f"unknown policy.llm.mode {mode!r}")
 
-    # the runner created this client — keep a reference so cleanup can
-    # close it (LLMClient.aclose deliberately skips injected clients)
-    runner_owned_http = http_client
-    client = LLMClient(
-        LLMClientConfig(
-            model=llm_cfg.get("model", "mock-model"),
-            base_url=base_url,
-            api_key=llm_cfg.get("api_key"),
-            retry=RetryPolicy(max_attempts=int(llm_cfg.get("max_attempts", 1))),
-        ),
-        http_client=http_client,
-    )
-    policy = LLMResidentPolicy(
+    policy: Any = LLMResidentPolicy(
         client,
         ComfortPolicyConfig(
             persona=pcfg,
-            temperature=float(llm_cfg.get("temperature", 0.7)),
+            temperature=float(llm_cfg.get("temperature", 0.0 if mode == "endpoint" else 0.7)),
             max_tokens=llm_cfg.get("max_tokens", 256),
             enable_equipment_actions=bool(
                 llm_cfg.get("enable_equipment_actions", False)),
@@ -218,7 +214,7 @@ def _make_llm_policy(spec: dict, scenario: ScenarioConfig,
     )
     # exposed for offline verification (captured request bodies)
     policy.mock_endpoint = endpoint
-    policy.mock_http_client = runner_owned_http
+    policy.mock_http_client = http_client if endpoint is not None else None
     return policy
 
 
@@ -298,7 +294,7 @@ def _make_as1_policy(spec: dict, scenario: ScenarioConfig,
         enable_equipment_actions=bool(
             comfort_raw.get("enable_equipment_actions", False)),
     )
-    policy = AS1ResidentPolicy(
+    policy: Any = AS1ResidentPolicy(
         AS1PolicyConfig(
             persona=pcfg,
             comfort=comfort,
@@ -326,51 +322,10 @@ def _make_live_as1_llm(llm_cfg: dict, live_ctx: dict, run_id: str) -> Any:
     smoke overrides are injected — ``original`` never applies them.
     """
     from ..behavior.llm.as1_live import RealAS1LLM
-    from ..behavior.llm.client import (
-        LLMClient,
-        LLMClientConfig,
-        RetryPolicy,
-    )
+    from ..behavior.llm.provider import ProviderFactory
 
-    if not llm_cfg.get("base_url") or not llm_cfg.get("model"):
-        raise ValueError(
-            "policy.llm.mode='endpoint' requires explicit base_url and "
-            "model — live calls are never assumed")
+    client = ProviderFactory.create(llm_cfg, live_ctx, as1=True)
     profile = live_ctx["api_call_profile"]
-    budget = live_ctx["budget"]
-    smoke_overrides = live_ctx.get("smoke_overrides") or {}
-    # ``omit_null_optionals`` is an approved smoke-only diff (D38): under
-    # "original" it is never applied — the wire keeps vendor-identical
-    # explicit nulls.
-    omit_null = (
-        profile == "llm-abm-smoke"
-        and bool(smoke_overrides.get("omit_null_optionals"))
-    )
-    client = LLMClient(
-        LLMClientConfig(
-            model=llm_cfg["model"],
-            base_url=llm_cfg["base_url"],
-            api_key=llm_cfg.get("api_key") or "",
-            api_key_env=llm_cfg.get("api_key_env") or "RCP_API_KEY",
-            # RCP Basic: one in-flight request account-wide — never the
-            # library default of 200
-            max_in_flight=int(llm_cfg.get("max_in_flight", 1)),
-            account_max_in_flight=int(
-                llm_cfg.get("account_max_in_flight", 1)),
-            queue_timeout_s=float(llm_cfg.get("queue_timeout_s", 300.0)),
-            deadline_s=float(llm_cfg.get("deadline_s", 300.0)),
-            attempt_timeout_s=float(llm_cfg.get("attempt_timeout_s", 60.0)),
-            retry=RetryPolicy(
-                max_attempts=int(llm_cfg.get("max_attempts", 3))),
-            # every provider attempt is gated + settled individually;
-            # the round wall clock bounds queueing, HTTP and backoff
-            attempt_gate=budget.gate,
-            attempt_settle=budget.settle_attempt,
-            wall_clock=budget.wall_remaining_s,
-            omit_none_optionals=omit_null,
-            metrics=live_ctx["metrics"],
-            debug_payload_dir=live_ctx.get("debug_payload_dir"),
-        ))
     adapter = RealAS1LLM(
         client,
         api_call_profile=profile,
@@ -438,7 +393,7 @@ def build_live_ctx(wiring: dict, run_dir: Path, config_dir,
     — all stage configs point at the same file); the metrics fanout
     writes this run's per-call attribution log into its own run dir.
     """
-    from ..behavior.llm.as1_live import _validate_smoke_overrides
+    from ..behavior.llm.provider import _validate_smoke_overrides
     from ..behavior.llm.live_budget import LiveBudget, LiveBudgetConfig
     from ..telemetry.llm.metrics import FanoutSink, JsonlMetricsSink
     from ..config import resolve_path
@@ -451,6 +406,8 @@ def build_live_ctx(wiring: dict, run_dir: Path, config_dir,
             "are never made implicitly")
     bcfg = dict(live_spec.get("budget") or {})
     state_path = bcfg.pop("state_path", None)
+    if not state_path:
+        state_path = str((run_dir / "budget.json").resolve())
     if state_path:
         state_path = str(resolve_path(
             str(state_path), config_dir, repo_root))
@@ -490,11 +447,12 @@ def build_live_ctx(wiring: dict, run_dir: Path, config_dir,
         ref_output_chf_per_mtok=float(
             bcfg.get("ref_output_chf_per_mtok", 0.0965)),
         state_path=state_path,
-    ))
+    ), exclusive=True)
     budget.set_stage(str(live_spec.get("stage") or run_id))
     metrics = FanoutSink(
         budget, JsonlMetricsSink(run_dir / "llm_calls.jsonl"))
     live_ctx = {
+        "authorized": True,
         "budget": budget,
         "metrics": metrics,
         "api_call_profile": str(
@@ -519,6 +477,11 @@ def _live_request_config(policy: Any, live_ctx: dict) -> dict:
     llm = getattr(policy, "llm", None)
     fn = getattr(llm, "effective_request_config", None)
     cfg = fn() if callable(fn) else {}
+    client = getattr(policy, "client", None) or getattr(llm, "client", None)
+    config = getattr(client, "config", None)
+    if config is not None and getattr(config, "scientific", False):
+        cfg.update(model=config.model, base_url=config.base_url, temperature=0, max_tokens=256,
+                   enable_thinking=False, omit_none_optionals=True, max_input_tokens=config.max_input_tokens)
     return {
         "api_call_profile": live_ctx["api_call_profile"],
         "declared_smoke_overrides": dict(
@@ -558,6 +521,8 @@ async def run_closed_loop(
     config_dir: Path,
     repo_root: Path,
     resume_state: dict[str, Any] | None = None,
+    physical_warmup: PhysicalWarmupArtifact | None = None,
+    stop_at_s: int | None = None,
     max_ticks: int | None = None,
     policy: Any = None,
     live: bool = False,
@@ -565,6 +530,7 @@ async def run_closed_loop(
     trace_names: set[str] | None = None,
     checkpoint_interval_ticks: int = 1,
     step_observer: Any = None,
+    segment_observer: Any = None,
 ) -> dict[str, Any]:
     """Execute the closed loop over ``scenario.horizon_s`` and write artifacts.
 
@@ -576,6 +542,10 @@ async def run_closed_loop(
     before the next boundary is processed. Normal
     completion and a configured early stop always write a checkpoint.
     """
+    if resume_state is not None and physical_warmup is not None:
+        raise ValueError("cannot resume and fork a physical warmup together")
+    if stop_at_s is not None and not 0 < stop_at_s <= scenario.horizon_s:
+        raise ValueError("stop_at_s outside scenario horizon")
     if checkpoint_interval_ticks < 1:
         raise ValueError("checkpoint_interval_ticks must be positive")
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -596,8 +566,12 @@ async def run_closed_loop(
         fh.write(json.dumps(payload, sort_keys=True) + "\n")
         fh.flush()
 
+    from ..behavior.episodes import EpisodeMemoryStore
+    from ..replay.decision_policy import DecisionReplayPolicy, canonical_outputs
+    from .resident_runtime import Intervention
+
     dt = scenario.decision_check_s
-    horizon = scenario.horizon_s
+    horizon = stop_at_s or scenario.horizon_s
     run_id = scenario.run_id
 
     # --- components --------------------------------------------------------
@@ -612,17 +586,18 @@ async def run_closed_loop(
     params = params_from_scenario(
         scenario, household_overrides=overrides, buildings=buildings)
 
-    backend = ThermalBackend()
+    backend = ThermalBackend(record_substeps=True)
     extra_ventilation = None
     ventilation_sha256 = None
     if "extra_ventilation" in wiring:
         extra_ventilation = ExtraVentilationSchedule.model_validate(wiring["extra_ventilation"])
-        extra_ventilation.validate_clock(dt, horizon)
+        extra_ventilation.validate_clock(dt, scenario.horizon_s)
         if any(w.extra_ach_by_household for w in extra_ventilation.windows):
             schedule_json = json.dumps(extra_ventilation.model_dump(mode="json"), sort_keys=True)
             ventilation_sha256 = hashlib.sha256(schedule_json.encode("utf-8")).hexdigest()
     backend.reset(
-        params, initial_state_from_scenario(scenario), extra_ventilation=extra_ventilation
+        params, resume_state["thermal_backend"] if resume_state else initial_state_from_scenario(scenario),
+        extra_ventilation=extra_ventilation,
     )
     ventilation_boundaries = backend.ventilation_boundaries
 
@@ -644,7 +619,10 @@ async def run_closed_loop(
     if source is None:
         source = make_behavior_source(
             wiring.get("source"), scenario, config_dir, repo_root)
-    source.reset(scenario)
+    source.reset(scenario, None)
+    physical_sha = physical_config_sha256(
+        scenario, params, ventilation_sha256, getattr(source, "appliance_sha256", None)
+    )
 
     owns_policy = policy is None
     live_ctx: dict | None = None
@@ -689,7 +667,8 @@ async def run_closed_loop(
             # building_actions — review A D5).
             acts = list(caps.household_actions.get(p.household_id, []))
             bid = hh_of[p.household_id].building_id
-            acts += caps.building_actions.get(bid, [])
+            if bid is not None:
+                acts += caps.building_actions.get(bid, [])
             # HOLD is the no-op: implicitly available to every resident even
             # when not listed in scenario permissions.
             if ActionType.HOLD not in acts:
@@ -697,19 +676,52 @@ async def run_closed_loop(
             person_caps[p.person_id] = sorted(set(acts), key=lambda a: a.value)
         wiring = dict(wiring)
         wiring["_person_ids"] = [p.person_id for p in scenario.persons]
+        wiring["profiles"] = profs
         # shared DR protocol state: ONE authoritative record per
         # (person, event) — participations, confirmed magnitudes and
         # companion controls live here, not inside any strategy (M6)
         dr_mgr = DRSessionManager(run_id)
         person_hh = {p.person_id: p.household_id for p in scenario.persons}
-        wiring_dr_events = wiring.get("dr_events")
+        if scenario.calendar_start is None:
+            raise ValueError("scenario.calendar_start is required for calendar observations")
+        cal_tz = ZoneInfo(scenario.calendar_timezone)
+        cal_anchor = datetime.fromisoformat(scenario.calendar_start)
+        cal_anchor = (cal_anchor.astimezone(cal_tz) if cal_anchor.tzinfo
+                      else cal_anchor.replace(tzinfo=cal_tz))
+        evaluation_start_s = (physical_warmup.state.elapsed_s if physical_warmup else
+                              int((resume_state or {}).get("evaluation_start_s", 0)))
+        intervention = Intervention(wiring, scenario, params, person_caps, cal_anchor,
+                                    int(seed_spec.get("base_seed", 0)), evaluation_start_s)
+        replay = isinstance(policy, DecisionReplayPolicy)
+        if replay and policy.path.resolve() == (trace_dir / "decision_batches.jsonl").resolve():
+            raise ValueError("Replay requires an independent output directory")
+        if replay and policy.frozen != (intervention.arm == "D_frozen"):
+            raise ValueError("Only D_frozen may replay a baseline counterfactual")
+        if intervention.arm == "D_frozen" and not replay:
+            raise ValueError("D_frozen requires decision_replay of the baseline")
+        memory_enabled = getattr(policy, "memory_enabled", True)
+        usual = (wiring.get("usual_evening_temp_C") or getattr(policy, "usual", None)
+                 or (physical_warmup.usual_evening_temp_C if physical_warmup else None)
+                 or (resume_state or {}).get("usual_evening_temp_C", {}))
+        episodes = EpisodeMemoryStore(trace_dir / "episodes.jsonl", usual)
+        if not resume_state and episodes.latest:
+            raise ValueError("Fresh resident runs require a new episode history directory")
+        if hasattr(policy, "memory"):
+            policy.memory = episodes if memory_enabled else None
+            policy.usual = usual
+        if hasattr(policy, "usual_local_controls"):
+            policy.usual_local_controls = {
+                pid: local and ActionType.REQUEST_LOCAL_SETPOINT in person_caps[pid]
+                for pid, local in intervention.local.items()
+            }
+        wiring_dr_events = intervention.offers
         if wiring_dr_events is None:
             wiring_dr_events = []
 
         # Interval boundaries (spec: DR arrivals, event times and control
         # expiries must split the integration interval — review A D11).
         static_boundaries = set(ventilation_boundaries)
-        for d in wiring.get("dr_events", []):
+        for d in wiring_dr_events + (intervention.windows if intervention.arm else []):
             for k in ("start_s", "end_s"):
                 if d.get(k) is not None:
                     static_boundaries.add(int(d[k]))
@@ -717,20 +729,6 @@ async def run_closed_loop(
             v = e.get("effective_sim_s")
             if v is not None:
                 static_boundaries.add(int(v))
-
-        # authoritative calendar: ONE aware anchor shared by every component.
-        # A naive calendar_start means local wall time in the declared
-        # calendar_timezone (DST-aware); the same instant feeds observations
-        # and the EPW provider so a summer naive start cannot be interpreted
-        # as standard time downstream (R3-05).
-        if scenario.calendar_start is None:
-            raise ValueError(
-                "scenario.calendar_start is required — observations carry "
-                "real calendar instants derived from it")
-        cal_start = datetime.fromisoformat(scenario.calendar_start)
-        cal_tz = ZoneInfo(scenario.calendar_timezone)
-        cal_anchor = (cal_start if cal_start.tzinfo
-                      else cal_start.replace(tzinfo=cal_tz))
 
         # weather: constant (declared) or EPW (time-varying per interval)
         from .weather import make_weather_provider
@@ -748,13 +746,25 @@ async def run_closed_loop(
             p.person_id: ComfortState() for p in scenario.persons
         }
         last_outcomes: dict[str, ActionOutcome] = {}
+        outcome_groups: dict[str, list[ActionOutcome]] = {}
+        outcome_days: dict[str, str] = {}
         start_tick = 0
         elapsed0 = 0
         first_failure: str | None = None
         prev_snapshot: str | None = None
         control_expiries: set[int] = set()
-        if resume_state:
-            backend.restore(resume_state["thermal_backend"])
+        if physical_warmup is not None:
+            elapsed0 = physical_warmup.state.elapsed_s
+            if not 0 < elapsed0 < horizon:
+                raise ValueError("warmup must precede evaluation on the same calendar")
+            physical = physical_warmup.fork(
+                config_sha256=physical_sha, weather=weather_provider.describe(),
+                calendar_time=_calendar_at(elapsed0),
+            )
+            backend.restore(physical.model_dump())
+            start_tick = physical.tick_id
+            last_completed_delta = 0
+        elif resume_state:
             if resume_state.get("comfort_map"):
                 comfort_map = {
                     pid: ComfortState.model_validate(cs)
@@ -762,6 +772,11 @@ async def run_closed_loop(
                 }
             comfort.restore(resume_state.get("comfort_evaluator", {}))
             policy.restore(resume_state["resident_policy"])
+            if "episodes" in resume_state:
+                episodes.restore(resume_state["episodes"])
+            outcome_days = resume_state.get("outcome_days", {})
+            outcome_groups = {k: [ActionOutcome.model_validate(o) for o in values]
+                              for k, values in resume_state.get("outcome_groups", {}).items()}
             source.restore(resume_state.get("behavior_source", {}))
             if resume_state.get("action_resolver"):
                 resolver.restore(resume_state["action_resolver"])
@@ -849,6 +864,8 @@ async def run_closed_loop(
         tick = start_tick
         t = elapsed0
     except BaseException:
+        if live_ctx:
+            live_ctx["budget"].close()
         # init failure after policy construction (reset, source bind,
         # weather init, resume validation — R3-07): the runner owns
         # and must close it before propagating.
@@ -867,8 +884,15 @@ async def run_closed_loop(
         while t < horizon:
             # variable dt: split the interval at the nearest upcoming boundary
             # (DR/event arrivals, control expiries) or the horizon (D11).
+            local = datetime.fromisoformat(_calendar_at(t))
+            local_s = local.hour * 3600 + local.minute * 60 + local.second
+            day = local.date()
             future = [b for b in static_boundaries | control_expiries if b > t]
             dt_eff = int(min(dt, horizon - t, min(future) - t if future else dt))
+            if intervention.arm or replay or hasattr(policy, "memory") or hasattr(policy, "set_previous_evening"):
+                dt_eff = min(dt_eff, next(h * 3600 - local_s for h in (17, 19, 23, 24) if h * 3600 > local_s))
+            if hasattr(source, "next_boundary_s"):
+                dt_eff = min(dt_eff, source.next_boundary_s(t) - t)
             snapshot_id = f"{run_id}:{tick}"
 
             # 1. behavior frame (frozen input for this interval). The
@@ -888,7 +912,15 @@ async def run_closed_loop(
                 for hid, st in bstate.households.items()}
             dr_mgr.sync(
                 wiring_dr_events, t, wiring["_person_ids"],
-                person_hh, targets_now)
+                person_hh, targets_now, eligible=intervention.eligible)
+            locks = intervention.locks(t)
+
+            def project(pid: str, as_of=day):
+                event = dr_mgr.project(pid)
+                if (not memory_enabled and event and event.status in ("expired", "withdrawn", "declined")
+                        and datetime.fromisoformat(_calendar_at(event.start_s or 0)).date() < as_of):
+                    return None
+                return event
             persons_obs: list[PersonObservation] = []
             for p in scenario.persons:
                 hid = p.household_id
@@ -899,6 +931,17 @@ async def run_closed_loop(
                 perms = list(scenario.permissions.get(p.person_id, []))
                 if ActionType.HOLD not in perms:
                     perms.append(ActionType.HOLD)
+                pid = p.person_id
+                authority = intervention.local[pid] and (hid not in locks or intervention.arm == "D_frozen")
+                if not authority:
+                    perms = [a for a in perms if a not in (
+                        ActionType.REQUEST_LOCAL_SETPOINT, ActionType.ACCEPT_DR,
+                        ActionType.DECLINE_DR, ActionType.WITHDRAW_DR)]
+                see_outcome = memory_enabled or outcome_days.get(pid) == day.isoformat()
+                if hasattr(policy, "set_previous_evening"):
+                    prior = episodes.previous(pid, day)
+                    policy.set_previous_evening(pid, prior.occupied_cold_degree_hours if prior else 0.0,
+                                                bool(prior and prior.resident_action == "withdraw_dr"))
                 persons_obs.append(PersonObservation(
                     person_id=p.person_id, household_id=hid,
                     building_id=bid,
@@ -924,14 +967,16 @@ async def run_closed_loop(
                         terminal_opening=st.manual_opening,
                         wcc_offset_K=(getattr(bst, "wcc_offset_K", None)
                                       if bst is not None else None)),
-                    previous_action_outcome=last_outcomes.get(p.person_id),
+                    previous_action_outcome=last_outcomes.get(pid) if see_outcome else None,
+                    previous_action_outcomes=outcome_groups.get(pid, []) if see_outcome else [],
+                    local_heating_authority=authority,
                     # device capabilities + phase-valid DR protocol actions
                     # (the protocol layer is not a physical channel)
                     control_capabilities=list(
                         person_caps.get(p.person_id, []))
                     + dr_mgr.protocol_capabilities(p.person_id),
                     control_permissions=perms,
-                    dr_event=dr_mgr.project(p.person_id),
+                    dr_event=project(p.person_id),
                 ))
             obs = ObservationBatch(
                 schema_version=CONTRACT_VERSION, run_id=run_id,
@@ -940,7 +985,9 @@ async def run_closed_loop(
                 # the last COMPLETED interval, not the one about to run (R2-02)
                 observation_delta_s=last_completed_delta,
                 calendar_time=_calendar_at(t),
-                events=_due_events(wiring, t, dt_eff),
+                events=(_due_events(wiring, t, dt_eff) + intervention.signals(persons_obs, t)
+                        + (source.wet_conflicts(t) if hasattr(source, "wet_conflicts") and
+                           getattr(policy, "mode", None) in ("P1_MODE_M", "P1_MODE_F") else [])),
                 persons=persons_obs)
             emit("observations", obs)
 
@@ -975,7 +1022,7 @@ async def run_closed_loop(
                 on_fail = (wiring.get("on_policy_failure") or "degraded")
                 if first_failure is None:
                     first_failure = (
-                        f"policy failures: "
+                        "policy failures: "
                         + "; ".join(
                             f"{f.get('person_id')}:{f.get('reason_code')}"
                             f"x{f.get('attempts', '?')}" for f in pol_failures))
@@ -1005,23 +1052,24 @@ async def run_closed_loop(
             if env_ok:
                 decisions.decisions = resident_fwd + companions
                 controls, dev_outcomes = resolver.resolve(
-                    decisions, obs, caps, [])
+                    decisions, obs)
             else:
                 decisions.decisions = resident_fwd
                 controls, dev_outcomes = resolver.resolve(
-                    decisions, obs, caps, [])
+                    decisions, obs)
                 if companions:
                     coord_batch = DecisionBatch(
                         schema_version=CONTRACT_VERSION, run_id=obs.run_id,
                         tick_id=obs.tick_id, elapsed_s=obs.elapsed_s,
                         snapshot_id=obs.snapshot_id, decisions=companions)
-                    c2, o2 = resolver.resolve(coord_batch, obs, caps, [])
+                    c2, o2 = resolver.resolve(coord_batch, obs)
                     controls.household_controls += c2.household_controls
                     controls.building_controls += c2.building_controls
                     controls.outcomes += o2
                     dev_outcomes += o2
             dr_mgr.note_outcomes(dev_outcomes)
             outcomes = dev_outcomes + dr_outcomes
+            controls.compressor_locks = sorted(locks)
             emit("validated_controls", controls)
             for o in dev_outcomes:
                 if o.applied_action is not None and \
@@ -1050,15 +1098,35 @@ async def run_closed_loop(
                         pres = _person_segment_presence(hb, p.person_id)
                         if pres is not None:
                             ppl[p.person_id] = pres
-                segments.append(ComfortSegment(
-                    household_id=hid, dt_s=dt_eff,
-                    t_start_C=bstate.households[hid].t_air_C,
-                    t_end_C=nxt[hid].T_air_C,
-                    persons_present=ppl,
-                    household_occupied=(
-                        hb.household_occupied if hb is not None else None),
-                ))
+                start = bstate.households[hid]
+                air, mass = start.t_air_C, start.t_mass_C
+                path = backend.temperature_paths.get(hid) or [(nxt[hid].T_air_C, nxt[hid].T_mass_C)]
+                for j, (end_air, end_mass) in enumerate(path):
+                    left = dt_eff * j / len(path)
+                    right = dt_eff * (j + 1) / len(path)
+                    seg = ComfortSegment(
+                        household_id=hid, dt_s=right - left, local_start_s=local_s + left,
+                        t_start_C=air, t_end_C=end_air, t_mass_start_C=mass,
+                        t_mass_end_C=end_mass, persons_present=ppl,
+                        household_occupied=hb.household_occupied if hb is not None else None,
+                    )
+                    segments.append(seg)
+                    if trace_names is None or "comfort_segments" in trace_names:
+                        emit("comfort_segments", dict(
+                            seg.model_dump(), start_s=t + left, end_s=t + right,
+                            setpoint_C=nxt[hid].room_target_C,
+                        ))
+                    air, mass = end_air, end_mass
             comfort_map = comfort.advance(comfort_map, segments)
+            if replay or trace_names is None or "canonical_outputs" in trace_names:
+                canonical = canonical_outputs(result, segments, comfort)
+                if replay:
+                    policy.verify(canonical)
+                emit("canonical_outputs", canonical)
+            if segment_observer is not None:
+                segment_observer(segments)
+            if wiring.get("policy") != "hold_targets":
+                episodes.commit(day, persons_obs, segments, outcomes)
 
             # 8. feedback after the committed interval — DR projection is
             # the authoritative participation state at the interval's end
@@ -1069,7 +1137,7 @@ async def run_closed_loop(
                 for hid, st in result.next_state.households.items()}
             dr_mgr.sync(
                 wiring_dr_events, t + dt_eff, wiring["_person_ids"],
-                person_hh, targets_after)
+                person_hh, targets_after, eligible=intervention.eligible)
             fb = FeedbackBatch(
                 schema_version=CONTRACT_VERSION, run_id=run_id,
                 tick_id=tick + 1, elapsed_s=t + dt_eff,
@@ -1087,7 +1155,7 @@ async def run_closed_loop(
                     comfort_state=comfort_map.get(p.person_id),
                     current_applied_control=AppliedControl(
                         room_target_C=nxt[p.household_id].room_target_C),
-                    dr_event=dr_mgr.project(p.person_id),
+                    dr_event=project(p.person_id, datetime.fromisoformat(_calendar_at(t + dt_eff)).date()),
                 ) for p in scenario.persons])
             emit("feedback", fb)
             if dr_mgr.parts:
@@ -1096,9 +1164,13 @@ async def run_closed_loop(
                     "participations": dr_mgr.trace_record(),
                 })
             policy.ingest_feedback(fb)
+            grouped: dict[str, list[ActionOutcome]] = {}
             for o in outcomes:
-                if o.requested_action is not None:
-                    last_outcomes[o.requested_action.person_id] = o
+                grouped.setdefault(o.requested_action.person_id, []).append(o)
+            for pid, group in grouped.items():
+                outcome_days[pid] = day.isoformat()
+                outcome_groups[pid] = group
+                last_outcomes[pid] = next((o for o in group if o.status.value in ("rejected", "clipped")), group[-1])
 
             for hh in result.households:
                 if hh.hvac_final_energy_kWh.total_kWh() < 0:
@@ -1124,6 +1196,8 @@ async def run_closed_loop(
                     "schema_version": CONTRACT_VERSION,
                     "run_id": run_id, "tick": tick, "elapsed_s": t + dt_eff,
                     "completed_s": t + dt_eff,
+                    "calendar_time": _calendar_at(t + dt_eff),
+                    "physical_config_sha256": physical_sha,
                     "policy_clock_s": t + dt_eff,
                     "snapshot_id": f"{run_id}:{tick + 1}",
                     "thermal_backend": backend.snapshot(),
@@ -1131,6 +1205,12 @@ async def run_closed_loop(
                     "comfort_map": {pid: cs.model_dump(mode="json")
                                     for pid, cs in comfort_map.items()},
                     "resident_policy": policy.snapshot(),
+                    "episodes": episodes.snapshot(),
+                    "evaluation_start_s": evaluation_start_s,
+                    "usual_evening_temp_C": usual,
+                    "outcome_days": outcome_days,
+                    "outcome_groups": {k: [o.model_dump(mode="json") for o in v]
+                                       for k, v in outcome_groups.items()},
                     "behavior_source": source.snapshot(),
                     "action_resolver": resolver.snapshot(),
                     "dr_sessions": dr_mgr.snapshot(),
@@ -1171,6 +1251,8 @@ async def run_closed_loop(
                 log.info("tick=%d elapsed_s=%d", tick, t)
 
     finally:
+        if live_ctx:
+            live_ctx["budget"].close()
         for fh in streams.values():
             fh.close()
         # resource ownership: the caller keeps ownership of an injected
@@ -1184,8 +1266,12 @@ async def run_closed_loop(
                 log.warning("policy cleanup raised during teardown",
                             exc_info=True)
 
+    if replay and t >= scenario.horizon_s:
+        policy.finish()
     status = {
         "run_id": run_id,
+        "decision_counts": dict(getattr(policy, "counts", {})),
+        "thermal_model": scenario.thermal_model.value,
         "status": ("completed" if t >= horizon else "partial")
         if first_failure is None else "degraded",
         "mode": "live-smoke" if live else "offline",
@@ -1215,12 +1301,11 @@ async def run_closed_loop(
                                "(declared in policy.llm.base_url)",
                 "environment_clock": "SimClockEnvironment (sim time)",
                 "mobility/economy_rpc": "local doubles (no city RPC)",
-                "embedding": "DeterministicSparseEmbedding "
-                             "(hash-based stand-in)",
-                "thermal": "compact 1R1C backend (CPU reference)",
+                "embedding": ("DeterministicSparseEmbedding (hash-based stand-in)"
+                              if hasattr(policy, "scripted_llm") else "disabled"),
+                "thermal": scenario.thermal_model.value,
             },
-            "note": "real-LLM-driven AS1 small-scale closed loop; items "
-                    "under 'substitutes' remain doubles by design",
+            "note": "Authorized endpoint-backed closed loop",
         } if live_ctx is not None else None),
     }
     (run_dir / "status.json").write_text(json.dumps(status, indent=2))
@@ -1240,7 +1325,7 @@ _WIRING_KEYS = {
     "policy", "profiles", "source", "dr_events", "events",
     "household_overrides", "buildings", "seed_spec", "replicate_id",
     "benchmark", "replay", "weather", "on_policy_failure",
-    "live_smoke", "extra_ventilation",
+    "live_smoke", "extra_ventilation", "intervention", "heating_control", "usual_evening_temp_C",
 }
 
 # scenario.behavior_source is a declared-intent field; the wiring source
@@ -1249,7 +1334,7 @@ _WIRING_KEYS = {
 # agent-driven activity mode (R2-01): frames come from AS1 agent plans.
 _SOURCE_FAMILY = {
     "synthetic_fixture": {"synthetic_constant"},
-    "archived_trace": {"archived_trace", "hvac15min"},
+    "archived_trace": {"archived_trace", "hvac15min", "nonhvac_fast"},
     "generated_realtime": {"as1"},
 }
 
@@ -1257,7 +1342,7 @@ _SOURCE_FAMILY = {
 # may be a concrete member of the declared family (as1 = the real
 # AgentSociety EnergyAgent path for LLM residents).
 _POLICY_FAMILY = {
-    "llm": {"llm", "as1"},
+    "llm": {"llm", "as1", "decision_only", "decision_replay"},
 }
 
 

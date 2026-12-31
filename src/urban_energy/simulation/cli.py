@@ -55,11 +55,19 @@ def _write_manifest(run_dir: Path, config_path: Path,
     declared_inputs: list[tuple[str, str]] = []
     src = wiring.get("source")
     if isinstance(src, dict) and src.get("path"):
-        declared_inputs.append(("source.path", str(src["path"])))
+        if src.get("kind") == "nonhvac_fast":
+            for name in ("traces.npz", "household_metadata.json"):
+                declared_inputs.append((f"source.{name}", f"{src['path']}/{name}"))
+        else:
+            declared_inputs.append(("source.path", str(src["path"])))
     epw_path = getattr(getattr(scenario, "weather", None), "epw_path", None)
     if epw_path:
         declared_inputs.append(("weather.epw_path", str(epw_path)))
     pol = wiring.get("policy")
+    if isinstance(pol, dict) and pol.get("kind") == "decision_replay":
+        declared_inputs.append(("policy.path", str(pol["path"])))
+        if not pol.get("frozen_counterfactual"):
+            declared_inputs.append(("policy.outputs", str(Path(pol["path"]).with_name("canonical_outputs.jsonl"))))
     persona = pol.get("persona") if isinstance(pol, dict) else None
     if isinstance(persona, dict) and persona.get("path"):
         declared_inputs.append(("policy.persona.path", str(persona["path"])))
@@ -79,6 +87,15 @@ def _write_manifest(run_dir: Path, config_path: Path,
         raise ValueError(
             "manifest cannot record declared input hashes: "
             + "; ".join(unresolved))
+    if isinstance(pol, dict):
+        # Manifests contain bindings, never inline credentials or biographies.
+        pol = dict(pol)
+        if pol.get("llm"):
+            pol["llm"] = {k: v for k, v in pol["llm"].items() if k != "api_key"}
+        if persona and "texts" in persona:
+            pol["persona"] = {k: v for k, v in persona.items() if k != "texts"}
+            pol["persona"]["texts_sha256"] = hashlib.sha256(
+                json.dumps(persona["texts"], sort_keys=True).encode()).hexdigest()
     manifest = {
         "schema_version": CONTRACT_VERSION,
         "run_id": scenario.run_id,
@@ -95,7 +112,7 @@ def _write_manifest(run_dir: Path, config_path: Path,
             "n_households": len(scenario.households),
             "n_persons": len(scenario.persons),
         },
-        "policy": wiring.get("policy", "survey_feedback_v0"),
+        "policy": pol or "survey_feedback_v0",
         "source": wiring.get("source", "synthetic_constant"),
         "input_hashes": input_hashes,
         **(extra or {}),
@@ -163,7 +180,14 @@ def request_config_preview(config_path: str,
             f"got {profile!r}")
     pol = wiring.get("policy") or {}
     llm = dict(pol.get("llm") or {}) if isinstance(pol, dict) else {}
-    from ..behavior.llm.as1_live import _validate_smoke_overrides
+    from ..behavior.llm.provider import PROFILES, _validate_smoke_overrides
+    wire = PROFILES.get(llm.get("profile", ""))
+    if wire:
+        llm.update(base_url=wire.base_url, model=wire.model)
+        if wire.loopback:
+            llm["api_key_env"] = None
+            llm.setdefault("max_in_flight", 32)
+            llm.setdefault("account_max_in_flight", llm["max_in_flight"])
     smoke = _validate_smoke_overrides(
         dict(live.get("smoke_overrides") or {}))
     return {
@@ -271,7 +295,7 @@ def run_live_smoke(config_path: str,
 # Every request goes through the same LLMClient -> budget gate ->
 # metrics path as stages B/C; no persona or real content is sent.
 
-_LIVE_PROBE_REQUESTS = [
+_LIVE_PROBE_REQUESTS: list[dict[str, Any]] = [
     {
         "name": "plain_text",
         "kwargs": {
@@ -551,13 +575,7 @@ def live_probe(config_path: str,
     """Stage A: issue the fixed synthetic request sequence through the
     real endpoint stack (same client/budget/profile wiring as runs) and
     record every attempt under the shared round budget."""
-    from ..behavior.llm.as1_live import RealAS1LLM
-    from ..behavior.llm.client import (
-        LLMClient,
-        LLMClientConfig,
-        RetryPolicy,
-    )
-    from .runner import build_live_ctx
+    from .runner import _make_live_as1_llm, build_live_ctx
 
     cfg = Path(config_path).resolve()
     root = _repo_root(cfg)
@@ -604,40 +622,7 @@ def live_probe(config_path: str,
         print(f"live-probe setup failed: {e}", file=sys.stderr)
         return 2
 
-    # identical hook wiring as _make_live_as1_llm — the probe exercises
-    # the same gate/settle/wall-clock path as stages B/C
-    _smoke = live_ctx.get("smoke_overrides") or {}
-    _omit_null = (
-        live_ctx["api_call_profile"] == "llm-abm-smoke"
-        and bool(_smoke.get("omit_null_optionals"))
-    )
-    client = LLMClient(
-        LLMClientConfig(
-            model=llm_cfg["model"],
-            base_url=llm_cfg["base_url"],
-            api_key=llm_cfg.get("api_key") or "",
-            api_key_env=llm_cfg.get("api_key_env") or "RCP_API_KEY",
-            max_in_flight=int(llm_cfg.get("max_in_flight", 1)),
-            account_max_in_flight=int(
-                llm_cfg.get("account_max_in_flight", 1)),
-            queue_timeout_s=float(llm_cfg.get("queue_timeout_s", 300.0)),
-            deadline_s=float(llm_cfg.get("deadline_s", 300.0)),
-            attempt_timeout_s=float(llm_cfg.get("attempt_timeout_s", 60.0)),
-            retry=RetryPolicy(
-                max_attempts=int(llm_cfg.get("max_attempts", 3))),
-            attempt_gate=live_ctx["budget"].gate,
-            attempt_settle=live_ctx["budget"].settle_attempt,
-            wall_clock=live_ctx["budget"].wall_remaining_s,
-            omit_none_optionals=_omit_null,
-            metrics=live_ctx["metrics"],
-            debug_payload_dir=live_ctx.get("debug_payload_dir"),
-        ))
-    adapter = RealAS1LLM(
-        client,
-        api_call_profile=live_ctx["api_call_profile"],
-        smoke_overrides=live_ctx.get("smoke_overrides"),
-        run_id=f"{scenario.run_id}-probe",
-    )
+    adapter = _make_live_as1_llm(llm_cfg, live_ctx, f"{scenario.run_id}-probe")
 
     results: list[dict[str, Any]] = []
     stopped: str | None = None
@@ -681,7 +666,8 @@ def live_probe(config_path: str,
         try:
             await _run()
         finally:
-            await client.aclose()
+            await adapter.client.aclose()
+            live_ctx["budget"].close()
 
     asyncio.run(_main())
 
@@ -904,7 +890,7 @@ def benchmark_offline(config_path: str) -> int:
         runs.append({"arm": arm_name, "policy": pspec,
                      "status": status, "run_dir": run_dir})
 
-    comparison = {"run_id": scenario.run_id, "arms": []}
+    comparison: dict[str, Any] = {"run_id": scenario.run_id, "arms": []}
     for r in runs:
         trace = Path(r["run_dir"]) / "trace"
         metrics: dict[str, Any] = {
@@ -923,16 +909,16 @@ def benchmark_offline(config_path: str) -> int:
             for line in step_f.read_text().splitlines():
                 rec = json.loads(line)
                 for hh in rec.get("households", []):
-                    e = hh.get("hvac_final_energy_kWh") or {}
-                    energy += float(e.get("total_kWh")
-                                    or sum(float(v) for v in e.values()
+                    carriers = hh.get("hvac_final_energy_kWh") or {}
+                    energy += float(carriers.get("total_kWh")
+                                    or sum(float(v) for v in carriers.values()
                                            if isinstance(v, (int, float))))
                     for k, v in hh.items():
                         if k.startswith("unmet_") and isinstance(v, (int, float)):
                             unmet[k] = unmet.get(k, 0.0) + float(v)
         metrics["hvac_total_kWh"] = round(energy, 6)
         metrics["unmet_totals_K"] = {k: round(v, 6) for k, v in unmet.items()}
-        degree_hours: dict[str, float] = {}
+        degree_hours: dict[str, float | None] = {}
         outcome_counts: dict[str, int] = {}
         fb_f = trace / "feedback.jsonl"
         if fb_f.exists():

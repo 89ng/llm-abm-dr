@@ -64,7 +64,9 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-# per-attempt records kept in the shared file / snapshots (size bound)
+from ...telemetry.llm.metrics import LLMMetricsSink
+
+# History bound in memory and on disk. Live reservations are never evicted.
 _LEDGER_KEEP = 500
 # diagnostic metrics records kept in memory (never persisted)
 _SINK_RECORDS_KEEP = 200
@@ -165,7 +167,7 @@ class LiveBudgetState:
     attempt_ledger: list[dict[str, Any]] = field(default_factory=list)
 
 
-class LiveBudget:
+class LiveBudget(LLMMetricsSink):
     """Thread-safe per-attempt spend ledger; the client budget hooks.
 
     ``gate`` is registered as ``LLMClientConfig.attempt_gate``,
@@ -175,7 +177,7 @@ class LiveBudget:
     settlement is the authority; the record is only kept for diagnostics.
     """
 
-    def __init__(self, config: LiveBudgetConfig) -> None:
+    def __init__(self, config: LiveBudgetConfig, *, exclusive: bool = False) -> None:
         self.config = config
         self._lock = threading.Lock()
         self._state = LiveBudgetState(
@@ -185,13 +187,29 @@ class LiveBudget:
         )
         self._sink_records: list[Any] = []
         self._current_stage = "run"
+        self._lease = None
         if config.state_path:
             path = Path(config.state_path)
+            if exclusive:
+                import fcntl
+
+                path.parent.mkdir(parents=True, exist_ok=True)
+                self._lease = path.with_suffix(path.suffix + ".lock").open("a")
+                try:
+                    fcntl.flock(self._lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError as exc:
+                    self.close()
+                    raise ValueError("Another live shard owns this budget ledger") from exc
             self._load_shared(path)
             # materialize the round ledger immediately — the file is the
             # shared spend authority across stages, so it must exist even
             # before the first provider attempt
             self._flush_shared()
+
+    def close(self) -> None:
+        if self._lease is not None:
+            self._lease.close()
+            self._lease = None
 
     # -- shared ledger file -------------------------------------------------
 
@@ -224,16 +242,28 @@ class LiveBudget:
         self._recompute_reservations()
 
     def _flush_shared(self) -> None:
-        """Atomic tmp+replace of the round ledger after every mutation."""
+        """Bound history after every mutation, even for memory-only budgets."""
+        ledger = self._state.attempt_ledger
+        excess = len(ledger) - _LEDGER_KEEP
+        if excess > 0:
+            # A slow request can predate the entire retained history. Slicing
+            # the tail would lose its settlement handle and crash reservation.
+            keep = []
+            for entry in ledger:
+                if excess and entry["status"] != "in_flight":
+                    excess -= 1
+                else:
+                    keep.append(entry)
+            self._state.attempt_ledger = keep
         if not self.config.state_path:
             return
         path = Path(self.config.state_path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        snap = asdict(self._state)
-        snap["attempt_ledger"] = snap["attempt_ledger"][-_LEDGER_KEEP:]
         tmp = path.with_suffix(path.suffix + ".tmp")
+        # Under the ledger lock JSON can serialize the state directly. Avoid
+        # recursively copying the entire history twice per provider send.
         tmp.write_text(json.dumps(
-            {"state": snap,
+            {"state": vars(self._state),
              "limits": {
                  "max_attempts": self.config.max_attempts,
                  "max_input_tokens": self.config.max_input_tokens,
@@ -241,7 +271,7 @@ class LiveBudget:
                  "wall_seconds": self.config.wall_seconds,
              },
              "updated_at": time.time()},
-            indent=1), encoding="utf-8")
+            separators=(",", ":")), encoding="utf-8")
         tmp.replace(path)
 
     # -- ledger internals ----------------------------------------------------
@@ -304,7 +334,7 @@ class LiveBudget:
             st.stage_output_tokens.get(stage, 0) + charge_out)
 
     def _find_entry(self, attempt_id: str) -> dict[str, Any] | None:
-        for entry in self._state.attempt_ledger:
+        for entry in reversed(self._state.attempt_ledger):
             if entry.get("attempt_id") == attempt_id:
                 return entry
         return None
@@ -380,11 +410,9 @@ class LiveBudget:
                 # the reservation must FIT — never clamp the caller's bound
                 if (st.output_tokens + st.reserved_output_tokens + bound
                         > cfg.max_output_tokens):
+                    remaining = cfg.max_output_tokens - st.output_tokens - st.reserved_output_tokens
                     self._refuse(
-                        "max_output_tokens",
-                        f"reserved {bound} > remaining "
-                        f"{cfg.max_output_tokens - st.output_tokens
-                           - st.reserved_output_tokens}")
+                        "max_output_tokens", f"reserved {bound} > remaining {remaining}")
             if st.wall_started_at is None:
                 st.wall_started_at = time.time()
             st.attempt_seq += 1
@@ -457,37 +485,16 @@ class LiveBudget:
     # -- metrics-sink protocol -------------------------------------------------
 
     def record(self, rec: Any) -> None:
-        """Metrics-sink endpoint + conservative flush safety net.
-
-        Settlement via ``settle_attempt`` is the accounting authority.
-        If a call completes while any attempt is still persisted
-        ``in_flight`` (e.g. a consumer wired ``attempt_gate`` without
-        ``attempt_settle``), those attempts are settled CONSERVATIVELY
-        as ``unknown`` — the provider may have consumed them and the
-        charge must never read zero. With the correct wiring no
-        in-flight attempts remain here, so this is a no-op. Live
-        concurrency is 1, so in-flight attempts at record time can only
-        belong to the completed call.
-        """
+        """Keep logical-call diagnostics. Only attempt hooks and crash recovery settle usage."""
         with self._lock:
             self._sink_records.append(rec)
             del self._sink_records[:-_SINK_RECORDS_KEEP]
-            changed = False
-            for entry in self._state.attempt_ledger:
-                if entry.get("status") == "in_flight":
-                    self._settle_entry(entry, "unknown")
-                    changed = True
-            if changed:
-                self._recompute_reservations()
-                self._flush_shared()
 
     # -- checkpoint binding -----------------------------------------------------
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
-            snap = asdict(self._state)
-            snap["attempt_ledger"] = snap["attempt_ledger"][-_LEDGER_KEEP:]
-            return snap
+            return asdict(self._state)
 
     def restore(self, state: dict[str, Any]) -> None:
         """Continue a checkpointed budget — merges, never regresses.
@@ -500,6 +507,7 @@ class LiveBudget:
         with self._lock:
             incoming = dict(state or {})
             st = self._state
+            previous_seq = st.attempt_seq
             for key in ("attempts", "input_tokens", "output_tokens",
                         "cached_input_tokens", "attempt_seq"):
                 val = incoming.get(key)
@@ -525,6 +533,11 @@ class LiveBudget:
                     continue
                 cur = existing.get(aid)
                 if cur is None:
+                    # Pruning never drops a live attempt. An older checkpoint
+                    # must not resurrect an already charged, evicted reservation.
+                    seq = str(aid).removeprefix("att-")
+                    if seq.isdecimal() and int(seq) <= previous_seq:
+                        continue
                     new = dict(e)
                     st.attempt_ledger.append(new)
                     existing[aid] = new

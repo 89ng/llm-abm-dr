@@ -195,13 +195,13 @@ def _compile(roster, destination, survey, buildings, seed, simulator_root):
         for key, label in zip(("less_1h", "few_hours", "one_day"),
                               ("less than 1 hour", "Few hours (eg 3-4 hours)", "One day or more")):
             response[f"{name}_delay_{key}_probability"] = delay[label]
-    deadlines = np.full((n, 3), 1440)
+    deadlines = np.full((n, 3), -1)  # No stated delay, including survey routing skips.
     if observed:
         for i, hid in enumerate(ids):
             if hid in observed:
-                probabilities, limits, _ = observed_response(response.loc[i], _survey_fields(observed[hid]))
+                probabilities, limits, sources = observed_response(response.loc[i], _survey_fields(observed[hid]))
                 response.loc[i] = probabilities
-                deadlines[i] = [limits[d] for d in DEVICES]
+                deadlines[i] = [limits[d] if sources[d + "_delay"] == "survey" else -1 for d in DEVICES]
     out.update(deadlines=deadlines, response=response.to_numpy(), response_names=np.asarray(response.columns, str))
     scored = perf_counter()
     out["tuple_index"], out["transition"] = _transitions(models["ctvmm_models"], frame, pd)

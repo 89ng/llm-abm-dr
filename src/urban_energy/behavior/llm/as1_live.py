@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import copy
 from typing import Any, Union
+from contextvars import ContextVar
 
 from openai import NOT_GIVEN, NotGiven
 from openai.types.chat import (
@@ -44,61 +45,14 @@ from openai.types.chat import (
 
 from agentsociety.llm.llm import LLM
 
-from .client import LLMClient
+from .client import LLMClient, LLMResult
+from .provider import _validate_smoke_overrides
 
 API_CALL_PROFILES = ("original", "llm-abm-smoke")
 
 # Same marker string as ScriptedAS1LLM.COMFORT_MARKER — kept local so this
 # module does not pull the heavy as1_runtime import chain at load time.
 COMFORT_MARKER = "AS1_COMFORT_CONTROL_DECISION"
-
-# Allowlisted smoke diffs, exact to field path (M6-02). ``extra_body``
-# may ONLY carry ``chat_template_kwargs.enable_thinking`` — the SDK merges
-# extra_body into the top-level request body, so any other key could
-# hijack model/messages/tools/etc. ``omit_null_optionals`` is a dedicated
-# bool switch (translated by the runner into
-# ``LLMClientConfig.omit_none_optionals``) for endpoints that reject
-# explicit null scalars. Every other path is rejected before any send.
-_ALLOWED_SMOKE_TOP_LEVEL = frozenset({"extra_body", "omit_null_optionals"})
-_ALLOWED_SMOKE_EXTRA_BODY: dict[str, dict[str, type]] = {
-    "chat_template_kwargs": {"enable_thinking": bool},
-}
-
-
-def _validate_smoke_overrides(overrides: dict[str, Any]) -> dict[str, Any]:
-    """Reject unapproved smoke override paths before construction."""
-    unknown = set(overrides) - _ALLOWED_SMOKE_TOP_LEVEL
-    if unknown:
-        raise ValueError(
-            f"smoke_overrides key(s) not approved: {sorted(unknown)}; "
-            "allowed: extra_body.chat_template_kwargs.enable_thinking, "
-            "omit_null_optionals"
-        )
-    extra = overrides.get("extra_body")
-    if extra is not None:
-        if not isinstance(extra, dict):
-            raise ValueError("smoke_overrides['extra_body'] must be a dict")
-        for key, value in extra.items():
-            leaves = _ALLOWED_SMOKE_EXTRA_BODY.get(key)
-            if leaves is None or not isinstance(value, dict):
-                raise ValueError(
-                    f"extra_body.{key} is not an approved smoke override"
-                )
-            for leaf, leaf_value in value.items():
-                leaf_type = leaves.get(leaf)
-                if leaf_type is None or not isinstance(leaf_value, leaf_type):
-                    raise ValueError(
-                        f"extra_body.{key}.{leaf} is not an approved smoke "
-                        f"override (allowed leaves: {sorted(leaves)}, typed "
-                        f"bool)"
-                    )
-    if "omit_null_optionals" in overrides and not isinstance(
-        overrides["omit_null_optionals"], bool
-    ):
-        raise ValueError(
-            "omit_null_optionals override must be a bool")
-    return copy.deepcopy(overrides)
-
 
 def _deep_merge_caller_wins(base: dict, caller: dict) -> dict:
     """Recursive dict merge; caller leaves win, nested dicts merge."""
@@ -191,18 +145,22 @@ class RealAS1LLM(LLM):
             # stays visible here so manifests record the effective diff.
         else:
             self.profile_overrides_active = {}
-        self.current_agent: str | None = None
-        self.current_tick_id: int | None = None
-        self.current_elapsed_s: int | None = None
-        # optional explicit stage override (live-probe names its fixed
-        # requests); when unset the stage is classified from the dialog
-        self.current_stage: str | None = None
+        self._agent: ContextVar[str | None] = ContextVar("agent", default=None)
+        self._tick: ContextVar[int | None] = ContextVar("tick", default=None)
+        self._elapsed: ContextVar[int | None] = ContextVar("elapsed", default=None)
+        self._stage: ContextVar[str | None] = ContextVar("stage", default=None)
         self.requests: list[dict] = []
         self._log_list: list[dict] = []
         self.prompt_tokens_used = 0
         self.completion_tokens_used = 0
-        self.last_result = None  # last LLMResult (probe finish_reason/usage)
+        self.last_result: LLMResult | None = None  # last LLMResult (probe finish_reason/usage)
         self._closed = False
+
+    # Preserve the legacy adapter surface, scoped to the calling task.
+    current_agent = property(lambda self: self._agent.get(), lambda self, v: self._agent.set(v))
+    current_tick_id = property(lambda self: self._tick.get(), lambda self, v: self._tick.set(v))
+    current_elapsed_s = property(lambda self: self._elapsed.get(), lambda self, v: self._elapsed.set(v))
+    current_stage = property(lambda self: self._stage.get(), lambda self, v: self._stage.set(v))
 
     def _merge_options(
         self, provider_options: Union[dict, NotGiven]

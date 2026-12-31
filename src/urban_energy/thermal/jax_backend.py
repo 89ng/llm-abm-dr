@@ -48,6 +48,8 @@ from .backend import (
 from .state import BackendState
 from .ventilation import ExtraVentilationSchedule
 
+jax: Any
+jnp: Any
 try:  # pragma: no cover - import guard exercised indirectly
     import jax
     import jax.numpy as jnp
@@ -611,7 +613,7 @@ class JaxThermalBackend(ThermalBackend):
             raise ValueError("dt_s must be positive")
         if len(weathers) != R:
             raise ValueError("states/weather length mismatch")
-        if self._reference_physics:
+        if self._reference_physics or any(c and c.compressor_locks for c in controls):
             original = self._state
             try:
                 return [
@@ -649,10 +651,8 @@ class JaxThermalBackend(ThermalBackend):
             fl: dict[str, list[str]] = {hid: [] for hid in params.households}
             flags.append(fl)
             tch = self._apply_controls(st, controls=controls[r], flags=fl)
-            frame_rows = (
-                {hb.household_id: hb for hb in behaviors[r].households}
-                if behaviors[r] is not None else {}
-            )
+            frame = behaviors[r]
+            frame_rows = {hb.household_id: hb for hb in frame.households} if frame else {}
             gains = {}
             for hid, hp in params.households.items():
                 g = self._household_gains(
@@ -855,10 +855,8 @@ def _prepare_for_jit(
         st = BackendState.coerce(state).model_copy(deep=True)
         fl: dict[str, list[str]] = {hid: [] for hid in params.households}
         tch = be._apply_controls(st, controls=controls[r], flags=fl)
-        frame_rows = (
-            {hb.household_id: hb for hb in behaviors[r].households}
-            if behaviors[r] is not None else {}
-        )
+        frame = behaviors[r]
+        frame_rows = {hb.household_id: hb for hb in frame.households} if frame else {}
         gains = {
             hid: be._household_gains(frame_rows.get(hid), hp, st.households[hid], params, w)
             for hid, hp in params.households.items()

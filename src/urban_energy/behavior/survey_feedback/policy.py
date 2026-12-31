@@ -23,6 +23,8 @@ Mechanics (docs/handoff/09):
 """
 from __future__ import annotations
 
+from ...contracts.feasibility import feasible_actions
+
 import math
 from datetime import datetime
 from typing import Any, Iterable
@@ -50,8 +52,6 @@ from ...parameters.behavior.survey_feedback import (
 )
 from .profiles import (
     PolicyTraits,
-    PredictedHouseholdProfile,
-    RawSurveyProfile,
     ResidentTraits,
     derive_propensities,
     derive_traits,
@@ -135,6 +135,11 @@ class SurveyFeedbackPolicy:
         self._replicate_id = "r000"
         self._base_seed = 0
         self._due: dict[str, list[str]] = {}
+        self.prior_penalties: dict[str, float] = {}
+
+    def set_previous_evening(self, pid: str, occupied_cold_degree_hours: float, withdrew: bool) -> None:
+        self.prior_penalties[pid] = (self.params.prior_discomfort_beta * occupied_cold_degree_hours
+                                     + self.params.prior_withdrawal_gamma * int(withdrew))
 
     # ------------------------------------------------------------------ reset
 
@@ -169,6 +174,7 @@ class SurveyFeedbackPolicy:
             base_seed = int(getattr(seed_spec, "base_seed", 0))
         self._replicate_id = str(replicate_id)
         self._base_seed = base_seed
+        self.prior_penalties.clear()
         self._rng = RngRegistry(base_seed=self._base_seed,
                                 replicate_id=self._replicate_id)
 
@@ -460,13 +466,21 @@ class SurveyFeedbackPolicy:
             return min(a, b)
         return math.sqrt(a * b)
 
+    def adjusted_dr_probability(self, person_id: str, probability: float) -> float:
+        """P1+ applies the previous occupied cold K-hours and withdrawal logit costs."""
+        penalty = self.prior_penalties.get(person_id, 0.0)
+        if not penalty or not 0.0 < probability < 1.0:
+            return probability
+        odds = probability / (1.0 - probability) * math.exp(-penalty)
+        return odds / (1.0 + odds)
+
     def _draw_dr_decision(
         self, state: PersonState, prop: PolicyTraits,
         event_id: str, period: str | None,
     ) -> None:
         """Draw the (single) acceptance decision + held magnitude for an event."""
         assert self._rng is not None
-        p_accept = self._dr_accept_prob(prop, period)
+        p_accept = self.adjusted_dr_probability(state.person_id, self._dr_accept_prob(prop, period))
         u = self._rng.draw_uniform(state.person_id, PURPOSE_DR_EVENT,
                                    extra=f"{event_id}|accept")
         accepted = u < p_accept
@@ -490,7 +504,6 @@ class SurveyFeedbackPolicy:
         batch: ObservationBatch,
     ) -> None:
         dr_obs = p_obs.dr_event
-        elapsed = batch.elapsed_s
         period = _period_from_calendar(batch.calendar_time)
 
         ext_status = (dr_obs.status if dr_obs else None) or (
@@ -542,7 +555,7 @@ class SurveyFeedbackPolicy:
             # (e.g. after checkpoint restore). Terminal statuses go
             # straight to the local terminal state: the shared layer owns
             # the restore, so they never enter DR_RECOVERING.
-            auth = _AUTHORITATIVE_DR_STATUS.get(ext_status)
+            auth = _AUTHORITATIVE_DR_STATUS.get(ext_status or "")
             if auth is not None:
                 dr.status = auth
                 if auth != DR_ACCEPTED:
@@ -696,6 +709,11 @@ class SurveyFeedbackPolicy:
                 emitted.extend(
                     self._decide_for(reason, state, traits, p_obs, observations)
                 )
+            allowed = feasible_actions(p_obs)
+            # Older feedback adapters echo the original offer after acceptance.
+            if state.dr.status == DR_ACCEPTED and ActionType.WITHDRAW_DR in p_obs.control_capabilities:
+                allowed = feasible_actions(p_obs, phase="accepted")
+            emitted = [d for d in emitted if d.action_type in allowed]
             if reasons and not emitted:
                 # due person resolved to no action (e.g. pending cancelled);
                 # explicit hold keeps the decision trace auditable
@@ -873,6 +891,7 @@ class SurveyFeedbackPolicy:
         cur = state.current_request_C
         if cur is None:
             return None
+        goal: float | None
         if pending.kind == PENDING_DR_REDUCE:
             if dr.baseline_setpoint_C is None:
                 return None
@@ -989,11 +1008,11 @@ class SurveyFeedbackPolicy:
             if executed and applied_value is not None:
                 state.current_request_C = applied_value
                 state.last_change_applied_s = elapsed
-                if matched and pending.kind == PENDING_DR_REDUCE \
+                if matched and pending is not None and pending.kind == PENDING_DR_REDUCE \
                         and state.dr.baseline_setpoint_C is not None:
                     state.dr.applied_delta_K = abs(
                         state.dr.baseline_setpoint_C - applied_value)
-                if matched and pending.kind == PENDING_DR_RESTORE \
+                if matched and pending is not None and pending.kind == PENDING_DR_RESTORE \
                         and state.dr.status == DR_RECOVERING:
                     goal = pending.target_C
                     if goal is None or abs(goal - applied_value) <= _EPS:
@@ -1034,7 +1053,7 @@ class SurveyFeedbackPolicy:
             return
         if dr_obs.event_id != dr.event_id:
             return
-        auth = _AUTHORITATIVE_DR_STATUS.get(dr_obs.status)
+        auth = _AUTHORITATIVE_DR_STATUS.get(dr_obs.status or "")
         if auth is not None:
             # authoritative even when local emit flags are unconfirmed;
             # terminal states bypass DR_RECOVERING (shared layer restores)
@@ -1060,6 +1079,7 @@ class SurveyFeedbackPolicy:
                   for pid, pr in self._prop.items()},
             rng=self._rng.snapshot_state() if self._rng else {},
             due={pid: list(reasons) for pid, reasons in self._due.items()},
+            prior_penalties=dict(self.prior_penalties),
         ).to_dict()
 
     def restore(self, state: dict) -> None:
@@ -1069,6 +1089,7 @@ class SurveyFeedbackPolicy:
                 f"snapshot policy {snap.policy_name!r} != {self.params.policy_name!r}"
             )
         self.params = SurveyFeedbackV0Params.model_validate(snap.params)
+        self.prior_penalties = dict(snap.prior_penalties)
         self._replicate_id = snap.replicate_id
         self._base_seed = snap.base_seed
         self._traits = {

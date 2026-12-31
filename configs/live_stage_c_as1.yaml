@@ -111,7 +111,8 @@ closed_loop:
     - event_id: dr-stage-c-1
       start_s: 1500
       end_s: 2700
-      offered_delta_K: -2.0
+      offered_delta_K: 2.0
+      direction: heating
       reward: {kind: flat, amount_chf: 0.50}
 
   live_smoke:

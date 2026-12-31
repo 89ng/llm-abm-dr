@@ -328,7 +328,7 @@ def audit_cohort(data_root: str | Path, output_dir: str | Path | None = None,
     else:
         rows = load_household_rows(root)
     trace_path = root / "raw/households" / TRACE_FILE
-    trace = defaultdict(lambda: {"n_rows":0,"starts":[],"missing_total_kw":0,
+    trace: defaultdict[str, dict[str, Any]] = defaultdict(lambda: {"n_rows":0,"starts":[],"missing_total_kw":0,
         "missing_occupancy":0,"missing_sleeping":0,"invalid_interval":0,
         "negative_load":0,"appliance_missing":0,"aggregate_sum_kWh":0.0,
         "appliance_sum_kWh":0.0,"finite_aggregate_rows":0,
@@ -359,17 +359,17 @@ def audit_cohort(data_root: str | Path, output_dir: str | Path | None = None,
                 rec["sum_difference_kW"] += difference
                 rec["sum_abs_difference_kW"] += abs(difference)
                 rec["aggregate_equal_appliance_rows"] += int(abs(difference)<1e-9)
-    records=[]
-    thermal_failures=Counter()
-    exclusion=Counter()
-    carrier_counts=Counter()
-    all_carriers=Counter()
-    all_carrier_flags=Counter()
-    eligible_carriers=Counter()
-    all_sources=Counter()
-    all_systems=Counter()
-    resolved_status=Counter()
-    resolved_carriers=Counter()
+    records: list[dict[str, Any]] = []
+    thermal_failures: Counter[str] = Counter()
+    exclusion: Counter[str] = Counter()
+    carrier_counts: Counter[str] = Counter()
+    all_carriers: Counter[str] = Counter()
+    all_carrier_flags: Counter[str] = Counter()
+    eligible_carriers: Counter[str] = Counter()
+    all_sources: Counter[str] = Counter()
+    all_systems: Counter[str] = Counter()
+    resolved_status: Counter[str] = Counter()
+    resolved_carriers: Counter[str] = Counter()
     egids=Counter(row.get("qb_egid") for row in rows.values() if row.get("qb_egid"))
     tau=[]
     for hid, row in sorted(rows.items(),key=lambda x:int(x[0])):
@@ -418,7 +418,9 @@ def audit_cohort(data_root: str | Path, output_dir: str | Path | None = None,
             for key in ("missing_total_kw","missing_occupancy","missing_sleeping","invalid_interval","negative_load"):
                 if tr[key]: reasons.append("trajectory:"+key)
         for reason in reasons: exclusion[reason] += 1
-        if not reasons: eligible_carriers[thermal["carriers"][0]["carrier"]] += 1
+        if not reasons:
+            assert thermal is not None
+            eligible_carriers[thermal["carriers"][0]["carrier"]] += 1
         records.append({"household_id":hid,"included":not reasons,"exclusion_reasons":reasons,
             "trajectory":{k:v for k,v in tr.items() if k!="starts"} if tr else None,
             "thermal":thermal,"egid_reused_count":egids[row.get("qb_egid")],
@@ -428,12 +430,10 @@ def audit_cohort(data_root: str | Path, output_dir: str | Path | None = None,
             "resolved_carrier":eq_res["carrier"],
             "resolved_status":eq_res["status"],
             "resolved_technology":eq_res.get("technology"),
-            "final_energy_available":eq_res.get(
-                "final_energy_available"),
             "final_energy_available":eq_res.get("final_energy_available"),
             "system_no_heat_generator":no_heat_generator,
             "system_mentions_no_heat_generator":"no heat generator" in (system or "").lower()})
-    tcounts=Counter()
+    tcounts: Counter[str] = Counter()
     for tr in trace.values():
         for key,value in tr.items():
             if key!="starts": tcounts[key] += value
@@ -531,7 +531,7 @@ def select_representative_households(audit: dict, count: int=24,
             if order:queue.append(order.pop(0)["household_id"])
             if order:queue.append(order.pop(-1)["household_id"])
         queues[carrier]=queue
-    selected=[]
+    selected: list[str] = []
     while len(selected)<count and any(queues.values()):
         for carrier in sorted(queues):
             if queues[carrier] and len(selected)<count:selected.append(queues[carrier].pop(0))
@@ -552,6 +552,7 @@ def build_run_config(household_ids: Sequence[str], frozen_profiles: Sequence[Any
                      equipment_profile: Mapping[str,Any] | None=None,
                      equipment_scenario: str="observed",
                      dr_events: Sequence[Mapping[str,Any]] | None=None,
+                     r2c2_iso: Mapping[str, Any] | None=None,
                      horizon_s: int | None=None) -> dict:
     """Build a standard scenario + closed_loop mapping accepted by load_wiring.
 
@@ -642,7 +643,9 @@ def build_run_config(household_ids: Sequence[str], frozen_profiles: Sequence[Any
             if "building_id" in policy:
                 policy["building_id"] = thermal["building_id"]
         persons.append(person);policy_profiles.append(policy)
-        permissions[person["person_id"]]=["request_local_setpoint","accept_dr","decline_dr","withdraw_dr"]
+        control = policy.get("heating_control_context") or rows[hid].get("Heating_control")
+        permissions[person["person_id"]] = ([] if str(control).lower() == "collective" else
+            ["request_local_setpoint", "accept_dr", "decline_dr", "withdraw_dr"])
         psource="strict_survey_qbuildings_C_UA;"+(priors or EngineeringPriors()).version
         if thermal_overlay is not None:
             psource+=";thermal_profile:"+str(thermal.get("c_source","thermal_profile"))
@@ -659,6 +662,8 @@ def build_run_config(household_ids: Sequence[str], frozen_profiles: Sequence[Any
             "local_setpoint_effective":mode!="wcc_fixed_terminal",
             "wcc":thermal["wcc"],"emitter":thermal["emitter"],"terminal":thermal["terminal"],
             "solar_aperture_factor":0.0}
+        if r2c2_iso is not None:
+            overrides[hid]["r2c2_iso"] = dict(r2c2_iso)
         if thermal.get("equipment_evidence") is not None:
             overrides[hid]["equipment"]=dict(thermal["equipment_evidence"],
                 scenario=thermal.get("equipment_scenario","observed"),
@@ -680,7 +685,8 @@ def build_run_config(household_ids: Sequence[str], frozen_profiles: Sequence[Any
         "calendar_start":_calendar_start.isoformat(),
         "calendar_timezone":"Europe/Zurich","id_namespace":"verified_household_crosswalk_v1",
         "horizon_s":horizon,"decision_check_s":decision_check_s,
-        "physics_substep_s":physics_substep_s,"thermal_model":"rc_1r1c","equipment_mode":mode,
+        "physics_substep_s":physics_substep_s,"thermal_model":"rc_2r2c" if r2c2_iso is not None else "rc_1r1c",
+        "equipment_mode":mode,
         "behavior_source":"archived_trace","resident_policy":"survey_feedback_v0",
         "seed_spec":{"replicate_id":replicate_id,"base_seed":base_seed,
             "channels":["traits","dr_event","comfort_hazard","adjustment"]},
