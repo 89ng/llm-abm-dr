@@ -26,6 +26,27 @@ COUNTS = ("strict", "repaired", "retried", "failed")
 SCHEMA = "gate4.v1"
 
 
+def decision_policy(biography, *, memory=True, temperature=0.0):
+    return {
+        "kind": "decision_only",
+        "mode": "P0_DECISION_ONLY",
+        "memory_enabled": memory,
+        "persona": {"path": biography},
+        "llm": {
+            "mode": "endpoint",
+            "profile": "qwen4_caas",
+            "model": LOOPBACK.model,
+            "base_url": LOOPBACK.base_url,
+            "max_in_flight": 32,
+            "account_max_in_flight": 32,
+            "temperature": temperature,
+            "max_tokens": 256,
+            "enable_thinking": False,
+            "max_attempts": 3,
+        },
+    }
+
+
 def experiments():
     runs = []
     for group, (size, alpha, arm) in GROUPS.items():
@@ -41,24 +62,9 @@ def experiments():
                     "physics": f"{group}/physics.json",
                     "warmup": f"{group}/warmup.json",
                     "intervention": {"arm": arm, "days": 2},
-                    "policy": {
-                        "kind": "decision_only",
-                        "mode": "P0_DECISION_ONLY",
-                        "memory_enabled": variant != "Mminus",
-                        "persona": {"path": GOLD if variant == "Gold" else KIMI},
-                        "llm": {
-                            "mode": "endpoint",
-                            "profile": "qwen4_caas",
-                            "model": LOOPBACK.model,
-                            "base_url": LOOPBACK.base_url,
-                            "max_in_flight": 32,
-                            "account_max_in_flight": 32,
-                            "temperature": 0.0,
-                            "max_tokens": 256,
-                            "enable_thinking": False,
-                            "max_attempts": 3,
-                        },
-                    },
+                    "policy": decision_policy(
+                        GOLD if variant == "Gold" else KIMI, memory=variant != "Mminus"
+                    ),
                 }
             )
     return runs
@@ -185,7 +191,10 @@ def aggregate(runs):
     return data
 
 
-async def _simulate(root: Path, output: Path, entry: dict, *, replay: bool):
+async def _simulate(
+    root: Path, output: Path, entry: dict, *, replay: bool,
+    end: int = END, wall_seconds: int = 3600, include_mass: bool = False,
+):
     scenario, wiring, warm = load_physics(root, entry)
     run = output / entry["run_id"]
     directory = run / "replay" if replay else run
@@ -194,17 +203,17 @@ async def _simulate(root: Path, output: Path, entry: dict, *, replay: bool):
         wiring["policy"] = {"kind": "decision_replay", "path": str(run / "trace/decision_batches.jsonl")}
     else:
         wiring["policy"] = entry["policy"]
-        attempts = entry["households"] * 192 * 3
+        attempts = entry["households"] * ((end - START) // scenario.decision_check_s) * 3
         wiring["live_smoke"] = {
             "stage": entry["run_id"],
             "budget": {
                 "max_attempts": attempts,
                 "max_input_tokens": attempts * 3840,
                 "max_output_tokens": attempts * 256,
-                "wall_seconds": 3600,
+                "wall_seconds": wall_seconds,
             },
         }
-    meter = Paths(scenario)
+    meter = Paths(scenario, include_mass=include_mass)
     started = time.monotonic()
     status = await run_closed_loop(
         scenario=scenario,
@@ -220,8 +229,8 @@ async def _simulate(root: Path, output: Path, entry: dict, *, replay: bool):
         segment_observer=None if replay else meter.segments,
     )
     elapsed = time.monotonic() - started
-    if status["completed_s"] != END:
-        raise RuntimeError("Incomplete Gate 4 horizon")
+    if status["completed_s"] != end or status["status"] != "completed" or status["energy_balance_violations"]:
+        raise RuntimeError("Invalid simulation horizon or energy balance")
     if not replay:
         meter.save(directory / "trace/paths.npz")
     write_json(directory / "status.json", status)

@@ -22,6 +22,18 @@ MODEL = "Qwen/Qwen4-35B-A3B-FP8"
 REVISION = "96ea0a8503cae69ab63ba4710bce595e50d2998e"
 CATALOG_SHA256 = "33971dc177fb31dc34b3b082838562d70bfef7b49efa81cdcab2083b62e433a3"
 ROOT = Path(__file__).resolve().parents[1]
+SUITES = {
+    "gate4.v1": ("gate4", 6, 3600),
+    "bs2027.v1": ("bs2027", 32, 7200),
+}
+
+
+def suite_profile(path: Path) -> tuple[str, int, int]:
+    manifest = json.loads(path.read_text())
+    profile = SUITES.get(manifest.get("schema"))
+    if not profile or manifest.get("wall_cap_s") != profile[2]:
+        raise ValueError("Unknown suite or incorrect hard wall cap")
+    return profile
 
 
 def verify_model(root: Path, catalog: Path) -> None:
@@ -224,6 +236,8 @@ def supervise(args: argparse.Namespace) -> int:
     suite = getattr(args, "suite", None)
     if suite:
         suite = suite.resolve()
+        module, expected_runs, cap = suite_profile(suite)
+        summary_name = f"{module}_summary.json"
         if out.is_relative_to(suite.parent) or (
             getattr(args, "bootstrap_venv", None)
             and args.bootstrap_venv.resolve().is_relative_to(suite.parent)
@@ -259,7 +273,7 @@ def supervise(args: argparse.Namespace) -> int:
                 str(args.python.absolute()),
                 "-I",
                 "-m",
-                "urban_energy.study.gate4",
+                "urban_energy.study." + module,
                 "--suite",
                 config,
             ]
@@ -288,7 +302,7 @@ def supervise(args: argparse.Namespace) -> int:
             timeout=120,
         )
         if suite:
-            report = out / "runs/gate4_summary.json"
+            report = out / "runs" / summary_name
         else:
             run_dir, horizon = json.loads(preflight.stdout)
             report = Path(run_dir) / "status.json"
@@ -314,7 +328,7 @@ def supervise(args: argparse.Namespace) -> int:
             )
             deadline = time.monotonic() + args.timeout
             if suite:
-                deadline = min(deadline, start + 3515)
+                deadline = min(deadline, start + cap - 85)
             while worker.poll() is None:
                 if server.poll() is not None:
                     status["provider_valid"] = False
@@ -330,14 +344,13 @@ def supervise(args: argparse.Namespace) -> int:
                 status["scientific_acceptance"] = bool(
                     status["process_completed"]
                     and status["provider_valid"]
-                    and len(runs) == 6
+                    and len(runs) == expected_runs
+                    and (module != "bs2027" or result.get("frozen_prompt_audit", {}).get("completed"))
                     and result.get("scientific_acceptance")
                     and all(r.get("replay_byte_identical") for r in runs)
                 )
                 if result:
-                    (out / "gate4_summary.json").write_text(
-                        json.dumps(result, indent=2, allow_nan=False) + "\n"
-                    )
+                    (out / summary_name).write_bytes(report.read_bytes())
                 return 0 if status["scientific_acceptance"] else 1
             counts = result.get("decision_counts") or {}
             budget = (result.get("live") or {}).get("budget") or {}
@@ -397,7 +410,7 @@ def main() -> int:
     signal.signal(signal.SIGTERM, terminate)
     if args.suite:
         signal.signal(signal.SIGALRM, terminate)
-        signal.alarm(3515)  # Reserve 85s for both process groups before the one-hour limit.
+        signal.alarm(suite_profile(args.suite)[2] - 85)
     return supervise(args)
 
 

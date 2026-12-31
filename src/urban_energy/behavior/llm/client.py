@@ -399,8 +399,10 @@ class RetryPolicy:
         return delay
 
 
-def scientific_temperature(value: float) -> float:
-    """Primary deterministic decoding and the predeclared BS 2027 sensitivity."""
+def scientific_temperature(value: float, *, frozen_audit: bool = False) -> float:
+    """The additional repeat-audit temperature is never a resident-policy setting."""
+    if frozen_audit and type(value) is float and value == 0.7:
+        return value
     if type(value) not in (int, float) or value not in (0.0, 0.3):
         raise ValueError("scientific temperature must be 0.0 or 0.3")
     return float(value)
@@ -430,6 +432,7 @@ class LLMClientConfig:
     loopback: bool = False
     scientific: bool = False
     scientific_temperature: float = 0.0
+    frozen_prompt_audit: bool = False
     max_input_tokens: int | None = None
 
     # concurrency budget
@@ -725,7 +728,10 @@ class LLMClient:
         if isinstance(temperature, NotGiven):
             temperature = cfg.scientific_temperature if cfg.scientific else 1.0
         if cfg.scientific:
-            temperature, max_tokens = scientific_temperature(temperature), 256
+            temperature = scientific_temperature(
+                temperature, frozen_audit=cfg.frozen_prompt_audit and cfg.loopback
+            )
+            max_tokens = 256
             top_p = frequency_penalty = presence_penalty = None
             thinking = NOT_GIVEN
             provider_options = {"chat_template_kwargs": {"enable_thinking": False}}

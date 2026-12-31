@@ -68,7 +68,9 @@ class ProviderFactory:
     """Only live entry points can supply an authorized, budgeted context."""
 
     @staticmethod
-    def create(cfg: dict, live_ctx: dict | None, *, as1: bool = False) -> LLMClient:
+    def create(
+        cfg: dict, live_ctx: dict | None, *, as1: bool = False, frozen_audit: bool = False
+    ) -> LLMClient:
         if not live_ctx or not live_ctx.get("authorized") or cfg.get("mode") != "endpoint":
             raise ValueError("endpoint requires explicit live-smoke authorization and a budget")
         named = cfg.get("profile")
@@ -82,6 +84,8 @@ class ProviderFactory:
         if profile and (url, model) != (profile.base_url, profile.model):
             raise ValueError("model or URL does not match wire profile")
         loopback = url == LOOPBACK.base_url
+        if frozen_audit and (not loopback or as1 or cfg.get("max_attempts") != 1):
+            raise ValueError("Frozen audits require single-attempt CaaS loopback decoding")
         probe = url == "https://mock.invalid/v1"
         if probe:
             pass  # Reserved non-routable test origin. Only injected transports can send.
@@ -116,6 +120,7 @@ class ProviderFactory:
                 loopback=loopback,
                 scientific=not as1,
                 scientific_temperature=temperature,
+                frozen_prompt_audit=frozen_audit,
                 api_key_env=None if loopback else cfg.get("api_key_env") or "RCP_API_KEY",
                 account_id="caas" if loopback else "aiaas",
                 max_in_flight=limit,

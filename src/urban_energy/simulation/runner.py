@@ -531,6 +531,7 @@ async def run_closed_loop(
     checkpoint_interval_ticks: int = 1,
     step_observer: Any = None,
     segment_observer: Any = None,
+    observation_observer: Any = None,
 ) -> dict[str, Any]:
     """Execute the closed loop over ``scenario.horizon_s`` and write artifacts.
 
@@ -990,6 +991,8 @@ async def run_closed_loop(
                            getattr(policy, "mode", None) in ("P1_MODE_M", "P1_MODE_F") else [])),
                 persons=persons_obs)
             emit("observations", obs)
+            if observation_observer is not None:
+                observation_observer(obs, episodes)
 
             # 3-4. schedule then decide. The schedule's due set drives which
             # persons are invoked (contract step 3); persons whose household

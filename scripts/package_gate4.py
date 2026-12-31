@@ -46,7 +46,7 @@ MODULES = {
 DIRECTORIES = ("contracts", "controls", "comfort", "replay", "telemetry", "parameters/thermal")
 
 
-def wheelhouse(folder: Path, repair: Path):
+def wheelhouse(folder: Path, repair: Path, *, study_modules: tuple[str, ...] = ()):
     if sha(repair) != REPAIR_SHA:
         raise ValueError("Expected the locked json_repair 0.64.0 pure wheel")
     folder.mkdir(exist_ok=True)
@@ -58,6 +58,7 @@ def wheelhouse(folder: Path, repair: Path):
             src / package / f"{name}.py" for package, names in MODULES.items() for name in names.split()
         ]
         files.extend(f for directory in DIRECTORIES for f in (src / directory).rglob("*.py"))
+        files.extend(src / "study" / f"{name}.py" for name in study_modules)
         for f in files:
             dest = build / "src/urban_energy" / f.relative_to(src)
             dest.parent.mkdir(parents=True, exist_ok=True)
@@ -163,8 +164,8 @@ def stage(root: Path, repair: Path):
     validate_suite(root / "suite.json")
 
 
-def audit_archive(archive: Path):
-    expected = expected_files() | {"suite.json"}
+def audit_archive(archive: Path, *, inventory=None):
+    expected = (expected_files() if inventory is None else inventory) | {"suite.json"}
     with tarfile.open(archive, "r:gz") as tar:
         for item in tar:
             if not item.isfile() or item.name not in expected:
@@ -178,10 +179,10 @@ def audit_archive(archive: Path):
         raise ValueError("Missing payload members")
 
 
-def release(root: Path, out: Path, tool: Path):
-    validate_suite(root / "suite.json")
+def release(root: Path, out: Path, tool: Path, *, name="gate4", validate=validate_suite, inventory=None):
+    validate(root / "suite.json")
     out.mkdir(exist_ok=True, parents=True)
-    manifest, archive = out / "gate4.json", out / "gate4.tar.gz"
+    manifest, archive = out / f"{name}.json", out / f"{name}.tar.gz"
     if manifest.exists() or archive.exists():
         raise FileExistsError("Use an empty release directory")
     with tempfile.TemporaryDirectory(dir=out) as tmp:
@@ -194,7 +195,7 @@ def release(root: Path, out: Path, tool: Path):
             subprocess.run(
                 [sys.executable, "-B", str(tool), mode, "--manifest", str(m), *extra], check=True
             )
-        audit_archive(a)
+        audit_archive(a, inventory=inventory)
         data = json.loads(m.read_text())
         if data["omitted"] or data["archive_sha256"] != sha(a):
             raise ValueError("Incomplete payload")

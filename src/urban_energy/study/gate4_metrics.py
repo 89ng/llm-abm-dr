@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import date, timedelta
 from pathlib import Path
 
 import numpy as np
@@ -24,7 +25,8 @@ def write_json(path: Path, data: object) -> None:
 class Paths:
     """Record actual integration boundaries, including any controller-induced splits."""
 
-    def __init__(self, scenario):
+    def __init__(self, scenario, *, include_mass=False):
+        self.include_mass = include_mass
         self.people = {p.household_id: p.person_id for p in scenario.persons}
         self.energy: dict[str, list[tuple]] = {h: [] for h in self.people}
         self.evening: dict[str, list[tuple]] = {h: [] for h in self.people}
@@ -62,6 +64,7 @@ class Paths:
                     seg.t_end_C,
                     int(occupied),
                     self.targets[h].room_target_C,
+                    *((seg.t_mass_start_C, seg.t_mass_end_C) if self.include_mass else ()),
                 )
             )
 
@@ -101,7 +104,7 @@ def _episodes(path, people):
     return by_key
 
 
-def _measurements(folder, baseline, cohort):
+def _measurements(folder, baseline, cohort, *, days=2, sensitivities=False):
     from dataclasses import asdict
 
     from .comfort_metrics import (
@@ -113,24 +116,26 @@ def _measurements(folder, baseline, cohort):
     arm = _profile(folder / "paths.npz")
     people = {r["household_id"]: r["runtime_agent_id"] for r in cohort}
     episodes = _episodes(folder / "episodes.jsonl", people)
+
+    def evening_path(array, midnight):
+        left, right = np.searchsorted(array[:, 0], (midnight, midnight + DAY))
+        return [
+            TemperatureSegment(x[0], x[1], x[2], x[3], bool(x[4]), x[5], *x[6:])
+            for x in array[left:right].tolist()
+        ]
+
     result = []
     for r in cohort:
         h = r["household_id"]
         energy_key, temp_key = "energy_" + h, "evening_" + h
         b, a = baseline[energy_key], arm[energy_key]
         tol = StatedTolerance(**r["tolerance"]) if r["tolerance"] else None
-        for day, date in enumerate(("2025-01-15", "2025-01-16"), 1):
+        for day in range(1, days + 1):
+            evening = (date(2025, 1, 15) + timedelta(days=day - 1)).isoformat()
             t = START + (day - 1) * DAY
-            paths = [
-                [
-                    TemperatureSegment(x[0], x[1], x[2], x[3], bool(x[4]), x[5])
-                    for x in data[temp_key]
-                    if t <= x[0] < t + DAY
-                ]
-                for data in (baseline, arm)
-            ]
+            paths = [evening_path(data[temp_key], t) for data in (baseline, arm)]
             comfort = paired_evening_metrics(*paths, day_start_s=t, tolerance=tol)
-            e = episodes.get((h, date))
+            e = episodes.get((h, evening))
             offered = bool(e and e.offered_delta_K is not None)
             record = {
                 "person_id": people[h],
@@ -144,6 +149,14 @@ def _measurements(folder, baseline, cohort):
                 "applied_K": (e.applied_delta_K or 0.0) if e else None,
                 **asdict(comfort),
             }
+            if sensitivities:
+                record["household_id"] = h
+                for name, threshold, operative in (("C20", 20, False), ("Top_C19", 19, True)):
+                    metric = paired_evening_metrics(
+                        *paths, day_start_s=t, threshold_C=threshold, operative=operative
+                    )
+                    record[f"{name}_Kh"] = metric.arm_cold_Kh
+                    record[f"delta_{name}_Kh"] = metric.delta_cold_Kh
             for key, lo, hi in (("event", 17, 19), ("rebound", 19, 23), ("day", 0, 24)):
                 start, end = t + lo * 3600, t + hi * 3600
                 base, actual = _meter(b, start, end), _meter(a, start, end)
@@ -216,8 +229,8 @@ def measure(folder, group, cohort):
     }
 
 
-def paired_tost(gold, kimi, *, seed=20261013, draws=10000):
-    """Paired cluster bootstrap. Both days travel together in every household resample."""
+def paired_tost(gold, kimi, *, seed=20261013, draws=10000, days=2):
+    """Paired cluster bootstrap. All days travel together in every household resample."""
     import itertools
 
     def groups(rows):
@@ -228,7 +241,7 @@ def paired_tost(gold, kimi, *, seed=20261013, draws=10000):
     if (
         not a
         or a.keys() != b.keys()
-        or any([r["day"] for r in arm[h]] != [1, 2] for arm in (a, b) for h in a)
+        or any([r["day"] for r in arm[h]] != list(range(1, days + 1)) for arm in (a, b) for h in a)
     ):
         raise ValueError("Unpaired Gold/Kimi household-days")
     idx = np.random.default_rng(seed).integers(len(a), size=(draws, len(a)))

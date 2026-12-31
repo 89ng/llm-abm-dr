@@ -60,7 +60,7 @@ def select(rows):
     return chosen
 
 
-def inputs(out: Path, rows):
+def export_residents(out: Path, rows):
     evidence = load_persona_evidence(DATA)
     dev = {r["runtime_agent_id"] for r in rows[:16]}
     for name in (KIMI, GOLD):
@@ -88,7 +88,10 @@ def inputs(out: Path, rows):
             }
         )
     write_json(out / "cohort.json", cohort)
-    # Keep exactly the 384 hourly weather cells. No station coordinates or source paths.
+
+
+def export_weather(out: Path, filename: str, days: int):
+    # No station coordinates or source paths.
     lines = (
         (DATA / "raw/weather" / WEATHER_FILE).read_text(encoding="utf-8", errors="replace").splitlines()
     )
@@ -97,17 +100,20 @@ def inputs(out: Path, rows):
         for line in lines
         if line.split(",", 1)[0].isdigit()
         and int(line.split(",")[1]) == 1
-        and int(line.split(",")[2]) <= 16
+        and int(line.split(",")[2]) <= days
     ]
-    if len(cells) != 384:
+    if len(cells) != days * 24:
         raise ValueError("Incomplete weather")
-    (out / "january.epw").write_text("\n".join(cells) + "\n")
+    (out / filename).write_text("\n".join(cells) + "\n")
+
+
+def export_bundle(out: Path, rows):
     # The complete fitted model tables are shared, only row-indexed arrays are sampled.
     b = load_bundle(TIER / "nonhvac_bundle")
     ids = list(map(str, b["ids"]))
     indices = [ids.index(r["household_id"]) for r in rows]
     sampled = {k: v[indices] if v.ndim and len(v) == len(ids) else v for k, v in b.items()}
-    sampled["building"] = np.array([""] * 32)
+    sampled["building"] = np.array([""] * len(rows))
     folder = out / "nonhvac_bundle"
     folder.mkdir(exist_ok=True)
     np.savez(folder / "population.npz", **sampled)
@@ -116,19 +122,27 @@ def inputs(out: Path, rows):
         {
             "version": 1,
             "activities": ACTIVITIES,
-            "households": 32,
+            "households": len(rows),
             "seed": 42,
             "population_sha256": hashlib.sha256((folder / "population.npz").read_bytes()).hexdigest(),
         },
     )
+    return folder
+
+
+def inputs(out: Path, rows):
+    export_residents(out, rows)
+    export_weather(out, "january.epw", 16)
+    folder = export_bundle(out, rows)
     traces = simulate(folder, start_date="2025-01-01", n_days=16, seed=42)
     traces.write(out / "traces")
     return traces.appliance_sha256
 
 
-async def prepare(out, group, rows, normalized, equipment, appliance_sha):
-    count, alpha, arm = GROUPS[group]
-    rows = rows[:count]
+def configuration(
+    out, group, rows, normalized, equipment, appliance_sha, *, alpha, seed=20261013,
+    evaluation_days=2, weather="january.epw", traces="traces",
+):
     ids = [r["household_id"] for r in rows]
     profiles = [freeze_profile(normalized.raw[h], "r000") for h in ids]
     cfg = build_run_config(
@@ -140,7 +154,8 @@ async def prepare(out, group, rows, normalized, equipment, appliance_sha):
         data_root=DATA,
         priors=EngineeringPriors(room_feedback_alpha=alpha),
         warmup_days=14,
-        evaluation_days=2,
+        evaluation_days=evaluation_days,
+        base_seed=seed,
         r2c2_iso={},
         decision_check_s=900,
         physics_substep_s=300,
@@ -150,17 +165,17 @@ async def prepare(out, group, rows, normalized, equipment, appliance_sha):
         run_id=group,
     )
     sc, wiring = cfg["scenario"], cfg["closed_loop"]
-    sc["weather"]["epw_path"] = "january.epw"
+    sc["weather"]["epw_path"] = weather
     sc["note"] = "Fixed CET winter. Independent building prototypes. Solar disabled."
     wiring["weather"].update(portable=True, std_utc_offset_h=1.0)
-    wiring["source"] = {"kind": "nonhvac_fast", "path": "traces", "appliance_sha256": appliance_sha}
+    wiring["source"] = {"kind": "nonhvac_fast", "path": traces, "appliance_sha256": appliance_sha}
     wiring["heating_control"] = {r["household_id"]: r["heating_control"] for r in rows}
     for record in [*sc["households"], *sc["persons"], *wiring["policy"]["profiles"]]:
         if "building_id" in record:
             record["building_id"] = "prototype_" + record["household_id"]
     scenario = ScenarioConfig.model_validate(sc)
-    if scenario.horizon_s != END:
-        raise ValueError("Expected 14+2 days")
+    if scenario.horizon_s != (14 + evaluation_days) * 86400:
+        raise ValueError("Unexpected physical horizon")
     folder = out / group
     folder.mkdir(exist_ok=True)
     # Only the physical inputs and control authority are needed by the live workers.
@@ -168,6 +183,15 @@ async def prepare(out, group, rows, normalized, equipment, appliance_sha):
         folder / "physics.json",
         {"scenario": sc, "closed_loop": {k: v for k, v in wiring.items() if k != "policy"}},
     )
+    return scenario, wiring
+
+
+async def prepare(out, group, rows, normalized, equipment, appliance_sha):
+    count, alpha, arm = GROUPS[group]
+    scenario, wiring = configuration(
+        out, group, rows[:count], normalized, equipment, appliance_sha, alpha=alpha
+    )
+    folder = out / group
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         artifact = await run_physical_warmup(
@@ -225,6 +249,13 @@ async def build(out: Path):
     out.mkdir(parents=True, exist_ok=True)
     rows = select(json.loads((TIER / "tier_s.json").read_text())["rows"])
     appliance_sha = inputs(out, rows)
+    normalized, equipment = equipment_inputs(rows)
+    for group in GROUPS:
+        await prepare(out, group, rows, normalized, equipment, appliance_sha)
+    write_json(out / "suite.json", describe(out))
+
+
+def equipment_inputs(rows):
     normalized = load_inputs(DATA)
     matched, unresolved, _ = load_verified_bundle(ASSIGNMENTS, DATA)
     equipment = freeze_equipment_profile(
@@ -235,9 +266,7 @@ async def build(out: Path):
         priors=EngineeringPriors(),
         unresolved_match_ids=unresolved,
     )
-    for group in GROUPS:
-        await prepare(out, group, rows, normalized, equipment, appliance_sha)
-    write_json(out / "suite.json", describe(out))
+    return normalized, equipment
 
 
 if __name__ == "__main__":
