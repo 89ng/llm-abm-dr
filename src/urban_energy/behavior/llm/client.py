@@ -348,6 +348,20 @@ def _estimate_input_tokens(messages: Any, *parts: Any) -> int:
     return max(1, len(blob.encode("utf-8")) + 4 * n_messages + 64)
 
 
+def _estimate_context_tokens(messages: list, tools: Any = NOT_GIVEN) -> int:
+    """Estimate model-visible input. Sampler grammars and decoding options stay off-prompt."""
+    content = messages if tools is None or isinstance(tools, NotGiven) else [messages, tools]
+    blob = json.dumps(content, ensure_ascii=False, separators=(",", ":"), default=str)
+    overhead = 4 * len(messages) + 64
+    if _TIKTOKEN_ENC is not None:
+        return math.ceil(len(_TIKTOKEN_ENC.encode(blob, disallowed_special=())) * 1.25) + overhead
+    # Offline ASCII text usually spans several bytes per BPE token. Count every
+    # non-ASCII byte separately and keep the stricter full-request bound for the ledger.
+    ascii_bytes = len(blob.encode("ascii", errors="ignore"))
+    non_ascii_bytes = len(blob.encode("utf-8")) - ascii_bytes
+    return math.ceil(ascii_bytes / 2.5) + non_ascii_bytes + overhead
+
+
 def get_account_limiter(
     account_id: str, max_in_flight: int | None
 ) -> ConcurrencyLimiter | None:
@@ -750,16 +764,16 @@ class LLMClient:
             provider_options_sent=dict(sent_options),
             tags=dict(tags or {}),
         )
-        est_input_tokens = (
-            _estimate_input_tokens(
-                messages, response_format, tools, extra_body
+        if (
+            cfg.max_input_tokens is not None
+            and _estimate_context_tokens(messages, tools) > cfg.max_input_tokens
+        ):
+            raise ValueError(
+                f"provider input exceeds the context budget of {cfg.max_input_tokens} tokens"
             )
-            if gate is not None or cfg.max_input_tokens is not None
-            else 0
-        )
-        if cfg.max_input_tokens is not None and est_input_tokens > cfg.max_input_tokens:
-            raise ValueError("provider input exceeds the context budget")
+        est_input_tokens = 0
         if gate is not None:
+            est_input_tokens = _estimate_input_tokens(messages, response_format, tools, extra_body)
             rec.input_tokens_est = est_input_tokens
             rec.estimator = _input_estimator_name()
         # Preserve explicit nulls for the historical actor parity profile.

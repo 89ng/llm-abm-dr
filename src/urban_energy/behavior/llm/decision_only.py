@@ -7,7 +7,7 @@ import json
 from collections import Counter
 from datetime import datetime
 from enum import Enum
-from typing import Any
+from typing import Any, cast
 
 from openai import OpenAIError
 from openai.types.chat import completion_create_params
@@ -27,8 +27,9 @@ from ...contracts import (
 from ...contracts.feasibility import feasible_actions
 from ..episodes import EpisodeMemoryStore, usual_at
 from ..interventions import SYSTEM
-from .client import LLMClient, _estimate_input_tokens, scientific_temperature
-from .decision_schema import parse_choice
+from .client import LLMClient, scientific_temperature
+from .client import _estimate_context_tokens as _estimate_input_tokens
+from .decision_schema import decision_response_format, parse_choice
 from .live_budget import LiveBudgetExhausted
 
 
@@ -42,16 +43,15 @@ def compact(value: Any) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
-_SUPPORTED = frozenset({A.HOLD, A.REQUEST_LOCAL_SETPOINT, A.ACCEPT_DR, A.DECLINE_DR, A.WITHDRAW_DR})
 _FIELDS = {
-    A.HOLD: "",
-    A.REQUEST_LOCAL_SETPOINT: "requested_value (absolute 5 to 30), unit=degC",
-    A.ACCEPT_DR: "dr_event_id, requested_value (positive, at most offered_delta_K), unit=K",
-    A.DECLINE_DR: "dr_event_id",
-    A.WITHDRAW_DR: "dr_event_id",
+    A.HOLD: "reason",
+    A.REQUEST_LOCAL_SETPOINT: "requested_value (absolute 5 to 30), unit=degC, reason",
+    A.ACCEPT_DR: "dr_event_id, requested_value (positive, at most offered_delta_K), unit=K, reason",
+    A.DECLINE_DR: "dr_event_id, reason",
+    A.WITHDRAW_DR: "dr_event_id, reason",
 }
+_SUPPORTED = frozenset(_FIELDS)
 _OPTIONS = {"chat_template_kwargs": {"enable_thinking": False}}
-_FORMAT: completion_create_params.ResponseFormat = {"type": "json_object"}
 
 
 class DecisionOnlyResidentPolicy:
@@ -220,7 +220,7 @@ class DecisionOnlyResidentPolicy:
                 {"role": "system", "content": SYSTEM},
                 {"role": "user", "content": "\n\n".join(sections)},
             ]
-            if _estimate_input_tokens(messages, _FORMAT, _OPTIONS) <= 3840:
+            if _estimate_input_tokens(messages) <= 3840:
                 return messages
             if not previous:
                 raise ValueError("Resident prompt exceeds 3840 input tokens")
@@ -233,6 +233,9 @@ class DecisionOnlyResidentPolicy:
         status = "deterministic"
         payload: dict = {"action_type": "hold", "reason": "No other permitted action."}
         if allowed != {A.HOLD}:
+            response_format = cast(
+                completion_create_params.ResponseFormat, decision_response_format(p, allowed)
+            )
             errors: list[dict] | None = None
             status = "failed"
             remaining = min(3, self.client.config.retry.max_attempts)
@@ -245,7 +248,7 @@ class DecisionOnlyResidentPolicy:
                         temperature=self.temperature,
                         max_tokens=256,
                         seed=self.seed,
-                        response_format=_FORMAT,
+                        response_format=response_format,
                         provider_options=_OPTIONS,
                         max_attempts=remaining,
                         request_id=rid,

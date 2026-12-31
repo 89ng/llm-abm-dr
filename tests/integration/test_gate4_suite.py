@@ -28,7 +28,7 @@ from urban_energy.study.gate4_metrics import END, START, measure, paired_tost
 ROOT = Path(__file__).resolve().parents[2]
 TIER = ROOT / "outputs/wave2a/tier_s"
 SUITE = ROOT / "outputs/gate4_suite"
-ARCHIVE = ROOT / "outputs/gate4_release/gate4.tar.gz"
+ARCHIVE = ROOT / "outputs/gate4_release_v2/gate4.tar.gz"
 
 
 def test_v4_evidence_cohort_and_frozen_references():
@@ -143,6 +143,7 @@ def test_one_boot_six_runs_and_offline_replays(tmp_path):
     if ARCHIVE.is_file():
         audit_archive(ARCHIVE)
         shutil.unpack_archive(ARCHIVE, suite, filter="data")
+        assert (suite / "suite.json").read_bytes() == (SUITE / "suite.json").read_bytes()
     else:
         shutil.copytree(SUITE, suite)
     validate_suite(suite / "suite.json")
@@ -200,6 +201,8 @@ raise SystemExit(mod.main())
             "300",
         ],
         cwd=tmp_path,
+        # Reproduce the offline container even if the development machine has a vocabulary.
+        env={**os.environ, "TIKTOKEN_CACHE_DIR": str(tmp_path / "empty-token-cache")},
         timeout=360,
         capture_output=True,
         text=True,
@@ -212,15 +215,26 @@ raise SystemExit(mod.main())
     data = json.loads((out / "gate4_summary.json").read_text())
     assert len(data["runs"]) == 6 and not data["errors"]
     calls = tally.read_text().splitlines()
-    assert "memory" in calls
     metrics = data["aggregate"]
     assert metrics["calls"] == len(calls) == metrics["decision_counts"]["strict"]
     assert metrics["episodes"] == metrics["household_days"] == 320
     assert metrics["cached_input_share"] == 0.4 and metrics["rates"]["strict"] == 1
     assert len(data["AS1_minus_Mminus"]) == 2 and data["gold_vs_kimi"]["clusters"] == 16
     assert len(data["references"]) == 6
+    offset = 0
     for run in data["runs"]:
         folder = out / "runs" / run["run_id"]
+        prompts = [line.split() for line in calls[offset : offset + run["calls"]]]
+        offset += run["calls"]
+        assert {day for day, _ in prompts} == {"2025-01-15", "2025-01-16"}
+        for day, memory in prompts:
+            assert bool(int(memory)) == (day == "2025-01-16" and run["variant"] != "Mminus")
+        records = [json.loads(line) for line in (folder / "llm_calls.jsonl").read_text().splitlines()]
+        assert len(records) == run["calls"] and all(r["estimator"] == "utf8_bytes" for r in records)
+        # Even a simultaneous wave of the largest full-schema reservations fits the ledger.
+        largest = max(r["input_tokens_est"] for r in records)
+        limits = json.loads((folder / "budget.json").read_text())["limits"]
+        assert run["input_tokens"] + 32 * largest < limits["max_input_tokens"]
         assert run["replay_byte_identical"] and run["scientific_acceptance"]
         assert (folder / "trace/canonical_outputs.jsonl").read_bytes() == (
             folder / "replay/trace/canonical_outputs.jsonl"

@@ -38,12 +38,30 @@ class Handler(BaseHTTPRequestHandler):
         assert len(body["messages"]) == 2
         prompt = body["messages"][1]["content"]
         assert "Resident of this dwelling." not in prompt
-        with Path(sys.argv[1]).open("a") as log:
-            log.write("memory\n" if "Previous evening\n" in prompt else "call\n")
-        choice: dict = {"action_type": "hold", "reason": "Keep current settings."}
         allowed = json.loads(prompt.split("Permitted actions\n")[-1])
+        assert all(fields.endswith("reason") for fields in allowed.values())
+        fmt = body["response_format"]
+        assert fmt["type"] == "json_schema"
+        spec = fmt["json_schema"]
+        assert spec["name"] == "resident_decision" and spec["strict"] is True
+        branches = spec["schema"]["anyOf"]  # A hold-only tick never calls the provider.
+        assert len(branches) == len(allowed)
+        state = json.loads(prompt.split("Current state\n")[1].split("\n\n")[0])
+        for action, branch in zip(sorted(allowed), branches, strict=True):
+            props = branch["properties"]
+            assert props["action_type"]["const"] == action
+            required = branch["required"]
+            assert required == list(props) and branch["additionalProperties"] is False
+            assert required[0] == "action_type" and required[-1] == "reason"
+            if "dr_event_id" in props:
+                assert props["dr_event_id"]["const"] == state["event"]["event_id"]
+            if action == "accept_dr":
+                assert props["requested_value"]["maximum"] == abs(state["event"]["offered_delta_K"])
+        has_memory = "Previous evening\n" in prompt
+        with Path(sys.argv[1]).open("a") as log:
+            log.write(f"{state['time'][:10]} {int(has_memory)}\n")
+        choice: dict = {"action_type": "hold", "reason": "Keep current settings."}
         if "accept_dr" in allowed:
-            state = json.loads(prompt.split("Current state\n")[1].split("\n\n")[0])
             choice.update(
                 action_type="accept_dr",
                 dr_event_id=state["event"]["event_id"],

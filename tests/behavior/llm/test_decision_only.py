@@ -22,7 +22,10 @@ from urban_energy.behavior.llm.client import (
     retry_after_seconds,
 )
 from urban_energy.behavior.llm.decision_only import DecisionOnlyResidentPolicy
-from urban_energy.behavior.llm.decision_schema import parse_choice
+from urban_energy.behavior.llm.decision_schema import (
+    decision_response_format,
+    parse_choice,
+)
 from urban_energy.behavior.llm.live_budget import LiveBudget, LiveBudgetConfig
 from urban_energy.behavior.llm.provider import HOSTED, LOOPBACK, ProviderFactory
 from urban_energy.contracts import ActionType as A
@@ -179,6 +182,8 @@ def test_three_physical_attempts_one_schema_correction(valid):
             assert all(r.cached_input_tokens == 7 for r in stats.records)
             assert "validation_errors" in calls[-1]["messages"][1]["content"]
             assert len(calls[-1]["messages"]) == 2
+            expected = decision_response_format(person(), feasible_actions(person()))
+            assert all(call["response_format"] == expected for call in calls)
 
     asyncio.run(run())
 
@@ -188,9 +193,13 @@ def test_three_physical_attempts_one_schema_correction(valid):
     [
         HOLD.replace("hold", "defer_appliance"),
         HOLD.replace("Keep the current target.", " "),
-        HOLD.replace("Keep the current target.", "word " * 21),
-        HOLD.replace("Keep the current target.", "x" * 241),
+        HOLD.replace("Keep the current target.", "x" * 601),
+        HOLD.replace("Keep the current target.", r"\t\n "),
+        HOLD.replace("Keep", r"Keep\u0000"),
         HOLD.replace("Keep", "<think>Keep"),
+        HOLD.replace("Keep", "</THINK>Keep"),
+        HOLD.replace("Keep", r"\u003cthink\u003eKeep"),
+        '{"action_type":"hold"}',
         HOLD.replace('"reason":', '"reason":"x","reason":'),
         ACCEPT.replace('"K"', '"degC"'),
         ACCEPT.replace("1.5", "0"),
@@ -208,6 +217,77 @@ def test_no_semantic_repair(invalid):
     p = person()
     with pytest.raises(ValueError):
         parse_choice(invalid, "stop", p, feasible_actions(p))
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "18.8°C < 19.0°C.\nThe target is > 20°C, so I will wait.",
+        "I prefer to keep the current temperature for now. " * 6,
+        "x" * 600,
+    ],
+)
+def test_brief_reason_preserves_comparisons_and_whitespace(reason):
+    p = person()
+    raw = json.dumps({"action_type": "hold", "reason": reason})
+    choice, repaired = parse_choice(raw, "stop", p, feasible_actions(p))
+    assert not repaired and choice.reason == reason
+    assert "a brief plain reason (1-2 sentences)" in SYSTEM
+
+
+def test_schema_and_prompt_match_each_permitted_action():
+    p = person()
+    p.dr_event = DRSpec(event_id="this-evening", offered_delta_K=-1.75)
+    fields = {
+        A.HOLD: [],
+        A.ACCEPT_DR: ["dr_event_id", "requested_value", "unit"],
+        A.DECLINE_DR: ["dr_event_id"],
+        A.WITHDRAW_DR: ["dr_event_id"],
+        A.REQUEST_LOCAL_SETPOINT: ["requested_value", "unit"],
+    }
+    allowed = frozenset(fields)
+    fmt = decision_response_format(p, allowed)
+    assert fmt["type"] == "json_schema"
+    spec = fmt["json_schema"]
+    assert spec["strict"] is True and spec["name"] == "resident_decision"
+    variants = spec["schema"]["anyOf"]
+    assert len(variants) == len(allowed)
+    policy = DecisionOnlyResidentPolicy(Mock(spec=LLMClient))
+    prompt = policy.messages(batch([p]), p, allowed)[1]["content"]
+    instructions = json.loads(prompt.split("Permitted actions\n")[1])
+    for action, branch in zip(sorted(allowed), variants, strict=True):
+        assert branch["type"] == "object" and branch["additionalProperties"] is False
+        props = branch["properties"]
+        assert list(props) == branch["required"] == ["action_type", *fields[action], "reason"]
+        assert props["action_type"] == {"type": "string", "const": action.value}
+        assert props["reason"] == {"type": "string", "minLength": 1, "maxLength": 600}
+        assert instructions[action.value].split(", ")[-1] == "reason"
+        if "dr_event_id" in props:
+            assert props["dr_event_id"] == {"type": "string", "const": "this-evening"}
+        if action == A.ACCEPT_DR:
+            assert props["unit"] == {"type": "string", "const": "K"}
+            assert props["requested_value"] == {
+                "type": "number", "exclusiveMinimum": 0, "maximum": 1.75
+            }
+        if action == A.REQUEST_LOCAL_SETPOINT:
+            assert props["unit"] == {"type": "string", "const": "degC"}
+            assert props["requested_value"] == {"type": "number", "minimum": 5, "maximum": 30}
+        single = decision_response_format(p, frozenset({action}))
+        assert single["json_schema"]["schema"] == branch
+
+
+@pytest.mark.parametrize("event", [None, DRSpec(event_id="", offered_delta_K=0)])
+def test_schema_without_event_uses_nonempty_id_and_positive_reduction(event):
+    p = person()
+    p.dr_event = event
+    fmt = decision_response_format(p, frozenset({A.ACCEPT_DR}))
+    props = fmt["json_schema"]["schema"]["properties"]
+    assert props["dr_event_id"] == {"type": "string", "minLength": 1}
+    assert props["requested_value"] == {"type": "number", "exclusiveMinimum": 0}
+    with pytest.raises(ValueError):
+        decision_response_format(p, frozenset())
+    with pytest.raises(ValueError):
+        decision_response_format(p, frozenset({A.DEFER_APPLIANCE}))
 
 
 def test_syntax_repair_and_framing(tmp_path):
@@ -440,7 +520,7 @@ def test_first_prompt_during_lock_describes_the_usual_dwelling():
     after = policy.messages(batch([p], 7200), p, feasible_actions(p))[1]["content"]
     assert "You can adjust the room heating target." in during
     assert during.split("Current situation")[0] == after.split("Current situation")[0]
-    assert json.loads(during.split("Permitted actions\n")[1]) == {"hold": ""}
+    assert json.loads(during.split("Permitted actions\n")[1]) == {"hold": "reason"}
 
 
 def test_guard_trims_memory_before_resident_facts(tmp_path, monkeypatch):
@@ -467,3 +547,74 @@ def test_guard_trims_memory_before_resident_facts(tmp_path, monkeypatch):
     assert len(sizes) == 2 and sizes[1] < sizes[0]
     assert "Untouched resident." in messages[1]["content"]
     assert "Previous evening" not in messages[1]["content"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("words", [520, 1370])
+async def test_offline_context_retains_memory_and_reserves_full_schema(tmp_path, monkeypatch, words):
+    from urban_energy.behavior.llm import client as client_module
+
+    monkeypatch.setattr(client_module, "_TIKTOKEN_ENC", None)
+    attempts = 32 * 192 * 3
+    budget = LiveBudget(LiveBudgetConfig(max_attempts=attempts, max_input_tokens=attempts * 3840))
+    stats = LLMMetrics()
+    sent = []
+
+    def handle(request):
+        sent.append(json.loads(request.content))
+        return response(ACCEPT)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+        client = client_for(http, stats)
+        client.config.max_input_tokens = 3840
+        client.config.attempt_gate = budget.gate
+        client.config.attempt_settle = budget.settle_attempt
+        p = person()
+        policy = DecisionOnlyResidentPolicy(client, biographies={"p0": "room " * words})
+        policy.memory = EpisodeMemoryStore(tmp_path / "episodes.jsonl")
+        policy.memory.latest["p0"] = Episode(
+            evening=date(2025, 1, 15),
+            person_id="p0",
+            household_id="h0",
+            min_temp_C=18.5,
+            min_temp_time="18:15",
+        )
+        decision = (await policy.decide(batch([p]))).decisions[0]
+        assert decision.action_type == A.ACCEPT_DR and decision.reason_code == "strict"
+        body = sent[0]
+        messages = body["messages"]
+        assert "Previous evening\n" in messages[1]["content"]
+        assert client_module._estimate_context_tokens(messages) <= 3840
+        assert client_module._estimate_input_tokens(messages) > 3840
+        fmt = decision_response_format(p, feasible_actions(p))
+        assert body["response_format"] == fmt
+        estimate = client_module._estimate_input_tokens(
+            messages, fmt, None, {"chat_template_kwargs": {"enable_thinking": False}}
+        )
+        if words == 1370:
+            # Counting the sampler grammar as prompt text would spill past the limit.
+            assert client_module._estimate_context_tokens(messages, [fmt]) > 3840
+        assert stats.records[0].estimator == "utf8_bytes"
+        assert stats.records[0].input_tokens_est == estimate
+        assert budget.snapshot()["attempt_ledger"][0]["est_input_tokens"] == estimate
+        assert 32 * estimate < budget.config.max_input_tokens
+        with pytest.raises(ValueError, match="3840"):
+            await client.complete([{"role": "user", "content": "x " * 9000}])
+        assert len(sent) == budget.summary()["attempts"] == 1
+
+
+def test_context_estimate_counts_unicode_bytes_and_uses_local_tokenizer(monkeypatch):
+    from urban_energy.behavior.llm import client as client_module
+
+    messages = [{"role": "user", "content": "°温度"}]
+    monkeypatch.setattr(client_module, "_TIKTOKEN_ENC", None)
+    ascii_only = [{"role": "user", "content": ""}]
+    assert (
+        client_module._estimate_context_tokens(messages)
+        - client_module._estimate_context_tokens(ascii_only)
+    ) == len("°温度".encode())
+    encoder = Mock()
+    encoder.encode.return_value = list(range(12))
+    monkeypatch.setattr(client_module, "_TIKTOKEN_ENC", encoder)
+    assert client_module._estimate_context_tokens(messages) == 15 + 4 + 64
+    encoder.encode.assert_called_once()
